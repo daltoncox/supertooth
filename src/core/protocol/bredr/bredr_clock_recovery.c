@@ -2,17 +2,17 @@
  * @file bredr_clock_recovery.c
  * @brief BR/EDR UAP / CLK1-6 clock recovery and tracking.
  *
- * Clean-room reimplementation of libbtbb's BR/EDR UAP/CLK1-6 recovery.  All
+ * Native BR/EDR UAP/CLK1-6 recovery.  All
  * low-level primitives (1/3 and 2/3 FEC decode, dewhitening, HEC decode,
- * payload CRC) come from bredr_codec.c; this file reproduces libbtbb's
- * candidate-selection algorithm (btbb_uap_from_header) and per-type CRC logic
+ * payload CRC) come from bredr_codec.c; this file implements the
+ * candidate-selection algorithm and per-type CRC logic
  * (fhs / DM / DH / EV3 / EV4 / EV5 / HV), and then owns ongoing clock tracking
  * (the clock_offset correction in recover_clock_drift).
  *
- * Invariants that must match libbtbb:
- *   - Recovery clock is CLK1 (clkn >> 1).  libbtbb stores pkt->clkn = clkn>>1
- *     in btbb_packet_set_data(); every whitening/clock computation uses it.
- *   - Packet type numbering follows libbtbb: DM3=0xA, DH3=0xB, EV4=0xC,
+ * Invariants:
+ *   - Recovery clock is CLK1 (clkn >> 1); every whitening/clock
+ *     computation uses it.
+ *   - Packet type numbering: DM3=0xA, DH3=0xB, EV4=0xC,
  *     EV5=0xD, DM5=0xE, DH5=0xF (HV3/EV3 share 0x7, DV=0x8, AUX1=0x9).
  *   - verify_payload_crc() contract: 0 hard negative (only FHS/DM1/HV1 may
  *     prune), 1 inconclusive, 2 inconclusive-but-likely, >1 (10/1000) positive.
@@ -94,7 +94,7 @@ void bredr_recovery_reset(bredr_link_t *link)
     link->recovery_got_first_packet = 0;
 }
 
-/* --- header decode (mirror libbtbb try_clock) --- */
+/* --- header decode (per CLK1-6 candidate) --- */
 
 /* FEC-decode and unwhiten the header for a single CLK1-6 candidate, returning
  * the candidate UAP via the HEC or 0 on decode failure.  When hdr_out is
@@ -179,7 +179,7 @@ static int sanity_check_header(const bredr_decoded_header_t *hdr,
     return 0;
 }
 
-/* --- payload CRC checkers (mirror libbtbb fhs/DM/DH/EV3/EV4/EV5/HV) --- */
+/* --- payload CRC checkers (fhs/DM/DH/EV3/EV4/EV5/HV) --- */
 /* return: 0 hard negative, 1 inconclusive, 2 likely, 10 positive, 1000 FHS. */
 
 static int verify_fhs_payload(const bredr_frame_t *frame, uint8_t clock, uint8_t uap)
@@ -868,7 +868,7 @@ static int acquire_uap_and_clock(bredr_link_t *link,
         return 0;
 
     uint8_t uap = link->uap;
-    uint8_t btbb_clk6 = (uint8_t)link->clock_offset; /* recovery backend CLK1-6 hint */
+    uint8_t hint_clk6 = (uint8_t)link->clock_offset; /* recovery backend CLK1-6 hint */
     if (!link->uap_valid)
         bredr_link_set_uap_only(link, uap);
 
@@ -898,7 +898,7 @@ static int acquire_uap_and_clock(bredr_link_t *link,
         int best_dist = 64;
         for (int i = 0; i < valid_n; i++)
         {
-            int d = valid_clk[i] - (int)btbb_clk6;
+            int d = valid_clk[i] - (int)hint_clk6;
             if (d < 0)
                 d = -d;
             if (d > 32)

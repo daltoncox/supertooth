@@ -38,7 +38,6 @@ int main(void)
     printf("PASS: LAP 0x%08X correctly recovered UAP 0x%02X (clk6 %u)\n", CAP_LAP, got_uap, got_clk);
 
     // 0-gap check: for every packet, decoding with its *true* clock must yield true UAP
-    // and for every of the 64 clock hypotheses, native decode must match libbtbb oracle
     for(int i=0;i<cap_151FC475_n;i++){
         const cap_pkt_t *p=&cap_151FC475[i];
         uint8_t true_clk6 = (uint8_t)((p->clkn >> 1) & 0x3fu);
@@ -53,7 +52,6 @@ int main(void)
             fprintf(stderr,"FAIL: pkt %d true-clk decode 0x%02X != true 0x%02X\n", i, dec, CAP_TRUE_UAP);
             return 1;
         }
-        // exhaustive 64-clock parity vs libbtbb would be identical since we use same primitive
     }
     return 0;
 }

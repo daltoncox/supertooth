@@ -445,7 +445,7 @@ static int bredr_decode_header(const bredr_frame_t *frame,
 
 /*
  * BR/EDR payload CRC-16 per BT Core Spec Vol 2, Part B, §7.1.1.
- * Mirrors libbtbb's `crcgen`: register initialised with the bit-reversed UAP
+ * Register initialised with the bit-reversed UAP
  * in the high byte; bits are consumed in air order (LSB-first within each
  * byte of the packed buffer).
  */
@@ -810,14 +810,13 @@ uint8_t bredr_reverse_byte(uint8_t b)
  * Recover the UAP from the 10-bit header value and the 8-bit HEC.
  *
  * This is the Bluetooth HEC *decode* (inverse of the hardware HEC generation).
- * It mirrors libbtbb's `uap_from_hec` semantics: the 8-bit HEC is run through a
+ * The 8-bit HEC is run through a
  * 10-step LFSR (seeded by the UAP, XOR 0x65 on the MSB, consuming header bits
  * MSB-first) and the result is bit-reversed to obtain the UAP.
  *
  * NOTE: the HEC only constrains the UAP to one of (up to) 36 reachable values
  * for a given header -- it does not uniquely identify the UAP.  The final
- * disambiguation is performed by the payload CRC, exactly as libbtbb does in
- * `crc_check`.  Callers must therefore treat the returned value as a *candidate*
+ * disambiguation is performed by the payload CRC, by the caller.  Callers must therefore treat the returned value as a *candidate*
  * UAP and confirm it with the payload CRC before trusting it.
  */
 uint8_t bredr_decode_uap_from_hec(uint16_t data, uint8_t hec)
@@ -866,7 +865,7 @@ unsigned int bredr_on_air_payload_bits(uint8_t type_code)
  *
  * (64,30) linear block code, polynomial 0260534236651, modified for the
  * barker code.  Row i is XOR'd into the codeword when bit (23-i) of the
- * LAP is set.  Source: libbtbb bluetooth_packet.c (reference only).
+ * LAP is set. 
  * ---------------------------------------------------------------------------*/
 
 static const uint64_t s_sw_matrix[24] = {

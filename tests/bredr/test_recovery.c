@@ -2,13 +2,10 @@
  * @file test_recovery.c
  * @brief Regression test for the native BR/EDR UAP / CLK1-6 recovery backend.
  *
- * Replays golden frame sequences whose on-air bytes were generated
- * OFFLINE by build/golden_gen.c using libbtbb's reference primitives
- * (uap_from_hec, crcgen, WHITENING_DATA).  The frame bytes are therefore
- * independent of the supertooth codec under test -- this is NOT a circular
- * test.  Each sequence ends with a DH1 payload packet carrying a valid CRC,
- * which provides the definitive UAP confirmation (mirroring libbtbb's
- * crc_check).  The test asserts that the backend recovers the expected UAP.
+ * Replays frozen golden frame sequences (golden_vectors.h) whose on-air
+ * bytes were produced independently of the supertooth codec under test.
+ * Each sequence ends with a DH1 payload packet carrying a valid CRC, which
+ * provides the definitive UAP confirmation.  The test asserts that the backend recovers the expected UAP.
  */
 
 #include <stdint.h>

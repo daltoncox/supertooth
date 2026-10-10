@@ -235,8 +235,7 @@ typedef struct
     /**
      * 64-bit sliding window over the incoming bitstream.
      * bit 0 = oldest received bit, bit 63 = newest received bit.
-     * Matches the "host order" representation used by libbtbb's
-     * air_to_host64().
+     * Host-order representation of the air bitstream.
      */
     uint64_t sw_window;
 
