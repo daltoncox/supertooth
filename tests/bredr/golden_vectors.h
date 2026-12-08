@@ -666,6 +666,6 @@ static const golden_case_t golden_cases[] = {
         { 0x0000E3FE07E38E3Fu, 0, {}, 20u },
         { 0x0038E00E3FFC0000u, 56, {0x60u,0xF8u,0x89u,0xE3u,0xDAu,0xD5u,0x14u,}, 22u },
     } },
-    { 0, 0, {{0,0,{}}}},
+    { 0 },
 };
 #endif

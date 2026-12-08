@@ -5,16 +5,8 @@
 #include <string.h>
 
 #include "ble_codec.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "bt_bits.h"
+#include "test_assert.h"
 
 /* Build a frame as the framer would: whitened PDU+CRC in raw_pdu. */
 static void make_frame(ble_frame_t *frame,
@@ -37,9 +29,9 @@ static void make_frame(ble_frame_t *frame,
     uint8_t air[BLE_PDU_MAX_BYTES + BLE_CRC_BYTES];
     memcpy(air, pdu, pdu_bytes);
     uint32_t crc = ble_crc_calc(pdu, pdu_bytes, crc_init) & 0xFFFFFFu;
-    air[pdu_bytes + 0u] = ble_bit_reverse_byte((uint8_t)((crc >> 16u) & 0xFFu));
-    air[pdu_bytes + 1u] = ble_bit_reverse_byte((uint8_t)((crc >> 8u) & 0xFFu));
-    air[pdu_bytes + 2u] = ble_bit_reverse_byte((uint8_t)(crc & 0xFFu));
+    air[pdu_bytes + 0u] = bt_reverse8((uint8_t)((crc >> 16u) & 0xFFu));
+    air[pdu_bytes + 1u] = bt_reverse8((uint8_t)((crc >> 8u) & 0xFFu));
+    air[pdu_bytes + 2u] = bt_reverse8((uint8_t)(crc & 0xFFu));
     ble_dewhiten(air, pdu_bytes + BLE_CRC_BYTES, channel_index);
 
     memcpy(frame->raw_pdu, air, pdu_bytes + BLE_CRC_BYTES);
@@ -239,8 +231,9 @@ static void test_scan_req_and_direct_ind(void)
     unsigned int dlen = 0xDEADu;
     TEST_ASSERT(ble_adv_data_bytes(&pkt.pdu.adv, &dlen) == NULL);
     TEST_ASSERT(dlen == 0u);
-    TEST_ASSERT(ble_adv_addr_bytes(&pkt.pdu.adv) ==
-                pkt.pdu.adv.payload.scan_req.adv_addr.addr);
+    /* The advertiser is the SCAN_REQ target, with the RxAdd kind. */
+    TEST_ASSERT(ble_advertiser_addr(&pkt.pdu.adv) ==
+                &pkt.pdu.adv.payload.scan_req.adv_addr);
 
     /* ADV_DIRECT_IND: AdvA(6) + TargetA(6), no advertising data. */
     const uint8_t direct[14] = {
@@ -274,14 +267,14 @@ static void test_reserved_pdu_type(void)
     TEST_ASSERT(memcmp(pkt.pdu.adv.payload.unknown.payload,
                        &pdu[2], 3u) == 0);
     /* Reserved types expose no advertiser address. */
-    TEST_ASSERT(ble_adv_addr_bytes(&pkt.pdu.adv) == NULL);
-    TEST_ASSERT(ble_adv_addr_bytes(NULL) == NULL);
+    TEST_ASSERT(ble_advertiser_addr(&pkt.pdu.adv) == NULL);
+    TEST_ASSERT(ble_advertiser_addr(NULL) == NULL);
     TEST_ASSERT(ble_adv_data_bytes(NULL, NULL) == NULL);
 }
 
 static void test_data_crc_stamp_trusted(void)
 {
-    /* Data frames are CRC-gated by the framer: the codec trusts the
+    /* Data frames are CRC-gated by the registry: the codec trusts the
      * frame's crc_ok stamp and never recomputes. A corrupted air CRC
      * with a set stamp still decodes crc_ok=1; a clear stamp stays 0. */
     const uint8_t ch = 17u;
@@ -307,17 +300,63 @@ static void test_data_crc_stamp_trusted(void)
 static void test_addr_and_channel_helpers(void)
 {
     const uint8_t a[BLE_ADDR_LEN] = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u};
-    uint64_t key = 0u;
-    ble_addr_bytes_to_u64(a, &key);
-    TEST_ASSERT(key == 0x060504030201u);
+    TEST_ASSERT(ble_addr_to_u64(a) == 0x060504030201u);
 
-    TEST_ASSERT(ble_rf_to_le_channel(0u) == 37u);
-    TEST_ASSERT(ble_rf_to_le_channel(12u) == 38u);
-    TEST_ASSERT(ble_rf_to_le_channel(39u) == 39u);
-    TEST_ASSERT(ble_rf_to_le_channel(1u) == 0u);
-    TEST_ASSERT(ble_rf_to_le_channel(11u) == 10u);
-    TEST_ASSERT(ble_rf_to_le_channel(13u) == 11u);
-    TEST_ASSERT(ble_rf_to_le_channel(38u) == 36u);
+    char buf[BLE_ADDR_STR_LEN];
+    ble_format_addr(buf, a);
+    TEST_ASSERT(strcmp(buf, "06:05:04:03:02:01") == 0);
+
+    /* Subtype from the top two bits of the most significant byte. */
+    ble_address_t addr = {{0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0xC6u}, BLE_ADDR_PUBLIC};
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(&addr), "PUBLIC") == 0);
+    addr.kind = BLE_ADDR_RANDOM;
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(&addr), "STATIC") == 0);
+    addr.addr[5] = 0x86u;
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(&addr), "RESERVED") == 0);
+    addr.addr[5] = 0x46u;
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(&addr), "RESOLVABLE") == 0);
+    addr.addr[5] = 0x06u;
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(&addr), "NONRESOLVABLE") == 0);
+    TEST_ASSERT(strcmp(ble_addr_subtype_name(NULL), "") == 0);
+
+    TEST_ASSERT(ble_channel_number_for_rf(0u) == 37u);
+    TEST_ASSERT(ble_channel_number_for_rf(12u) == 38u);
+    TEST_ASSERT(ble_channel_number_for_rf(39u) == 39u);
+    TEST_ASSERT(ble_channel_number_for_rf(1u) == 0u);
+    TEST_ASSERT(ble_channel_number_for_rf(11u) == 10u);
+    TEST_ASSERT(ble_channel_number_for_rf(13u) == 11u);
+    TEST_ASSERT(ble_channel_number_for_rf(38u) == 36u);
+}
+
+static void test_ad_iterator(void)
+{
+    /* Flags, 16-bit UUID list, zero-length padding, then trailing junk. */
+    const uint8_t adv[] = {
+        0x02, BLE_AD_FLAGS, 0x06,
+        0x05, BLE_AD_UUID16_COMPLETE, 0x0D, 0x18, 0x0F, 0x18,
+        0x00,
+        0x03, 0xFF, 0x01,
+    };
+    unsigned int pos = 0u;
+    ble_ad_struct_t ad;
+    TEST_ASSERT(ble_ad_next(adv, sizeof(adv), &pos, &ad));
+    TEST_ASSERT(ad.type == BLE_AD_FLAGS && ad.len == 1u && ad.data[0] == 0x06);
+    TEST_ASSERT(ble_ad_next(adv, sizeof(adv), &pos, &ad));
+    TEST_ASSERT(ad.type == BLE_AD_UUID16_COMPLETE && ad.len == 4u);
+    TEST_ASSERT(ad.data == &adv[5]);
+    TEST_ASSERT(!ble_ad_next(adv, sizeof(adv), &pos, &ad)); /* padding stops */
+
+    /* A structure overrunning the buffer is not returned. */
+    const uint8_t overrun[] = {0x05, BLE_AD_NAME_COMPLETE, 'A', 'B'};
+    pos = 0u;
+    TEST_ASSERT(!ble_ad_next(overrun, sizeof(overrun), &pos, &ad));
+    pos = 0u;
+    TEST_ASSERT(!ble_ad_next(NULL, 0u, &pos, &ad));
+
+    TEST_ASSERT(ble_ad_uuid_list_width(BLE_AD_UUID16_INCOMPLETE) == 2u);
+    TEST_ASSERT(ble_ad_uuid_list_width(BLE_AD_SOLICIT_UUID32) == 4u);
+    TEST_ASSERT(ble_ad_uuid_list_width(BLE_AD_UUID128_COMPLETE) == 16u);
+    TEST_ASSERT(ble_ad_uuid_list_width(BLE_AD_SERVICE_DATA16) == 0u);
 }
 
 static void test_name_manuf_parse(void)
@@ -351,14 +390,9 @@ int main(void)
     test_scan_req_and_direct_ind();
     test_reserved_pdu_type();
     test_data_crc_stamp_trusted();
+    test_ad_iterator();
     test_addr_and_channel_helpers();
     test_name_manuf_parse();
 
-    if (g_failures)
-    {
-        printf("test_ble_data_codec: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_ble_data_codec: OK\n");
-    return 0;
+    return test_finish("test_ble_data_codec");
 }

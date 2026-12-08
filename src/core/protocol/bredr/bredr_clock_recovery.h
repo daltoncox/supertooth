@@ -2,12 +2,9 @@
  * @file bredr_clock_recovery.h
  * @brief BR/EDR UAP / CLK1-6 clock recovery and tracking.
  *
- * Native UAP/CLK1-6 recovery.  All low-level
- * primitives (1/3 and 2/3 FEC decode, dewhitening, HEC/CRC verification) are
- * provided by bredr_codec.c; this module implements only the recovery
- * orchestration (the 64 clock-candidate solve) and ongoing clock tracking on
- * top of them.  Every function operates directly on a bredr_link_t: the
- * link owns the recovery working state and the tracked clock_offset.
+ * Recovery orchestration (the 64 CLK1-6 candidate solve) and ongoing clock
+ * tracking, built on the bredr_codec primitives. Every function operates on
+ * a bredr_link_t, which owns the working state and the tracked clock_offset.
  *
  * The single entry point is bredr_recovery_process(): while the link has no
  * confirmed clock it acquires the UAP and clock offset, and once those are
@@ -18,7 +15,6 @@
 #define BREDR_CLOCK_RECOVERY_H
 
 #include <stdint.h>
-#include <stdio.h>
 
 #include "bredr_link.h"
 
@@ -48,17 +44,6 @@ void bredr_recovery_reset(bredr_link_t *link);
  */
 int bredr_recovery_process(bredr_link_t *link,
                            const bredr_event_t *event);
-
-/**
- * @brief Enable recording of every acquired frame to a binary dump file.
- *
- * When @p file is non-NULL, each header fed to acquisition is appended in a
- * self-describing binary format so it can be replayed offline (see
- * test_replay_frame_dump).  Pass NULL to disable.  The file is owned by the
- * caller, who is responsible for opening/closing it; this module never closes
- * it.
- */
-void bredr_recovery_set_frame_dump(FILE *file);
 
 #ifdef __cplusplus
 }

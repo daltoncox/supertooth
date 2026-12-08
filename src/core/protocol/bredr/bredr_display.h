@@ -1,3 +1,8 @@
+/**
+ * @file bredr_display.h
+ * @brief BR/EDR presentation helpers shared by the CLI and the GUI backend.
+ */
+
 #ifndef BREDR_DISPLAY_H
 #define BREDR_DISPLAY_H
 
@@ -5,22 +10,45 @@
 #include <stdint.h>
 
 #include "bredr_bitstream_decoder.h"
-#include "receive_event_models.h"
+#include "bredr_codec.h"
 #include "device_models.h"
+#include "receive_event_models.h"
 
-void bredr_print_packet_details(const bredr_frame_t *frame,
-                                const bredr_connection_snapshot_t *connection,
-                                const rx_metadata_t *meta);
-void bredr_print_packet_summary_line(unsigned long packet_no,
-                                     const bredr_frame_t *frame,
-                                     const bredr_connection_snapshot_t *connection,
-                                     const rx_metadata_t *meta);
-void bredr_print_connection_snapshot(const bredr_connection_snapshot_t *connection);
-void bredr_print_rssi_snapshot(unsigned long packet_no,
-                               const bredr_frame_t *frame,
-                               const rx_metadata_t *meta,
-                               const bredr_connection_snapshot_t *const *connections,
-                               size_t count,
-                               unsigned int master_clock_mhz);
-
+#ifdef __cplusplus
+extern "C" {
 #endif
+
+/**
+ * @brief Decode @p frame with the UAP and CLK1-6 tracked for its connection.
+ *
+ * @p out is always filled. Without a connection that has both a UAP and a
+ * clock, nothing is decoded and out->limit is MISSING_CONTEXT (for frames
+ * with a header).
+ *
+ * @return 0 when the header decoded (see bredr_decode_frame), -1 otherwise.
+ */
+int bredr_decode_with_connection(const bredr_frame_t *frame,
+                                 const bredr_connection_snapshot_t *conn,
+                                 const rx_metadata_t *meta,
+                                 bredr_packet_t *out);
+
+/**
+ * @brief Source/destination labels for a decoded packet.
+ *
+ * The central transmits in even slots (CLK1 == 0); the peripheral is named by
+ * LT_ADDR ("Broadcast" for 0).
+ */
+void bredr_format_direction(const bredr_decoded_header_t *hdr, uint8_t clk6,
+                            char *src, size_t src_len,
+                            char *dst, size_t dst_len);
+
+/** Print the multi-line packet report used by the CLI full view. */
+void bredr_print_packet_details(const bredr_frame_t *frame,
+                                const bredr_connection_snapshot_t *conn,
+                                const rx_metadata_t *meta);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BREDR_DISPLAY_H */

@@ -69,28 +69,6 @@ static inline const char *receiver_phy_name(receiver_phy_t phy)
     }
 }
 
-/**
- * @brief Return the symbol rate in symbols/second for @p phy, or 0 if unknown.
- *
- * For coded PHYs this is the on-air symbol rate (not the data rate):
- *  - LE Coded S=2: 500 ksym/s (1 Msps × 1/2)
- *  - LE Coded S=8: 125 ksym/s (1 Msps × 1/8)
- */
-static inline unsigned int receiver_phy_symbol_rate(receiver_phy_t phy)
-{
-    switch (phy)
-    {
-    case RECEIVER_PHY_BR:           return 1000000u;   /* 1 Msps */
-    case RECEIVER_PHY_EDR_2M:       return 2000000u;   /* 2 Msps */
-    case RECEIVER_PHY_EDR_3M:       return 3000000u;   /* 3 Msps */
-    case RECEIVER_PHY_LE_1M:        return 1000000u;   /* 1 Msps */
-    case RECEIVER_PHY_LE_2M:        return 2000000u;   /* 2 Msps */
-    case RECEIVER_PHY_LE_CODED_S2:  return 500000u;    /* 500 ksym/s */
-    case RECEIVER_PHY_LE_CODED_S8:  return 125000u;    /* 125 ksym/s */
-    default:                        return 0u;
-    }
-}
-
 #ifdef __cplusplus
 }
 #endif

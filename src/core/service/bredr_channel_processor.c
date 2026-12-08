@@ -1,176 +1,147 @@
 #include "bredr_channel_processor.h"
 
-#include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
-#include "radio_common.h"
 #include "rssi_measurements.h"
-#include "channelizer_bank.h"
-#include "session.h"
 
-/* The demodulator is fixed at 2 samples per symbol (the channelizer's
- * 2 Msps output for 1 Msym/s). */
-_Static_assert(BREDR_SESSION_SAMPLES_PER_SYMBOL == GFSK_DEMOD_SAMPLES_PER_SYMBOL,
-               "channel stream rate must match the GFSK demodulator");
-
-#ifndef RECEIVER_SOURCE_ID_DEFAULT
-#define RECEIVER_SOURCE_ID_DEFAULT 0u
-#endif
-
-static rx_metadata_t bredr_make_metadata(uint64_t radio_start_sample_index,
-                                         uint32_t radio_sample_rate_hz,
-                                         uint32_t center_frequency_hz,
-                                         uint16_t channel_index,
-                                         float rssi_dbr)
-{
-    rx_metadata_t meta = {
-        .source_id = RECEIVER_SOURCE_ID_DEFAULT,
-        .radio_start_sample_index = radio_start_sample_index,
-        .radio_sample_rate_hz = radio_sample_rate_hz,
-        .center_frequency_hz = center_frequency_hz,
-        .channel_index = channel_index,
-        .rssi_dbr = rssi_dbr,
-    };
-    return meta;
-}
+/* Header-start latch offsets, in decimated samples back from / forward of
+ * the sync-word start. Clock recovery is calibrated against these values.
+ * Note they are the sync-word and sync+trailer lengths in *bits* (64, 68),
+ * applied on the 2-samples-per-symbol grid, so the net stamp is ac_end + 4
+ * samples. */
+#define BREDR_SYNC_WORD_SAMPLES      64u
+#define BREDR_SYNC_TO_HEADER_SAMPLES 68u
 
 int bredr_channel_processor_init(bredr_channel_processor_t *proc,
-                                 uint16_t rf_channel_index)
+                                 uint16_t rf_channel_index,
+                                 const bredr_channel_config_t *cfg,
+                                 collector_t *out, bool debug)
 {
-    if (!proc)
+    if (!proc || !cfg)
         return -1;
-    /* Stream layout lives on the pre-configured reader (service fills it
-     * before this runs). No memset here: it would wipe that configuration. */
-    if (proc->reader.view_stride == 0u)
+    if (channel_rx_init(&proc->rx, out, debug) != 0)
         return -1;
 
-    proc->rf_channel_index    = rf_channel_index;
-    proc->frequency_offset_hz = 0;
-    proc->center_frequency_hz = proc->reader.view_center_hz;
-    proc->samps_per_symbol    = BREDR_SESSION_SAMPLES_PER_SYMBOL;
+    proc->rf_channel_index   = rf_channel_index;
+    proc->lap_filter_enabled = cfg->lap_filter_enabled;
+    proc->lap_filter         = cfg->lap_filter & BREDR_LAP_MASK;
+    bredr_bitstream_decoder_init(&proc->decoder, cfg->max_ac_errors);
 
-    /* Cached from the reader for the hot loop. */
-    proc->input_decimation = proc->reader.view_decimation;
-    proc->rssi_cal_db      = proc->reader.view_rssi_cal_db;
-
-    gfsk_demod_init(&proc->demodulator);
-
-    bredr_bitstream_decoder_init(&proc->decoder);
-
-    proc->prev_state               = BREDR_SEARCHING;
-    proc->noise_floor_linear       = 0.0f;
-    proc->noise_floor_initialized  = 0u;
-    proc->pending_rssi_dbr         = RECEIVER_RSSI_INVALID;
-    proc->pending_rssi_valid       = 0;
-    proc->pending_header_abs_radio = 0u;
-    proc->pending_header_valid     = 0;
-    proc->prev_block_end_radio     = 0u;
-    proc->has_prev_block           = 0;
-    proc->valid_packets            = 0ul;
-    proc->dbg_blocks_seen          = 0u;
-    proc->active                   = 1;
-    /* session + reader left as the caller set them. */
+    proc->prev_state           = BREDR_SEARCHING;
+    proc->pending_rssi_dbr     = RSSI_INVALID;
+    proc->pending_header_radio = 0u;
+    proc->pending_header_valid = false;
+    proc->prev_block_end_radio = 0u;
+    proc->has_prev_block       = false;
     return 0;
 }
 
 void bredr_channel_processor_destroy(bredr_channel_processor_t *proc)
 {
     if (!proc) return;
-    sample_reader_destroy(&proc->reader);
+    sample_reader_destroy(&proc->rx.reader);
     memset(proc, 0, sizeof(*proc));
 }
 
-static int emit_frame(bredr_channel_processor_t *proc,
-                      unsigned int end_decim_sample,
-                      unsigned int decim_out,
-                      unsigned long abs_block_base_radio)
+/* Access-code detection completed on decimated sample @p sample: measure
+ * the RSSI over the access code and latch the header-start timestamp for
+ * the packet now being collected. */
+static void bredr_channel_latch_access_code(bredr_channel_processor_t *proc,
+                                            const float complex *samples,
+                                            unsigned int count,
+                                            uint64_t base_radio,
+                                            unsigned int sample)
 {
-    bredr_frame_t frame;
-    if (bredr_bitstream_decoder_get_frame(&proc->decoder, &frame) != 0) return -1;
+    /* The AC occupies the BREDR_AC_DETECT_SAMPLES samples ending one symbol
+     * past @p sample. */
+    unsigned int ac_end = sample + CHANNEL_RX_SAMPLES_PER_SYMBOL;
+    unsigned int start = 0u, end = 0u;
+    rssi_access_code_window(ac_end, BREDR_AC_DETECT_SAMPLES, count, &start, &end);
+    proc->pending_rssi_dbr = rssi_window_dbr(samples, start, end);
 
-    /* RSSI was measured over the access code when it was detected (see
-     * process_block): a fixed-length, signal-only window on constant-envelope
-     * GFSK, identical for every packet type.  Measuring here at completion
-     * instead would span the decoder's fixed maximum-length collection body
-     * (5 slots) and dilute the average with whatever post-packet content
-     * (idle floor, interference, block-end clamping) filled the rest of the
-     * window -- measured at ~30 dB of packet-to-packet scatter for one
-     * stationary device. */
-    float rssi_dbr = proc->pending_rssi_valid ? proc->pending_rssi_dbr
-                                              : RECEIVER_RSSI_INVALID;
-    proc->pending_rssi_dbr   = RECEIVER_RSSI_INVALID;
-    proc->pending_rssi_valid = 0;
-    rssi_dbr += proc->rssi_cal_db;
-
-    /* Radio sample index = the latched header-start stamp when available (see
-     * the field docs in the header): it sits a fixed 68 us after the access
-     * code regardless of RF holes spanned during collection.  Without it
-     * (unlocatable access code, e.g. straddling a dropped block), fall back
-     * to the collection-end stamp. */
-    uint64_t abs_radio;
-    if (proc->pending_header_valid)
-        abs_radio = proc->pending_header_abs_radio;
+    /* The sync word starts BREDR_SYNC_WORD_SAMPLES before ac_end; when that
+     * lies in the previous block, locate it from that block's trailing edge
+     * (only if the two blocks are contiguous). */
+    const uint64_t decim = proc->rx.decimation;
+    const uint64_t header_offset = BREDR_SYNC_TO_HEADER_SAMPLES * decim;
+    if (ac_end >= BREDR_SYNC_WORD_SAMPLES)
+    {
+        proc->pending_header_radio =
+            channel_rx_radio_index(&proc->rx, base_radio,
+                                   ac_end - BREDR_SYNC_WORD_SAMPLES) +
+            header_offset;
+        proc->pending_header_valid = true;
+    }
+    else if (proc->has_prev_block && proc->prev_block_end_radio == base_radio)
+    {
+        proc->pending_header_radio =
+            proc->prev_block_end_radio -
+            (uint64_t)(BREDR_SYNC_WORD_SAMPLES - ac_end) * decim +
+            header_offset;
+        proc->pending_header_valid = true;
+    }
     else
     {
-        unsigned int end_sample = end_decim_sample + proc->samps_per_symbol;
-        if (end_sample > decim_out)
-            end_sample = decim_out;
-        abs_radio = abs_block_base_radio +
-            (uint64_t)end_sample * (uint64_t)proc->input_decimation;
+        proc->pending_header_valid = false;
     }
-    proc->pending_header_valid = 0;
-
-    rx_metadata_t meta = bredr_make_metadata(
-        abs_radio,
-        proc->input_decimation * 2000000u,
-        proc->center_frequency_hz,
-        proc->rf_channel_index,
-        rssi_dbr);
-
-    if (proc->session && proc->session->config.debug)
-    {
-        uint32_t rxclk = (uint32_t)((abs_radio * 1600u + 10000000u) / 20000000u);
-        fprintf(stderr, "[timing ch=%u] abs_radio=%llu rxclk=%u\n",
-                proc->rf_channel_index,
-                (unsigned long long)abs_radio, rxclk);
-    }
-
-    bredr_event_t event = { .meta = meta, .frame = frame };
-
-    if (proc->session)
-    {
-        session_t *s = proc->session;
-        if (s->bredr_cfg.lap_filter_enabled &&
-            ((frame.lap & 0xFFFFFFu) != s->bredr_cfg.lap_filter))
-            return 0;
-        /* Hand the decoded event to the BR/EDR collector thread; the worker
-         * releases its sample block immediately after, decoupling block-pool
-         * lifetime from tracking + presentation cost. */
-        collector_submit(&s->bredr_collector, &event);
-    }
-
-    return 0;
 }
 
-int bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
+/* The decoder completed a frame on decimated sample @p sample of the
+ * current block: stamp it with the latched access-code RSSI/timestamp and
+ * submit it. */
+static void bredr_channel_emit(bredr_channel_processor_t *proc,
+                               unsigned int count, uint64_t base_radio,
+                               unsigned int sample)
+{
+    bredr_event_t event;
+    if (bredr_bitstream_decoder_get_frame(&proc->decoder, &event.frame) != 0)
+        return;
+
+    float rssi_dbr = proc->pending_rssi_dbr;
+    proc->pending_rssi_dbr = RSSI_INVALID;
+
+    /* Prefer the latched header-start stamp (see the field docs). Without it
+     * (unlocatable access code, e.g. straddling a dropped block), fall back
+     * to the collection-end position. */
+    uint64_t radio_index;
+    if (proc->pending_header_valid)
+    {
+        radio_index = proc->pending_header_radio;
+    }
+    else
+    {
+        unsigned int end = sample + CHANNEL_RX_SAMPLES_PER_SYMBOL;
+        if (end > count)
+            end = count;
+        radio_index = channel_rx_radio_index(&proc->rx, base_radio, end);
+    }
+    proc->pending_header_valid = false;
+
+    event.meta = channel_rx_metadata(&proc->rx, radio_index,
+                                     proc->rf_channel_index, rssi_dbr);
+
+    if (proc->rx.debug)
+    {
+        const uint64_t rate = event.meta.radio_sample_rate_hz;
+        uint32_t rxclk = (uint32_t)((radio_index * 1600u + rate / 2u) / rate);
+        fprintf(stderr, "[timing ch=%u] abs_radio=%llu rxclk=%u\n",
+                proc->rf_channel_index, (unsigned long long)radio_index, rxclk);
+    }
+
+    if (proc->lap_filter_enabled &&
+        (event.frame.lap & BREDR_LAP_MASK) != proc->lap_filter)
+        return;
+    collector_submit(proc->rx.out, &event);
+}
+
+void bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
                                             const float complex *samples,
                                             unsigned int count,
                                             uint64_t base_radio)
 {
-    if (!proc || !proc->active || !samples) return -1;
+    channel_rx_debug_block(&proc->rx, "bredr_proc", proc->rf_channel_index, count);
 
-    unsigned int decim_out = count;
-
-    int dbg = proc->session ? proc->session->config.debug : 0;
-    if (dbg && proc->dbg_blocks_seen < 4u)
-        fprintf(stderr,
-                "[bredr_proc ch=%u] block #%u: decim_out=%u\n",
-                proc->rf_channel_index, proc->dbg_blocks_seen,
-                decim_out);
-    proc->dbg_blocks_seen++;
-
-    unsigned int num_bits = decim_out / proc->samps_per_symbol;
+    const unsigned int num_bits = count / CHANNEL_RX_SAMPLES_PER_SYMBOL;
     /* Demodulate a chunk at a time (bit scratch on the stack), then walk
      * its bits through the decoder. */
     uint8_t bits[GFSK_DEMOD_CHUNK_SYMBOLS];
@@ -179,84 +150,30 @@ int bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
         unsigned int n = num_bits - s0;
         if (n > GFSK_DEMOD_CHUNK_SYMBOLS)
             n = GFSK_DEMOD_CHUNK_SYMBOLS;
-        gfsk_demod_execute(&proc->demodulator,
-                           &samples[s0 * proc->samps_per_symbol], n, bits);
+        gfsk_demod_execute(&proc->rx.demod,
+                           &samples[s0 * CHANNEL_RX_SAMPLES_PER_SYMBOL], n, bits);
 
         for (unsigned int j = 0u; j < n; j++)
         {
-            unsigned int sample_index = (s0 + j) * proc->samps_per_symbol;
-            uint8_t bit = bits[j];
-
-            bredr_status_t status = bredr_bitstream_decoder_push_bit(&proc->decoder, bit);
+            unsigned int sample = (s0 + j) * CHANNEL_RX_SAMPLES_PER_SYMBOL;
+            bredr_status_t status = bredr_bitstream_decoder_push_bit(&proc->decoder, bits[j]);
 
             if (proc->prev_state == BREDR_SEARCHING && status != BREDR_SEARCHING)
-            {
-                /* Access-code detection completed on this bit: the AC occupies
-                 * the BREDR_AC_DETECT_SAMPLES samples ending one symbol past
-                 * sample_index.  Measure RSSI now, over that fixed signal-only
-                 * window; emit_frame reports this pending value when the packet
-                 * completes. */
-                unsigned int ac_end = sample_index + proc->samps_per_symbol;
-                unsigned int i_start = 0u, i_end = 0u, i_idle = 0u;
-                receiver_rssi_access_code_window(ac_end, BREDR_AC_DETECT_SAMPLES,
-                                                 decim_out,
-                                                 &i_start, &i_end, &i_idle);
-                proc->pending_rssi_dbr = receiver_rssi_signal_dbr(
-                    samples, i_start, i_end, i_idle,
-                    &proc->noise_floor_linear, &proc->noise_floor_initialized,
-                    RECEIVER_RSSI_INVALID);
-                proc->pending_rssi_valid = !isnan(proc->pending_rssi_dbr);
-
-                /* Latch the header-start timestamp now, for the same reason:
-                 * the 64-bit sync word ends at ac_end, so it starts at
-                 * ac_end - 64 (decimated samples) and the header follows the
-                 * 4-bit trailer 68 samples later.  emit_frame stamps the packet
-                 * with this instead of the collection-end position, keeping the
-                 * header-to-stamp distance hole-independent (see field docs). */
-                int sync_start = (int)ac_end - 64;
-                if (sync_start >= 0)
-                {
-                    uint64_t abs_sync = base_radio +
-                        (uint64_t)sync_start * (uint64_t)proc->input_decimation;
-                    proc->pending_header_abs_radio =
-                        abs_sync + 68u * (uint64_t)proc->input_decimation;
-                    proc->pending_header_valid = 1;
-                }
-                else if (proc->has_prev_block &&
-                         proc->prev_block_end_radio == base_radio)
-                {
-                    proc->pending_header_abs_radio =
-                        proc->prev_block_end_radio -
-                        (uint64_t)(-sync_start) * (uint64_t)proc->input_decimation +
-                        68u * (uint64_t)proc->input_decimation;
-                    proc->pending_header_valid = 1;
-                }
-                else
-                {
-                    proc->pending_header_valid = 0;
-                }
-            }
+                bredr_channel_latch_access_code(proc, samples, count, base_radio, sample);
 
             if (status == BREDR_ERROR)
             {
-                proc->pending_rssi_dbr   = RECEIVER_RSSI_INVALID;
-                proc->pending_rssi_valid = 0;
-                proc->pending_header_valid = 0;
+                proc->pending_rssi_dbr = RSSI_INVALID;
+                proc->pending_header_valid = false;
             }
-
             proc->prev_state = status;
 
             if (status == BREDR_VALID_PACKET)
-            {
-                proc->valid_packets++;
-                emit_frame(proc, sample_index, decim_out, base_radio);
-            }
+                bredr_channel_emit(proc, count, base_radio, sample);
         }
     }
     /* Remember this block's trailing edge so an access code detected at the
-     * top of the next block can still be located (see the latch above). */
-    proc->prev_block_end_radio = base_radio +
-        (uint64_t)decim_out * (uint64_t)proc->input_decimation;
-    proc->has_prev_block = 1;
-    return 0;
+     * top of the next block can still be located. */
+    proc->prev_block_end_radio = channel_rx_radio_index(&proc->rx, base_radio, count);
+    proc->has_prev_block = true;
 }

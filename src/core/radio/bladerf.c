@@ -1,6 +1,6 @@
 #include "bladerf.h"
-
-#if HAVE_BLADERF
+#include "radio_backend.h"
+#include "flag_util.h"
 
 #include <libbladeRF.h>
 
@@ -52,111 +52,16 @@ typedef struct
     _Atomic unsigned int stop_requested;
 
     /* Latched at configure time (the RX thread only reads). */
-    uint64_t lo_freq_hz;
-    uint32_t sample_rate;
-    int gain_db;
     int use_sc8;
 } bladerf_radio_t;
 
-static inline float complex bladerf_iq16_to_complex(const int16_t *samples,
-                                                    unsigned int sample_index)
+/* SC16_Q11: 12-bit samples in int16, [-2048, 2047] -> [-1.0, 1.0). */
+static void bladerf_convert_iq16(float complex *dst, const void *src,
+                                 unsigned int first, unsigned int n)
 {
-    return samples[2u * sample_index] / 2048.0f +
-           (samples[2u * sample_index + 1u] / 2048.0f) * _Complex_I;
-}
-
-/* 8-bit native DAC format: [-128, 127] maps to [-1.0, 1.0), same scaling
- * as the HackRF backend. */
-static inline float complex bladerf_iq8_to_complex(const int8_t *samples,
-                                                   unsigned int sample_index)
-{
-    return samples[2u * sample_index] / 128.0f +
-           (samples[2u * sample_index + 1u] / 128.0f) * _Complex_I;
-}
-
-/* Push @p num_samples (interleaved int16 I/Q) into the dispatcher in
- * SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES pieces, exactly like hackrf_rx_cb, so
- * every backend degrades identically under overload. Returns 0 on success,
- * -1 when stop was requested mid-push. */
-static int bladerf_push_samples16(bladerf_radio_t *radio,
-                                  const int16_t *samples,
-                                  unsigned int num_samples)
-{
-    unsigned int off = 0u;
-
-    while (off < num_samples)
-    {
-        unsigned int n = num_samples - off;
-        sample_block_t *block;
-        if (n > SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES)
-            n = SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES;
-        if (atomic_load_explicit(&radio->stop_requested,
-                                 memory_order_acquire) != 0u)
-            return -1;
-        block = sample_dispatcher_acquire_block(radio->dispatcher);
-        if (!block)
-        {
-            sample_dispatcher_note_drop(radio->dispatcher,
-                                        radio->debug_enabled);
-            /* Keep the sample timeline truthful across the drop (same
-             * reasoning as hackrf_rx_cb): the dropped chunk's duration must
-             * still advance the clock downstream rx_clk_1600/CLKN derive. */
-            radio->samples_received += (uint64_t)(num_samples - off);
-            return 0;
-        }
-        block->num_samples = n;
-        block->block_base_sample = radio->samples_received;
-        radio->samples_received += n;
-        for (unsigned int i = 0u; i < n; i++)
-            block->samples[i] = bladerf_iq16_to_complex(samples, off + i);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        sample_dispatcher_push_block(radio->dispatcher, block);
-        sample_block_release(block);
-        off += n;
-    }
-    return 0;
-}
-
-/* 8-bit variant of the above (interleaved int8 I/Q from SC8_Q7 streams).
- * Kept as a separate loop so the per-sample hot path has no format
- * branch at 80 Msps. */
-static int bladerf_push_samples8(bladerf_radio_t *radio,
-                                 const int8_t *samples,
-                                 unsigned int num_samples)
-{
-    unsigned int off = 0u;
-
-    while (off < num_samples)
-    {
-        unsigned int n = num_samples - off;
-        sample_block_t *block;
-        if (n > SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES)
-            n = SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES;
-        if (atomic_load_explicit(&radio->stop_requested,
-                                 memory_order_acquire) != 0u)
-            return -1;
-        block = sample_dispatcher_acquire_block(radio->dispatcher);
-        if (!block)
-        {
-            sample_dispatcher_note_drop(radio->dispatcher,
-                                        radio->debug_enabled);
-            /* Keep the sample timeline truthful across the drop (same
-             * reasoning as hackrf_rx_cb): the dropped chunk's duration must
-             * still advance the clock downstream rx_clk_1600/CLKN derive. */
-            radio->samples_received += (uint64_t)(num_samples - off);
-            return 0;
-        }
-        block->num_samples = n;
-        block->block_base_sample = radio->samples_received;
-        radio->samples_received += n;
-        for (unsigned int i = 0u; i < n; i++)
-            block->samples[i] = bladerf_iq8_to_complex(samples, off + i);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
-        sample_dispatcher_push_block(radio->dispatcher, block);
-        sample_block_release(block);
-        off += n;
-    }
-    return 0;
+    const int16_t *s = (const int16_t *)src + 2u * first;
+    for (unsigned int i = 0u; i < n; i++)
+        dst[i] = s[2u * i] / 2048.0f + (s[2u * i + 1u] / 2048.0f) * _Complex_I;
 }
 
 static void *bladerf_rx_thread(void *arg)
@@ -183,13 +88,11 @@ static void *bladerf_rx_thread(void *arg)
         return NULL;
     }
 
-    while (atomic_load_explicit(&radio->stop_requested,
-                                memory_order_acquire) == 0u)
+    while (!flag_is_set(&radio->stop_requested))
     {
         int status = bladerf_sync_rx(radio->device, buf, gulp, NULL,
                                      BLADERF_RX_TIMEOUT_MS);
-        if (atomic_load_explicit(&radio->stop_requested,
-                                 memory_order_acquire) != 0u)
+        if (flag_is_set(&radio->stop_requested))
             break;
         if (status != 0)
         {
@@ -206,16 +109,12 @@ static void *bladerf_rx_thread(void *arg)
                     bladerf_strerror(status));
             break;
         }
-        if (use_sc8)
-        {
-            if (bladerf_push_samples8(radio, (const int8_t *)buf, gulp) != 0)
-                break;
-        }
-        else
-        {
-            if (bladerf_push_samples16(radio, (const int16_t *)buf, gulp) != 0)
-                break;
-        }
+        /* Separate converters keep the per-sample hot path free of a
+         * format branch at 80 Msps. */
+        if (radio_push_live(radio->dispatcher, &radio->samples_received, buf,
+                            gulp, use_sc8 ? radio_convert_iq8 : bladerf_convert_iq16,
+                            &radio->stop_requested, radio->debug_enabled) != 0)
+            break;
 
         iters++;
         if (radio->debug_enabled && (iters % 500u) == 0u)
@@ -226,6 +125,117 @@ static void *bladerf_rx_thread(void *arg)
 
     free(buf);
     return NULL;
+}
+
+#define BLADERF_VERSION_FMT "%u.%u.%u"
+#define BLADERF_VERSION_ARGS(v) \
+    (unsigned)(v).major, (unsigned)(v).minor, (unsigned)(v).patch
+
+/* True when @p v is at least major.minor. */
+static bool bladerf_version_at_least(const struct bladerf_version *v,
+                                     unsigned int major, unsigned int minor)
+{
+    return v->major > major || (v->major == major && v->minor >= minor);
+}
+
+static void bladerf_print_versions(const struct bladerf_version *lib,
+                                   const struct bladerf_version *fw,
+                                   const struct bladerf_version *fpga)
+{
+    fprintf(stderr,
+            "[bladerf] versions: lib " BLADERF_VERSION_FMT
+            ", fw " BLADERF_VERSION_FMT ", fpga " BLADERF_VERSION_FMT "\n",
+            BLADERF_VERSION_ARGS(*lib), BLADERF_VERSION_ARGS(*fw),
+            BLADERF_VERSION_ARGS(*fpga));
+}
+
+/*
+ * Firmware/libbladeRF/FPGA compatibility gate. FX3 firmware v2.6.0 switched
+ * the FX3<->FPGA streaming interface to 4x-larger GPIF buffers (2048
+ * samples/message, up from 512), which requires libbladeRF >= 2.6.0 and
+ * FPGA >= 0.16.0 on the host side. Upstream handles every mismatch EXCEPT
+ * one by falling back to legacy 512-sample framing (new lib adapts to old
+ * firmware; old lib still frames correctly while the FPGA stays < 0.16).
+ * The single un-adaptable combo is old lib + new FW + new FPGA: the old
+ * host stack silently mis-frames the stream and delivers 4x the configured
+ * sample rate (DSP saturates every core, drops nearly every block, decodes
+ * nothing). Fail fast only there; warn and continue everywhere else so
+ * users can still open the device to reflash it.
+ * @return 0 to continue, BLADERF_ERR_UPDATE_FW for the broken combo.
+ */
+static int bladerf_check_versions(struct bladerf *dev, int debug_enabled)
+{
+    struct bladerf_version lib, fw, fpga;
+
+    memset(&lib, 0, sizeof(lib));
+    memset(&fw, 0, sizeof(fw));
+    memset(&fpga, 0, sizeof(fpga));
+    bladerf_version(&lib);
+
+    if (bladerf_fw_version(dev, &fw) != 0 || !bladerf_version_at_least(&fw, 2u, 6u))
+    {
+        /* Older firmware: legacy framing everywhere. Best-effort version
+         * line; the FPGA query fails when no image is loaded (stays 0.0.0). */
+        if (debug_enabled)
+        {
+            (void)bladerf_fpga_version(dev, &fpga);
+            bladerf_print_versions(&lib, &fw, &fpga);
+        }
+        return 0;
+    }
+
+    const bool lib_ok = bladerf_version_at_least(&lib, 2u, 6u);
+    const bool fpga_known = bladerf_fpga_version(dev, &fpga) == 0;
+    const bool fpga_loaded = fpga_known && bladerf_is_fpga_configured(dev) == 1 &&
+                             (fpga.major != 0u || fpga.minor != 0u || fpga.patch != 0u);
+    const bool fpga_ok = !fpga_loaded || bladerf_version_at_least(&fpga, 0u, 16u);
+    /* New FPGA means the 2048-sample framing is actually on the wire; an
+     * old lib cannot parse it. Old/absent FPGA means legacy 512-sample
+     * framing, which the old lib still reads. */
+    const bool fpga_new = fpga_loaded && fpga_ok;
+
+    bladerf_print_versions(&lib, &fw, &fpga);
+    if (!lib_ok && fpga_new)
+    {
+        fprintf(stderr,
+                "[bladerf] FX3 firmware " BLADERF_VERSION_FMT " with FPGA "
+                BLADERF_VERSION_FMT " uses 2048-sample framing, which requires "
+                "libbladeRF >= 2.6.0, but have libbladeRF " BLADERF_VERSION_FMT ".\n",
+                BLADERF_VERSION_ARGS(fw), BLADERF_VERSION_ARGS(fpga),
+                BLADERF_VERSION_ARGS(lib));
+        fprintf(stderr,
+                "[bladerf] With this mismatch the device streams at "
+                "4x the configured sample rate (all cores saturated, "
+                "no packets decoded). Upgrade libbladeRF (see "
+                "packaging/build-bladerf-linux.sh) and retry.\n");
+        return BLADERF_ERR_UPDATE_FW;
+    }
+    if (!lib_ok)
+    {
+        /* Old lib, but legacy framing is on the wire (old or not yet
+         * loaded FPGA): streaming works. Warn anyway, since loading an
+         * FPGA >= 0.16.0 under this lib breaks. */
+        fprintf(stderr,
+                "[bladerf] WARNING: FX3 firmware " BLADERF_VERSION_FMT " with "
+                "libbladeRF " BLADERF_VERSION_FMT ". Legacy framing is in use, so "
+                "this works, but loading an FPGA >= 0.16.0 requires "
+                "libbladeRF >= 2.6.0 -- upgrade before reflashing "
+                "(see https://www.nuand.com/fpga_images/).\n",
+                BLADERF_VERSION_ARGS(fw), BLADERF_VERSION_ARGS(lib));
+    }
+    else if (!fpga_ok)
+    {
+        /* New lib, old FPGA: upstream falls back to the legacy message size
+         * and streams fine, at reduced throughput. Nudge the upgrade
+         * without blocking the reflash path. */
+        fprintf(stderr,
+                "[bladerf] WARNING: FPGA " BLADERF_VERSION_FMT " predates 0.16.0; "
+                "using legacy message size at reduced throughput. "
+                "Load a current FPGA image "
+                "(see https://www.nuand.com/fpga_images/).\n",
+                BLADERF_VERSION_ARGS(fpga));
+    }
+    return 0;
 }
 
 int bladerf_radio_open(void **out_device,
@@ -267,117 +277,12 @@ int bladerf_radio_open(void **out_device,
         return status;
     }
 
-    /* Firmware/libbladeRF/FPGA compatibility gate. FX3 firmware v2.6.0
-     * switched the FX3<->FPGA streaming interface to 4x-larger GPIF buffers
-     * (2048 samples/message, up from 512), which requires libbladeRF
-     * >= 2.6.0 and FPGA >= 0.16.0 on the host side. Upstream handles every
-     * mismatch EXCEPT one by falling back to legacy 512-sample framing
-     * (new lib adapts to old firmware; old lib still frames correctly
-     * while the FPGA stays < 0.16). The single un-adaptable combo is old
-     * lib + new FW + new FPGA: the old host stack silently mis-frames the
-     * stream and delivers 4x the configured sample rate (DSP saturates
-     * every core, drops nearly every block, decodes nothing). Fail fast
-     * only there; warn-and-continue everywhere else so users can still
-     * open the device to reflash it. */
+    status = bladerf_check_versions(radio->device, radio->debug_enabled);
+    if (status != 0)
     {
-        struct bladerf_version libver, fwver, fpgaver;
-
-        memset(&libver, 0, sizeof(libver));
-        memset(&fwver, 0, sizeof(fwver));
-        memset(&fpgaver, 0, sizeof(fpgaver));
-        bladerf_version(&libver);
-        if (bladerf_fw_version(radio->device, &fwver) == 0 &&
-            (fwver.major > 2 ||
-             (fwver.major == 2 && fwver.minor >= 6u)))
-        {
-            int lib_ok = (libver.major > 2 ||
-                          (libver.major == 2 && libver.minor >= 6u));
-            int fpga_known = (bladerf_fpga_version(radio->device, &fpgaver) == 0);
-            int fpga_configured = bladerf_is_fpga_configured(radio->device) == 1;
-            int fpga_loaded = fpga_known && fpga_configured &&
-                (fpgaver.major != 0u || fpgaver.minor != 0u ||
-                 fpgaver.patch != 0u);
-            int fpga_ok = !fpga_loaded ||
-                (fpgaver.major > 0 ||
-                 (fpgaver.major == 0 && fpgaver.minor >= 16u));
-            /* New FPGA means the 2048-sample framing is actually on the
-             * wire; an old lib cannot parse it. Old/absent FPGA means
-             * legacy 512-sample framing, which the old lib still reads. */
-            int fpga_new = fpga_loaded && fpga_ok;
-
-            fprintf(stderr,
-                    "[bladerf] versions: lib %u.%u.%u, fw %u.%u.%u, fpga %u.%u.%u\n",
-                    (unsigned)libver.major, (unsigned)libver.minor,
-                    (unsigned)libver.patch,
-                    (unsigned)fwver.major, (unsigned)fwver.minor,
-                    (unsigned)fwver.patch,
-                    (unsigned)fpgaver.major, (unsigned)fpgaver.minor,
-                    (unsigned)fpgaver.patch);
-            if (!lib_ok && fpga_new)
-            {
-                fprintf(stderr,
-                        "[bladerf] FX3 firmware %u.%u.%u with FPGA %u.%u.%u "
-                        "uses 2048-sample framing, which requires "
-                        "libbladeRF >= 2.6.0, but have libbladeRF %u.%u.%u.\n",
-                        (unsigned)fwver.major, (unsigned)fwver.minor,
-                        (unsigned)fwver.patch,
-                        (unsigned)fpgaver.major, (unsigned)fpgaver.minor,
-                        (unsigned)fpgaver.patch,
-                        (unsigned)libver.major, (unsigned)libver.minor,
-                        (unsigned)libver.patch);
-                fprintf(stderr,
-                        "[bladerf] With this mismatch the device streams at "
-                        "4x the configured sample rate (all cores saturated, "
-                        "no packets decoded). Upgrade libbladeRF (see "
-                        "packaging/build-bladerf-linux.sh) and retry.\n");
-                bladerf_close(radio->device);
-                free(radio);
-                return BLADERF_ERR_UPDATE_FW;
-            }
-            if (!lib_ok)
-            {
-                /* Old lib, but legacy framing is on the wire (old or not
-                 * yet loaded FPGA): streaming works. Warn anyway, since
-                 * loading an FPGA >= 0.16.0 under this lib breaks. */
-                fprintf(stderr,
-                        "[bladerf] WARNING: FX3 firmware %u.%u.%u with "
-                        "libbladeRF %u.%u.%u. Legacy framing is in use, so "
-                        "this works, but loading an FPGA >= 0.16.0 requires "
-                        "libbladeRF >= 2.6.0 -- upgrade before reflashing "
-                        "(see https://www.nuand.com/fpga_images/).\n",
-                        (unsigned)fwver.major, (unsigned)fwver.minor,
-                        (unsigned)fwver.patch,
-                        (unsigned)libver.major, (unsigned)libver.minor,
-                        (unsigned)libver.patch);
-            }
-            else if (!fpga_ok)
-            {
-                /* New lib, old FPGA: upstream falls back to legacy message
-                 * size and streams fine, at reduced throughput. Nudge the
-                 * upgrade without blocking the reflash path. */
-                fprintf(stderr,
-                        "[bladerf] WARNING: FPGA %u.%u.%u predates 0.16.0; "
-                        "using legacy message size at reduced throughput. "
-                        "Load a current FPGA image "
-                        "(see https://www.nuand.com/fpga_images/).\n",
-                        (unsigned)fpgaver.major, (unsigned)fpgaver.minor,
-                        (unsigned)fpgaver.patch);
-            }
-        }
-        else if (radio->debug_enabled)
-        {
-            /* Best-effort version line for older firmware; FPGA query may
-             * fail when no image is loaded, in which case fpgaver stays 0.0.0. */
-            (void)bladerf_fpga_version(radio->device, &fpgaver);
-            fprintf(stderr,
-                    "[bladerf] versions: lib %u.%u.%u, fw %u.%u.%u, fpga %u.%u.%u\n",
-                    (unsigned)libver.major, (unsigned)libver.minor,
-                    (unsigned)libver.patch,
-                    (unsigned)fwver.major, (unsigned)fwver.minor,
-                    (unsigned)fwver.patch,
-                    (unsigned)fpgaver.major, (unsigned)fpgaver.minor,
-                    (unsigned)fpgaver.patch);
-        }
+        bladerf_close(radio->device);
+        free(radio);
+        return status;
     }
 
     /* Manual gain control: -g sets the overall gain directly (see
@@ -486,13 +391,11 @@ int bladerf_radio_configure(void *device, const radio_stream_config_t *config)
         return status;
     }
 
-    radio->lo_freq_hz = config->lo_freq_hz;
-    radio->sample_rate = actual_rate != 0u ? actual_rate : config->sample_rate;
-    radio->gain_db = config->gain.bladerf_gain_db;
     radio->use_sc8 = want_sc8;
     if (radio->debug_enabled)
         fprintf(stderr, "[bladerf] tune lo=%llu rate=%u (%s, oversample %s)\n",
-                (unsigned long long)radio->lo_freq_hz, radio->sample_rate,
+                (unsigned long long)config->lo_freq_hz,
+                actual_rate != 0u ? (unsigned)actual_rate : config->sample_rate,
                 radio->use_sc8 ? "SC8_Q7 8-bit" : "SC16_Q11 16-bit",
                 radio->use_sc8 ? "on" : "off");
     return 0;
@@ -570,76 +473,47 @@ void bladerf_radio_close(void *device)
     free(radio);
 }
 
-int bladerf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz)
-{
-    (void)device;
-    if (!out_rate_hz)
-        return -1;
-
-    /* 8-bit oversample path reaches 122.88 Msps on the part, but the
-     * channelizer stages at most 80 Msps, so the session ceiling wins. */
-    *out_rate_hz = RADIO_MAX_SAMPLE_RATE_HZ;
-    return 0;
-}
-
 int bladerf_list_devices(char ***out_identifiers, size_t *out_count)
 {
-    char **identifiers = NULL;
-    struct bladerf_devinfo *devs = NULL;
-    int count = 0;
-    int backend_count;
-    size_t copied = 0u;
-
-    if (!out_identifiers || !out_count)
-        return -1;
-
     *out_identifiers = NULL;
     *out_count = 0u;
 
-    backend_count = bladerf_get_device_list(&devs);
-    if (backend_count < 0)
-        return backend_count;
-    if (backend_count == 0)
-        return 0;
+    struct bladerf_devinfo *devs = NULL;
+    int n = bladerf_get_device_list(&devs);
+    if (n < 0)
+        return n;
 
-    identifiers = (char **)calloc((size_t)backend_count, sizeof(char *));
-    if (!identifiers)
-    {
-        bladerf_free_device_list(devs);
-        return BLADERF_ERR_MEM;
-    }
-
-    for (count = 0; count < backend_count; count++)
+    radio_id_list_t ids = { 0 };
+    for (int i = 0; i < n; i++)
     {
         /* Serial is the stable per-board id (32 hex chars on bladeRF 2.0).
          * Skip entries with an empty serial; they cannot be reopened by
          * the "*:serial=" selector used in bladerf_radio_open(). */
-        if (devs[count].serial[0] == '\0')
+        if (devs[i].serial[0] == '\0')
             continue;
-        identifiers[copied] = strdup(devs[count].serial);
-        if (!identifiers[copied])
+        if (radio_id_list_push(&ids, devs[i].serial) != 0)
         {
-            for (size_t j = 0u; j < copied; j++)
-                free(identifiers[j]);
-            free(identifiers);
+            radio_id_list_discard(&ids);
             bladerf_free_device_list(devs);
             return BLADERF_ERR_MEM;
         }
-        copied++;
     }
     bladerf_free_device_list(devs);
-
-    /* Tolerate zero usable serials (all skipped): report an empty
-     * success rather than leaking an empty array. */
-    if (copied == 0u)
-    {
-        free(identifiers);
-        return 0;
-    }
-
-    *out_identifiers = identifiers;
-    *out_count = copied;
+    radio_id_list_take(&ids, out_identifiers, out_count);
     return 0;
 }
 
-#endif /* HAVE_BLADERF */
+/* The 8-bit oversample path reaches 122.88 Msps on the part, but the
+ * channelizer stages at most RADIO_MAX_SAMPLE_RATE_HZ, so that wins. */
+const radio_backend_ops_t bladerf_backend_ops = {
+    .name         = "bladerf",
+    .live         = true,
+    .max_rate_hz  = RADIO_MAX_SAMPLE_RATE_HZ,
+    .not_found    = BLADERF_ERR_NODEV,
+    .open         = bladerf_radio_open,
+    .configure    = bladerf_radio_configure,
+    .start_rx     = bladerf_radio_start_rx,
+    .stop_rx      = bladerf_radio_stop_rx,
+    .close        = bladerf_radio_close,
+    .list_devices = bladerf_list_devices,
+};

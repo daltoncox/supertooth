@@ -52,8 +52,8 @@ Rectangle {
     property int bottomChannel: 0       // BR/EDR channel index (hybrid/BR/EDR)
     property int bottomLeIndex: 0       // LE RF channel index (LE-only)
     property int numChannels: 20
-    // Per-radio ceilings, shared with the CLI defaults (bladeRF sustains
-    // wider windows than HackRF). Refreshed on device-type switch.
+    // Per-radio ceilings: the CLI default window is the widest the radio
+    // sustains (bladeRF > HackRF). Refreshed on device-type switch.
     property int maxBredrChannels: 20
     property int maxBleChannels: 10
     // Valid window counts per grid, ascending — the same lane-split set
@@ -73,14 +73,12 @@ Rectangle {
     // per channel), numChannels*2 for the LE grid (2 MHz per channel).
     readonly property real windowMhz: bleLocked ? numChannels * 2
                                                  : numChannels
-    // Sample rate mirrors run_bredr.c: 4 Msps for a 2 MHz window,
-    // else window MHz * 1 Msps -- except 79 ("all"), which captures the
-    // full 0..78 band at 80 Msps (LO 2441 MHz), not a 79 MHz window.
-    readonly property real sampleRateHz: (!bleLocked && numChannels === 79) ? 80e6
-                                          : windowMhz === 2 ? 4e6 : windowMhz * 1e6
-    // LO sits at the center of the capture window — a half-MHz frequency
-    // when BR/EDR-locked, a whole-MHz frequency when LE-locked.
-    readonly property real loFreqHz: (windowLeftMhz + windowMhz / 2.0) * 1e6
+    // The LO and sample rate the session will tune (from the core).
+    readonly property var tune: radioDeviceModel.tuneFor(bleLocked,
+                                                         bleLocked ? bottomLeIndex : bottomChannel,
+                                                         numChannels)
+    readonly property real sampleRateHz: tune.rateHz !== undefined ? tune.rateHz : 0
+    readonly property real loFreqHz: tune.loHz !== undefined ? tune.loHz : 0
 
     // ---- Channel ranges covered by the window ------------------------------
     // LE: when LE-locked the window is exactly numChannels LE channels
@@ -101,11 +99,7 @@ Rectangle {
                                                : bottomChannel + numChannels - 1
 
     function rfToLeLabel(rf) {
-        if (rf === 0) return "37"
-        if (rf === 12) return "38"
-        if (rf === 39) return "39"
-        if (rf < 12) return String(rf - 1)   // LE 0..10
-        return String(rf - 2)                // LE 11..36
+        return String(radioDeviceModel.leChannelForRf(rf))
     }
 
     readonly property string brRangeText: brFirstCh === brLastCh
@@ -120,26 +114,36 @@ Rectangle {
                                               + " · " + (sampleRateHz / 1e6) + " Msps"
                                               + " · LO " + (loFreqHz / 1e6) + " MHz"
 
-    // ---- Backend-ready values ---------------------------------------------
-    // Hybrid and BR/EDR sessions take numChannels BR/EDR processors and a
-    // numChannels-MHz window at a half-MHz LO. LE fans out inside the
-    // window from the shared channelizer.
-    // bleAdvChannel is the advertising channel whose center lies inside the
-    // window (at most one fits a <=20 MHz window), or 0 = none — the hybrid
-    // LE worker idles and LE-only sessions fall back to ch37.
-    readonly property int backendChannelCount: numChannels
-    readonly property int backendBottomChannel: bottomChannel
-    // LE-only sessions take their window in LE RF units (numChannels
-    // channels from bottomLeIndex).
-    readonly property int backendLeChannelCount: numChannels
-    readonly property int backendBleAdvChannel: {
-        if (leFirstRf <= 0 && leLastRf >= 0) return 37
-        if (leFirstRf <= 12 && leLastRf >= 12) return 38
-        if (leFirstRf <= 39 && leLastRf >= 39) return 39
-        return 0
+    // ---- Session config ----------------------------------------------------
+    // True when an LE advertising channel (RF 0, 12 or 39) lies inside the
+    // window; hybrid sessions only decode LE when one does.
+    readonly property bool advChannelInWindow:
+        (leFirstRf <= 0 && leLastRf >= 0) ||
+        (leFirstRf <= 12 && leLastRf >= 12) ||
+        (leFirstRf <= 39 && leLastRf >= 39)
+
+    // ReceiverController.start() config (keys documented in
+    // receiver_controller.h). The window is in the session's native units:
+    // LE RF channels for LE sessions, BR/EDR channels otherwise.
+    function runConfig() {
+        var isBle = sessionTypeIndex === 1
+        return {
+            inputType: inputType,
+            deviceId: deviceID,
+            sessionType: sessionTypeIndex,
+            channelCount: numChannels,
+            bottomChannel: isBle ? bottomLeIndex : bottomChannel,
+            enableLe: advChannelInWindow,
+            enforceCrc: enforceCrc,
+            acErrors: acErrors,
+            hackrfLna: hackrfLna,
+            hackrfVga: hackrfVga,
+            hackrfAmp: hackrfAmp,
+            bladerfGain: bladerfGain
+        }
     }
 
-    // ---- Window clamping (mirrors run_bredr.c validation) --------------
+    // ---- Window clamping (mirrors the CLI window validation) ------------
     // Counts snap down into the supported lane-split set so the window the
     // user sees is the window the session actually tunes — the same set
     // the CLI accepts (see backend_supported_counts).
@@ -189,8 +193,8 @@ Rectangle {
     }
 
     function updateDeviceCounts() {
-        maxBredrChannels = radioDeviceModel.maxBredrCount(root.inputType)
-        maxBleChannels = radioDeviceModel.maxBleCount(root.inputType)
+        maxBredrChannels = radioDeviceModel.defaultBredrCount(root.inputType)
+        maxBleChannels = radioDeviceModel.defaultBleCount(root.inputType)
         supportedBredrCounts = radioDeviceModel.supportedBredrCounts(root.inputType)
         supportedBleCounts = radioDeviceModel.supportedBleCounts(root.inputType)
     }

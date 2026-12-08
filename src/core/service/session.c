@@ -1,4 +1,6 @@
 #include "session.h"
+#include "flag_util.h"
+#include "time_util.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -14,63 +16,27 @@
 #include "radio_common.h"
 #include "collector.h"
 
-/* Allocate + init one sample dispatcher (pool + reader table). */
-static int alloc_dispatcher(sample_dispatcher_t **out)
-{
-    *out = (sample_dispatcher_t *)calloc(1, sizeof(**out));
-    if (!*out)
-        return -1;
-    if (sample_dispatcher_init(*out) != 0)
-    {
-        free(*out);
-        *out = NULL;
-        return -1;
-    }
-    return 0;
-}
+/* Decoded events buffered per protocol between the channel workers and the
+ * collector thread. */
+#define SESSION_COLLECTOR_DEPTH 4096u
 
-/* Tear down + free one dispatcher; NULL-safe. */
-static void free_dispatcher(sample_dispatcher_t **dispatcher)
+/* The channelizer's output dispatcher holds no blocks (drain probe). A
+ * service that never initialised is idle. */
+static bool session_service_idle(const channelizer_service_t *svc)
 {
-    if (!dispatcher || !*dispatcher)
-        return;
-    sample_dispatcher_destroy(*dispatcher);
-    free(*dispatcher);
-    *dispatcher = NULL;
-}
-
-/* A missing dispatcher is idle by definition. Service dispatchers are
- * never NULL once the service is up, but the helper keeps drain checks
- * total (e.g. a pre-init service). */
-static int dispatcher_idle_or_absent(const sample_dispatcher_t *dispatcher)
-{
-    return !dispatcher || sample_dispatcher_all_free(dispatcher);
-}
-
-/* Every service-owned dispatcher is idle (quiescence probe for drain). */
-static int service_idle_or_absent(const channelizer_service_t *svc)
-{
-    if (!svc || svc->M == 0u)
-        return 1;
-    size_t n = channelizer_service_dispatcher_count(svc);
-    for (size_t i = 0u; i < n; i++)
-    {
-        if (!dispatcher_idle_or_absent(
-                channelizer_service_dispatcher_at(svc, i)))
-            return 0;
-    }
-    return 1;
+    const sample_dispatcher_t *out = channelizer_service_out(svc);
+    return !out || sample_dispatcher_all_free(out);
 }
 
 static void session_signal_readers(session_t *session)
 {
     if (!session) return;
     for (size_t w = 0u; w < session->ble_channel_count; w++)
-        sample_reader_signal(&session->ble_channels[w].reader);
+        sample_reader_signal(&session->ble_channels[w].rx.reader);
     for (size_t w = 0u; w < session->bredr_channel_count; w++)
-        sample_reader_signal(&session->bredr_channels[w].reader);
+        sample_reader_signal(&session->bredr_channels[w].rx.reader);
     if (session->chan_svc_running)
-        channelizer_service_signal(&session->chan_svc);
+        channelizer_service_signal(session->chan_svc);
 }
 
 int session_init(session_t *session, const session_config_t *cfg)
@@ -81,29 +47,34 @@ int session_init(session_t *session, const session_config_t *cfg)
     session->config = *cfg;
 
     session->torn_down = 0;
-    session->stopped_cb = NULL;
-    session->stopped_user = NULL;
     atomic_store_explicit(&session->shutdown_requested, 0u, memory_order_release);
 
     session->dispatcher = NULL;
-    if (alloc_dispatcher(&session->dispatcher) != 0)
+    if (sample_dispatcher_create(&session->dispatcher) != 0)
         return -1;
-    memset(&session->chan_svc, 0, sizeof(session->chan_svc));
+    session->chan_svc = NULL;
     session->chan_svc_running = 0;
 
     ble_registry_init(&session->ble_registry, NULL);
     bredr_registry_init(&session->bredr_registry, NULL);
 
     /* Collector queues: drained by dedicated per-protocol threads spawned in
-     * session_run(). Bounded at 4096 events; overwrite-oldest on overflow keeps
-     * the newest packets (the ones the tracker prefers). */
-    if (collector_init(&session->ble_collector, sizeof(ble_event_t), 4096u,
+     * session_run(). Bounded at SESSION_COLLECTOR_DEPTH events;
+     * overwrite-oldest on overflow keeps the newest packets (the ones the
+     * tracker prefers). */
+    if (collector_init(&session->ble_collector, sizeof(ble_event_t),
+                       SESSION_COLLECTOR_DEPTH,
                        &session->shutdown_requested) != 0)
+    {
+        sample_dispatcher_free(&session->dispatcher);
         return -1;
-    if (collector_init(&session->bredr_collector, sizeof(bredr_event_t), 4096u,
+    }
+    if (collector_init(&session->bredr_collector, sizeof(bredr_event_t),
+                       SESSION_COLLECTOR_DEPTH,
                        &session->shutdown_requested) != 0)
     {
         collector_destroy(&session->ble_collector);
+        sample_dispatcher_free(&session->dispatcher);
         return -1;
     }
 
@@ -115,7 +86,6 @@ void session_enable_ble(session_t *session,
                         session_ble_packet_fn cb, void *user)
 {
     if (!session) return;
-    if (cfg) session->ble_cfg = *cfg;
     ble_registry_set_enforce_crc(&session->ble_registry,
                                  cfg ? (int)cfg->enforce_crc : 0);
     session->ble_cb   = cb;
@@ -134,21 +104,17 @@ void session_enable_bredr(session_t *session,
     session->bredr_enabled = 1;
 }
 
-void session_set_stopped_callback(session_t *session,
-                                  void (*cb)(void *user), void *user)
-{
-    if (!session) return;
-    session->stopped_cb   = cb;
-    session->stopped_user = user;
-}
-
 /* Shared layout core behind session_tune() and session_validate_layout()
  * so validation can never drift from tuning. Computes the LO/rate first
  * (band, range and ref checks), then checks the rate against the lane
  * planner and the device ceiling. */
 
+/* Narrowest sample rate any session runs at (a 2 MHz window is
+ * oversampled to keep the channelizer's even-bin plan). */
+#define SESSION_MIN_RATE_MHZ 4u
+
 /* LO + rate math with band/range/ref checks. rate_mhz is unclamped;
- * callers apply the 4 MHz floor identically (see below). */
+ * session_layout_tune() applies the minimum-rate floor. */
 static session_layout_status_t session_layout_rate(
     session_protocol_ref_t ref,
     unsigned int bottom_channel,
@@ -226,30 +192,54 @@ static session_layout_status_t session_layout_check(
     return SESSION_LAYOUT_OK;
 }
 
+/* Range-checked LO + rate (with the minimum-rate floor) for a window. */
+static session_layout_status_t session_layout_tune(
+    session_protocol_ref_t ref, unsigned int bottom_channel,
+    unsigned int channel_count, int ble_enabled, int bredr_enabled,
+    uint32_t *lo_hz, uint32_t *rate_hz)
+{
+    double lo_mhz;
+    unsigned int rate_mhz;
+    session_layout_status_t st =
+        session_layout_rate(ref, bottom_channel, channel_count, ble_enabled,
+                            bredr_enabled, &lo_mhz, &rate_mhz);
+    if (st != SESSION_LAYOUT_OK)
+        return st;
+    if (rate_mhz < SESSION_MIN_RATE_MHZ)
+        rate_mhz = SESSION_MIN_RATE_MHZ;
+    *lo_hz   = (uint32_t)((uint64_t)(lo_mhz * 1e6));
+    *rate_hz = rate_mhz * 1000000u;
+    return SESSION_LAYOUT_OK;
+}
+
+session_layout_status_t session_compute_tune(session_protocol_ref_t ref,
+                                             unsigned int bottom_channel,
+                                             unsigned int channel_count,
+                                             uint32_t *lo_hz,
+                                             uint32_t *rate_hz)
+{
+    if (!lo_hz || !rate_hz)
+        return SESSION_LAYOUT_BAD_RANGE;
+    return session_layout_tune(ref, bottom_channel, channel_count,
+                               ref == SESSION_REF_BLE, ref == SESSION_REF_BREDR,
+                               lo_hz, rate_hz);
+}
+
 int session_tune(session_t *session,
                  session_protocol_ref_t ref,
                  unsigned int bottom_channel,
                  unsigned int channel_count)
 {
-    double lo_mhz;
-    unsigned int rate_mhz;
-
     if (!session)
         return -1;
-    if (session_layout_rate(ref, bottom_channel, channel_count,
+    if (session_layout_tune(ref, bottom_channel, channel_count,
                             session->ble_enabled, session->bredr_enabled,
-                            &lo_mhz, &rate_mhz) != SESSION_LAYOUT_OK)
+                            &session->lo_frequency_hz,
+                            &session->sample_rate_hz) != SESSION_LAYOUT_OK)
         return -1;
-    if (rate_mhz < 4u)
-        rate_mhz = 4u;
-
-    session->lo_frequency_hz = (uint32_t)((uint64_t)(lo_mhz * 1e6));
-    session->sample_rate_hz  = rate_mhz * 1000000u;
-
     if (session_layout_check(session->config.device_type, ref,
                              session->sample_rate_hz) != SESSION_LAYOUT_OK)
         return -1;
-
     return 0;
 }
 
@@ -260,17 +250,36 @@ session_layout_status_t session_validate_layout(
     unsigned int bottom_channel,
     unsigned int channel_count)
 {
-    double lo_mhz;
-    unsigned int rate_mhz;
-    session_layout_status_t st;
-
-    st = session_layout_rate(ref, bottom_channel, channel_count,
-                             ble_enabled, bredr_enabled, &lo_mhz, &rate_mhz);
+    uint32_t lo_hz, rate_hz;
+    session_layout_status_t st =
+        session_layout_tune(ref, bottom_channel, channel_count, ble_enabled,
+                            bredr_enabled, &lo_hz, &rate_hz);
     if (st != SESSION_LAYOUT_OK)
         return st;
-    if (rate_mhz < 4u)
-        rate_mhz = 4u;
-    return session_layout_check(device_type, ref, rate_mhz * 1000000u);
+    return session_layout_check(device_type, ref, rate_hz);
+}
+
+size_t session_supported_counts(radio_device_type_t device_type,
+                                session_protocol_ref_t ref,
+                                unsigned int *out, size_t max)
+{
+    const int le = (ref == SESSION_REF_BLE);
+    const unsigned int lo = le ? 1u : 2u;
+    const unsigned int hi = le ? BLE_SESSION_MAX_CHANNELS : BREDR_SESSION_MAX_CHANNELS;
+    size_t n = 0u;
+
+    for (unsigned int c = lo; c <= hi && n < max; c++)
+    {
+        /* BR/EDR windows are even counts plus 79 ("all"); odd counts can
+         * pass the rate check via the minimum-rate floor but are never
+         * offered. */
+        if (!le && (c & 1u) && c != BREDR_SESSION_MAX_CHANNELS)
+            continue;
+        if (session_validate_layout(device_type, le, !le, ref, 0u, c) ==
+            SESSION_LAYOUT_OK)
+            out[n++] = c;
+    }
+    return n;
 }
 
 unsigned int session_snap_bredr_count(unsigned int count)
@@ -356,6 +365,8 @@ int session_get_default_device(radio_device_type_t *out_type,
     return RADIO_DEVICE_NOT_FOUND;
 }
 
+/* Build the channelizer service and one processor per channel. On failure
+ * the caller tears everything down with session_destroy(). */
 static int session_create_channels(session_t *session)
 {
     int debug = session->config.debug;
@@ -378,8 +389,8 @@ static int session_create_channels(session_t *session)
     svc_cfg.exhaustive     = session->config.file_exhaustive;
     svc_cfg.shutdown       = &session->shutdown_requested;
 
-    if (channelizer_service_init(&session->chan_svc, session->dispatcher,
-                                  &svc_cfg) != 0)
+    session->chan_svc = channelizer_service_create(session->dispatcher, &svc_cfg);
+    if (!session->chan_svc)
     {
         if (debug)
             fprintf(stderr, "[session] channelizer service init failed\n");
@@ -390,111 +401,91 @@ static int session_create_channels(session_t *session)
      * (lane dispatcher + channel view); init only wires demod/decoder. */
     if (session->bredr_enabled)
     {
-        size_t n = channelizer_service_get_bredr_count(&session->chan_svc);
+        size_t n = channelizer_service_get_bredr_count(session->chan_svc);
 
         session->bredr_channel_count = 0u;
         session->bredr_channels = calloc(BREDR_SESSION_MAX_CHANNELS,
                                          sizeof(bredr_channel_processor_t));
         if (!session->bredr_channels)
-        {
-            channelizer_service_destroy(&session->chan_svc);
             return -1;
-        }
         for (size_t i = 0u; i < n; i++)
         {
             bredr_channel_processor_t *proc =
                 &session->bredr_channels[session->bredr_channel_count];
-            /* Descriptor order follows the band; recover the RF index
-             * from the centre. */
-            uint32_t center =
-                channelizer_service_bredr_center(&session->chan_svc, i);
-            uint16_t c = (uint16_t)((center - 2402000000u) / 1000000u);
-            if (channelizer_service_bredr_reader_init(&session->chan_svc, i,
-                                                      &proc->reader) != 0)
+            uint16_t c = (uint16_t)channelizer_service_bredr_channel(session->chan_svc, i);
+            if (channelizer_service_bredr_reader_init(session->chan_svc, i,
+                                                      &proc->rx.reader) != 0)
                 continue;
-            if (bredr_channel_processor_init(proc, c) != 0)
+            if (bredr_channel_processor_init(proc, c, &session->bredr_cfg,
+                                             &session->bredr_collector,
+                                             session->config.debug) != 0)
             {
-                sample_reader_destroy(&proc->reader);
+                sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
-            proc->session = session;
             session->bredr_channel_count++;
         }
         if (session->bredr_channel_count == 0u)
-        {
-            channelizer_service_destroy(&session->chan_svc);
             return -1;
-        }
     }
 
     /* BLE processors from configured readers (shared 1 MHz lanes in
      * hybrid mode, dedicated 2 MHz lanes when BLE-only). */
     if (session->ble_enabled)
     {
-        size_t n = channelizer_service_get_ble_count(&session->chan_svc);
+        size_t n = channelizer_service_get_ble_count(session->chan_svc);
 
         session->ble_channel_count = 0u;
         session->ble_channels = calloc(BLE_RF_CHANNEL_COUNT,
                                        sizeof(ble_channel_processor_t));
         if (!session->ble_channels)
-        {
-            channelizer_service_destroy(&session->chan_svc);
             return -1;
-        }
         for (size_t i = 0u; i < n; i++)
         {
             ble_channel_processor_t *proc =
                 &session->ble_channels[session->ble_channel_count];
-            uint32_t center =
-                channelizer_service_ble_center(&session->chan_svc, i);
-            uint16_t rf = (uint16_t)((center - 2402000000u) / 2000000u);
-            if (channelizer_service_ble_reader_init(&session->chan_svc, i,
-                                                    &proc->reader) != 0)
+            uint16_t rf = (uint16_t)channelizer_service_ble_rf(session->chan_svc, i);
+            if (channelizer_service_ble_reader_init(session->chan_svc, i,
+                                                    &proc->rx.reader) != 0)
                 continue;
-            if (ble_channel_processor_init(proc, rf) != 0)
+            if (ble_channel_processor_init(proc, rf, &session->ble_collector,
+                                           session->config.debug) != 0)
             {
-                sample_reader_destroy(&proc->reader);
+                sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
-            proc->session = session;
             session->ble_channel_count++;
         }
         if (session->ble_channel_count == 0u)
-        {
-            channelizer_service_destroy(&session->chan_svc);
             return -1;
-        }
     }
 
     if (session->ble_channel_count == 0u && session->bredr_channel_count == 0u)
-    {
-        channelizer_service_destroy(&session->chan_svc);
         return -1;
-    }
     if (debug)
     {
         fprintf(stderr,
                 "[session] lo=%u Hz rate=%u Hz M=%u workers=%u grid=%u : "
                 "%zu BLE + %zu BR/EDR processors\n",
                 session->lo_frequency_hz, session->sample_rate_hz,
-                session->chan_svc.M, session->chan_svc.workers,
-                session->chan_svc.grid_actual_hz,
+                channelizer_service_bins(session->chan_svc),
+                channelizer_service_worker_count(session->chan_svc),
+                channelizer_service_grid_hz(session->chan_svc),
                 session->ble_channel_count, session->bredr_channel_count);
     }
     return 0;
 }
 
-/* Spawn one worker thread, tracked for join-on-teardown via worker_threads.
- * Returns 0 when started, -1 on pthread failure (callers treat that as
- * fatal and tear the session down). */
-static int spawn_worker(session_t *session, size_t *started,
-                        void *(*fn)(void *), void *arg)
+/* Spawn one worker thread. It is counted immediately, so a later failure's
+ * teardown (session_destroy) stops and joins every thread already running.
+ * Returns 0 when started, -1 on pthread failure. */
+static int session_spawn_worker(session_t *session, void *(*fn)(void *), void *arg)
 {
-    if (!session || !started || !fn)
+    if (pthread_create(&session->worker_threads[session->worker_count], NULL,
+                       fn, arg) != 0)
         return -1;
-    if (pthread_create(&session->worker_threads[*started], NULL, fn, arg) != 0)
-        return -1;
-    (*started)++;
+    session->worker_count++;
+    session->workers_running = 1;
     return 0;
 }
 
@@ -525,24 +516,28 @@ static void *session_channel_group_worker(void *arg)
             if (i < nb)
             {
                 bredr_channel_processor_t *p = &s->bredr_channels[i];
-                if (sample_reader_next(&p->reader, shutdown,
+                if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
                 bredr_channel_processor_process_stream(p, samples, count, base);
-                sample_reader_release_held(&p->reader);
+                sample_reader_release_held(&p->rx.reader);
             }
             else
             {
                 ble_channel_processor_t *p = &s->ble_channels[i - nb];
-                if (sample_reader_next(&p->reader, shutdown,
+                if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
                 ble_channel_processor_process_stream(p, samples, count, base);
-                sample_reader_release_held(&p->reader);
+                sample_reader_release_held(&p->rx.reader);
             }
         }
     }
 }
+
+static void session_process_ble_event(session_t *session, ble_event_t *event);
+static void session_process_bredr_event(session_t *session,
+                                        const bredr_event_t *event);
 
 /* Drains the BLE collector queue and runs the tracker + presentation callback
  * for each event. Single consumer, so the BLE tracker has exactly one writer
@@ -566,16 +561,12 @@ static void *session_bredr_collector_shim(void *arg)
     return NULL;
 }
 
+/* Run-loop poll interval (stop / end-of-replay checks). */
+#define SESSION_POLL_NS 50000000L
+
 /* Quiescence bound for the exhaustive EOF drain: a wedged pipeline warns and
  * tears down instead of hanging forever. */
 #define SESSION_DRAIN_TIMEOUT_NS 30000000000ull
-
-static uint64_t session_mono_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
 
 /* Wait until every in-flight sample block is released and both event queues
  * are empty (i.e. the whole capture has been processed and surfaced), the
@@ -583,23 +574,22 @@ static uint64_t session_mono_ns(void)
  * realtime/live teardown discards in-flight data like a Ctrl+C would. */
 static void session_drain_exhaustive(session_t *session)
 {
-    uint64_t start_ns = session_mono_ns();
+    uint64_t start_ns = mono_ns();
 
     for (;;)
     {
         struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000L};
 
-        if (atomic_load_explicit(&session->shutdown_requested,
-                                 memory_order_acquire) != 0u)
+        if (flag_is_set(&session->shutdown_requested))
             return;
 
         if (sample_dispatcher_all_free(session->dispatcher) &&
-            service_idle_or_absent(&session->chan_svc) &&
+            session_service_idle(session->chan_svc) &&
             collector_count(&session->ble_collector) == 0u &&
             collector_count(&session->bredr_collector) == 0u)
             return;
 
-        if (session_mono_ns() - start_ns > SESSION_DRAIN_TIMEOUT_NS)
+        if (mono_ns() - start_ns > SESSION_DRAIN_TIMEOUT_NS)
         {
             if (session->config.debug)
                 fprintf(stderr,
@@ -612,16 +602,10 @@ static void session_drain_exhaustive(session_t *session)
     }
 }
 
-int session_run(session_t *session)
+/* Start the channel-group pool, the channelizer service and the collector
+ * threads. Returns 0, or -1 with whatever started left for session_destroy. */
+static int session_start_workers(session_t *session)
 {
-    if (!session || session->workers_running) return -1;
-
-    if (session_create_channels(session) != 0)
-    {
-        session_destroy(session);
-        return -1;
-    }
-
     const size_t channels =
         session->ble_channel_count + session->bredr_channel_count;
     long cores = sysconf(_SC_NPROCESSORS_ONLN);
@@ -633,74 +617,47 @@ int session_run(session_t *session)
                     (session->ble_enabled ? 1u : 0u) +
                     (session->bredr_enabled ? 1u : 0u);
     session->worker_threads = calloc(total, sizeof(pthread_t));
-    session->chan_groups = groups
-        ? calloc(groups, sizeof(*session->chan_groups)) : NULL;
-    if (!session->worker_threads || (groups && !session->chan_groups))
-    {
-        session_destroy(session);
+    session->chan_groups = calloc(groups, sizeof(*session->chan_groups));
+    if (!session->worker_threads || !session->chan_groups)
         return -1;
-    }
-    session->chan_group_count = groups;
 
-    size_t started = 0u;
+    /* Every group owns a fixed share of the channels, so a missing group
+     * would silently starve them: any spawn failure is fatal. */
     for (size_t g = 0u; g < groups; g++)
     {
         session->chan_groups[g].session = session;
         session->chan_groups[g].first   = g;
         session->chan_groups[g].step    = groups;
-        if (spawn_worker(session, &started, session_channel_group_worker,
-                         &session->chan_groups[g]) != 0)
-            break;
+        if (session_spawn_worker(session, session_channel_group_worker,
+                                 &session->chan_groups[g]) != 0)
+            return -1;
     }
 
-    /* The service owns its DDC + PFB threads (started here, joined in
-     * session_destroy via channelizer_service_stop). Without them the
-     * channel workers would starve, so a start failure is fatal. */
-    if (channelizer_service_start(&session->chan_svc) != 0)
-    {
-        session_destroy(session);
+    /* The service owns its feeder/PFB/committer threads (joined in
+     * session_destroy). */
+    if (channelizer_service_start(session->chan_svc) != 0)
         return -1;
-    }
     session->chan_svc_running = 1;
 
     /* Collector threads are spawned last (joined last) so they drain any
      * remaining events after the channel workers have stopped producing. */
-    if (session->ble_enabled)
-    {
-        if (spawn_worker(session, &started,
-                         session_ble_collector_shim, session) != 0)
-        {
-            session_destroy(session);
-            return -1;
-        }
-    }
-    if (session->bredr_enabled)
-    {
-        if (spawn_worker(session, &started,
-                         session_bredr_collector_shim, session) != 0)
-        {
-            session_destroy(session);
-            return -1;
-        }
-    }
-
-    if (started == 0u)
-    {
-        session_destroy(session);
+    if (session->ble_enabled &&
+        session_spawn_worker(session, session_ble_collector_shim, session) != 0)
         return -1;
-    }
-    session->worker_count   = started;
-    session->workers_running = 1;
+    if (session->bredr_enabled &&
+        session_spawn_worker(session, session_bredr_collector_shim, session) != 0)
+        return -1;
+    return 0;
+}
 
+/* Open, configure and start the radio. Returns a RADIO_* code. */
+static int session_start_radio(session_t *session)
+{
     int result = radio_open(&session->device, session->config.device_type,
-                            session->config.device_id,
-                            session->dispatcher,
+                            session->config.device_id, session->dispatcher,
                             session->config.debug);
     if (result != RADIO_SUCCESS)
-    {
-        session_destroy(session);
         return result;
-    }
 
     /* File replay mode (realtime default, exhaustive on request); no-op for
      * live radios. Applied before configure/start so the reader thread
@@ -713,73 +670,62 @@ int session_run(session_t *session)
     collector_set_blocking(&session->bredr_collector,
                            session->config.file_exhaustive);
 
-    uint32_t lna  = session->bredr_enabled ? SESSION_BREDR_LNA_GAIN : SESSION_BLE_LNA_GAIN;
-    uint32_t vga  = session->bredr_enabled ? SESSION_BREDR_VGA_GAIN : SESSION_BLE_VGA_GAIN;
-    (void)lna;
-    (void)vga;
-
-    /* Resolve the effective gain: explicit -g wins, otherwise per-device
-     * defaults (HackRF 24/18/amp-off, bladeRF 30 dB). */
+    /* Explicit -g wins, otherwise the device defaults. */
     radio_gain_spec_t gain = session->config.gain;
     if (!gain.present)
-    {
-        radio_gain_default(session->config.device_type, &gain);
-        if (session->config.device_type == RADIO_DEVICE_HACKRF)
-        {
-            gain.hackrf_lna = (int)(session->bredr_enabled
-                                        ? SESSION_BREDR_LNA_GAIN
-                                        : SESSION_BLE_LNA_GAIN);
-            gain.hackrf_vga = (int)(session->bredr_enabled
-                                        ? SESSION_BREDR_VGA_GAIN
-                                        : SESSION_BLE_VGA_GAIN);
-            gain.hackrf_amp = 0;
-        }
-    }
+        radio_gain_default(&gain);
 
     radio_stream_config_t radio_config = {
         .lo_freq_hz  = session->lo_frequency_hz,
         .sample_rate = session->sample_rate_hz,
         .gain        = gain,
     };
-
     result = radio_configure(session->device, &radio_config);
     if (result == RADIO_SUCCESS)
         result = radio_start_rx(session->device);
+    return result;
+}
 
+/* Poll until stop is requested or a file replay reaches its end. */
+static void session_wait_for_end(session_t *session)
+{
+    while (!flag_is_set(&session->shutdown_requested))
+    {
+        struct timespec ts = { .tv_sec = 0, .tv_nsec = SESSION_POLL_NS };
+        nanosleep(&ts, NULL);
+        if (radio_is_finished(session->device))
+            break;
+    }
+}
+
+int session_run(session_t *session)
+{
+    if (!session || session->workers_running) return -1;
+
+    if (session_create_channels(session) != 0 ||
+        session_start_workers(session) != 0)
+    {
+        session_destroy(session);
+        return -1;
+    }
+
+    int result = session_start_radio(session);
     if (result != RADIO_SUCCESS)
     {
         session_destroy(session);
         return result;
     }
 
-    while (atomic_load_explicit(&session->shutdown_requested, memory_order_acquire) == 0u)
-    {
-        /* Relative 50ms poll. NOTE: nanosleep's request is a *duration*, not an
-         * absolute time, so we must not feed it a CLOCK_REALTIME timestamp. */
-        struct timespec ts = { .tv_sec = 0, .tv_nsec = 50000000L };
-        nanosleep(&ts, NULL);
-        /* Single-pass file replay ends here: the backend has exhausted its
-         * capture, so exit the loop and run the normal teardown + summary. */
-        if (radio_is_finished(session->device))
-            break;
-    }
+    session_wait_for_end(session);
 
     /* Exhaustive file replay only (never realtime/live): the radio is done
      * but blocks/events may still be in flight. Drain every stage before the
-     * teardown below stops the workers, so nothing sampled is lost. A
-     * shutdown request (Ctrl+C) skips the drain and tears down immediately. */
-    if (atomic_load_explicit(&session->shutdown_requested,
-                             memory_order_acquire) == 0u &&
+     * teardown stops the workers, so nothing sampled is lost. A shutdown
+     * request (Ctrl+C) skips the drain and tears down immediately. */
+    if (!flag_is_set(&session->shutdown_requested) &&
         session->config.file_exhaustive &&
-        session->config.device_type == RADIO_DEVICE_FILE &&
         radio_is_finished(session->device))
         session_drain_exhaustive(session);
-    /* The capture loop has ended; notify the owner (UI) now, before the
-     * potentially blocking radio teardown below, so the UI can flip to the
-     * stopped state immediately instead of waiting on device shutdown. */
-    if (session->stopped_cb)
-        session->stopped_cb(session->stopped_user);
-
     session_destroy(session);
     return 0;
 }
@@ -850,7 +796,7 @@ int session_destroy(session_t *session)
      * counters. */
     session->dropped_blocks_total =
         sample_dispatcher_total_dropped(session->dispatcher);
-    service_accumulate_total(&session->chan_svc,
+    service_accumulate_total(session->chan_svc,
                              &session->dropped_blocks_total);
 
     /* Snapshot the per-stage breakdown so the session summary can report WHERE
@@ -859,7 +805,7 @@ int session_destroy(session_t *session)
     dispatcher_accumulate(session->dispatcher,
                            &session->dropped_breakdown.rf_pool_exhausted,
                            &session->dropped_breakdown.rf_consumer_full);
-    service_accumulate_breakdown(&session->chan_svc,
+    service_accumulate_breakdown(session->chan_svc,
                                  &session->dropped_breakdown);
 
     if (session->workers_running || session->chan_svc_running)
@@ -874,7 +820,6 @@ int session_destroy(session_t *session)
     }
     free(session->chan_groups);
     session->chan_groups      = NULL;
-    session->chan_group_count = 0u;
 
     if (session->device)
     {
@@ -882,6 +827,10 @@ int session_destroy(session_t *session)
         radio_close(session->device);
         session->device = NULL;
     }
+
+    /* Join the service's threads before the channel readers they feed are
+     * destroyed below (request_stop already raised the flag). */
+    channelizer_service_stop(session->chan_svc);
 
     if (session->ble_channels)
     {
@@ -915,17 +864,16 @@ int session_destroy(session_t *session)
     collector_destroy(&session->ble_collector);
     collector_destroy(&session->bredr_collector);
 
-    /* Service stop joins DDC + PFB threads (request_stop already set the
-     * flag and signalled them); destroy frees banks, readers, dispatchers. */
-    channelizer_service_stop(&session->chan_svc);
-    channelizer_service_destroy(&session->chan_svc);
-    free_dispatcher(&session->dispatcher);
+    /* Frees the banks, the service's readers and its output dispatcher. */
+    channelizer_service_free(session->chan_svc);
+    session->chan_svc = NULL;
+    sample_dispatcher_free(&session->dispatcher);
     return 0;
 }
 
 /* --- BLE device/connection correlation: owned by the BLE registry --- */
 
-void session_process_ble_event(session_t *session, const ble_event_t *event)
+static void session_process_ble_event(session_t *session, ble_event_t *event)
 {
     if (!session || !event) return;
 
@@ -942,7 +890,7 @@ void session_process_ble_event(session_t *session, const ble_event_t *event)
         session->ble_cb(event, session->ble_user);
 }
 
-void session_process_bredr_event(session_t *session, const bredr_event_t *event)
+static void session_process_bredr_event(session_t *session, const bredr_event_t *event)
 {
     if (!session || !event) return;
 
@@ -1005,7 +953,7 @@ unsigned long session_dropped_blocks(const session_t *session)
         return session->dropped_blocks_total;
     unsigned long total =
         sample_dispatcher_total_dropped(session->dispatcher);
-    service_accumulate_total(&session->chan_svc, &total);
+    service_accumulate_total(session->chan_svc, &total);
     return total;
 }
 
@@ -1063,7 +1011,7 @@ void session_dropped_blocks_breakdown(const session_t *session,
         memset(out, 0, sizeof(*out));
         dispatcher_accumulate(session->dispatcher,
                                &out->rf_pool_exhausted, &out->rf_consumer_full);
-        service_accumulate_breakdown(&session->chan_svc, out);
+        service_accumulate_breakdown(session->chan_svc, out);
     }
 }
 

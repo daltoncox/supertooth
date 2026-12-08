@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.16)
 
 project(supertooth C CXX)
 
+# ISO C11 (atomics), no GNU dialect; POSIX + BSD/XSI extras (clock_gettime,
+# strdup, M_PI, ...) come from the feature-test macro instead.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_compile_definitions($<$<COMPILE_LANGUAGE:C>:_DEFAULT_SOURCE>)
+
 # Default to an optimized build when the user doesn't specify one explicitly
 # (e.g. plain `cmake ..` previously meant unoptimized -O0). Single-config
 # generators only; multi-config generators (Visual Studio, Xcode) and explicit
@@ -30,6 +37,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
    SUPERTOOTH_X86_LEVEL AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     add_compile_options(-march=${SUPERTOOTH_X86_LEVEL})
     set(SUPERTOOTH_X86_MARCH "${SUPERTOOTH_X86_LEVEL}")
+endif()
+
+# Warnings for all C code (the Qt/C++ side keeps Qt's defaults).
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wall> $<$<COMPILE_LANGUAGE:C>:-Wextra>)
 endif()
 
 enable_testing()

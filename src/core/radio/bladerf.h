@@ -1,5 +1,5 @@
-#ifndef BLADERF_WRAPPER_H
-#define BLADERF_WRAPPER_H
+#ifndef BLADERF_RADIO_H
+#define BLADERF_RADIO_H
 
 #include <stddef.h>
 
@@ -26,8 +26,6 @@ void bladerf_radio_close(void *device);
  * FPGA >= 0.15.0). @p device may be NULL (the limit is hardware-wide, not
  * per-unit). Sessions tune integer-MHz windows at or below this ceiling.
  */
-int bladerf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz);
-
 /**
  * Enumerate connected bladeRF devices by serial number.
  *
@@ -37,4 +35,4 @@ int bladerf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz);
  */
 int bladerf_list_devices(char ***out_identifiers, size_t *out_count);
 
-#endif // BLADERF_WRAPPER_H
+#endif /* BLADERF_RADIO_H */

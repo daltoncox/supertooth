@@ -109,7 +109,9 @@ set(CORE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/radio
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol/ble
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol/bredr
+    ${CMAKE_CURRENT_SOURCE_DIR}/protocol/common
     ${CMAKE_CURRENT_SOURCE_DIR}/service
+    ${CMAKE_CURRENT_SOURCE_DIR}/util
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -148,6 +150,8 @@ add_library(supertooth_core STATIC
     dsp/gfsk_demod.c
     dsp/gfsk_demod.h
     models/receive_event_models.h
+    models/device_list.c
+    models/device_list.h
     models/phy.h
     models/rssi_tracker.c
     models/rssi_tracker.h
@@ -155,7 +159,9 @@ add_library(supertooth_core STATIC
     protocol/ble/ble_codec.c protocol/ble/ble_codec.h
     protocol/ble/ble_bitstream_decoder.c protocol/ble/ble_bitstream_decoder.h
     protocol/ble/ble_registry.c protocol/ble/ble_registry.h
-    protocol/ble/bt_assigned_numbers.c protocol/ble/bt_assigned_numbers.h
+    protocol/common/bt_assigned_numbers.c protocol/common/bt_assigned_numbers.h
+    protocol/common/bt_bits.h
+    protocol/common/registry_util.c protocol/common/registry_util.h
     protocol/bredr/bredr_display.c protocol/bredr/bredr_display.h
     protocol/bredr/bredr_codec.c protocol/bredr/bredr_codec.h
     protocol/bredr/bredr_bitstream_decoder.c protocol/bredr/bredr_bitstream_decoder.h
@@ -169,8 +175,10 @@ add_library(supertooth_core STATIC
     service/ble_channel_processor.c service/ble_channel_processor.h
     service/bredr_channel_processor.c service/bredr_channel_processor.h
     service/channelizer_service.c service/channelizer_service.h
+    service/channelizer_service_internal.h
     service/collector.c service/collector.h
     service/session.c service/session.h
+    util/time_util.h
     ${CMAKE_CURRENT_BINARY_DIR}/version.c
 )
 

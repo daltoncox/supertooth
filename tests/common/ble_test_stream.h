@@ -16,6 +16,7 @@
 
 #include "ble_bitstream_decoder.h"
 #include "ble_codec.h"
+#include "bt_bits.h"
 
 #define BTS_MAX_BITS 8192u
 #define BTS_MAX_FRAMES 16u
@@ -91,9 +92,9 @@ static inline unsigned int bts_push_pdu(ble_test_stream_t *s,
     memcpy(air, pdu, pdu_bytes);
 
     uint32_t crc = ble_crc_calc(pdu, pdu_bytes, crc_init) & 0xFFFFFFu;
-    air[pdu_bytes + 0u] = ble_bit_reverse_byte((uint8_t)((crc >> 16u) & 0xFFu));
-    air[pdu_bytes + 1u] = ble_bit_reverse_byte((uint8_t)((crc >> 8u) & 0xFFu));
-    air[pdu_bytes + 2u] = ble_bit_reverse_byte((uint8_t)(crc & 0xFFu));
+    air[pdu_bytes + 0u] = bt_reverse8((uint8_t)((crc >> 16u) & 0xFFu));
+    air[pdu_bytes + 1u] = bt_reverse8((uint8_t)((crc >> 8u) & 0xFFu));
+    air[pdu_bytes + 2u] = bt_reverse8((uint8_t)(crc & 0xFFu));
 
     ble_dewhiten(air, pdu_bytes + BLE_CRC_BYTES, channel_index);
     bts_push_bytes(s, air, pdu_bytes + BLE_CRC_BYTES);

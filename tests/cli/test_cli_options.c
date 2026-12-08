@@ -1,0 +1,192 @@
+/* CLI option parsing: value parsers, per-mode option gating, defaults and
+ * stray-argument rejection (cli_options.c). */
+#include <getopt.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "cli_options.h"
+#include "test_assert.h"
+
+static const cli_mode_t k_le = {
+    "le", "LE", CLI_F_VIEW | CLI_F_DECODE | CLI_F_LE | CLI_F_LE_WINDOW,
+};
+static const cli_mode_t k_bredr = {
+    "bredr", "BR/EDR", CLI_F_VIEW | CLI_F_DECODE | CLI_F_BREDR | CLI_F_LAP,
+};
+static const cli_mode_t k_record = {"record", "Record", 0u};
+
+/* Reset getopt between parses (glibc re-initialises on optind = 0). */
+static void reset_getopt(void)
+{
+#ifdef __GLIBC__
+    optind = 0;
+#else
+    extern int optreset;
+    optreset = 1;
+    optind = 1;
+#endif
+    opterr = 0;
+}
+
+static cli_parse_result_t parse(const cli_mode_t *mode, cli_opts_t *o,
+                                int argc, const char *const *args)
+{
+    char *argv[16];
+    for (int i = 0; i < argc; i++)
+        argv[i] = (char *)args[i];
+    argv[argc] = NULL;
+    reset_getopt();
+    cli_opts_defaults(mode, o);
+    /* Silence the usage text printed on errors. */
+    FILE *saved = stderr;
+    stderr = fopen("/dev/null", "w");
+    cli_parse_result_t r = cli_parse_args(mode, argc, argv, o);
+    fclose(stderr);
+    stderr = saved;
+    return r;
+}
+
+static void test_value_parsers(void)
+{
+    unsigned int v = 0u;
+    uint32_t lap = 0u;
+    bool b = false;
+
+    CHECK_TRUE("bredr count all", cli_parse_bredr_channel_count("all", &v) == 0 && v == 79u);
+    CHECK_TRUE("bredr count ALL", cli_parse_bredr_channel_count("ALL", &v) == 0 && v == 79u);
+    CHECK_TRUE("bredr count 79", cli_parse_bredr_channel_count("79", &v) == 0 && v == 79u);
+    CHECK_TRUE("bredr count 20", cli_parse_bredr_channel_count("20", &v) == 0 && v == 20u);
+    CHECK_TRUE("bredr count 2", cli_parse_bredr_channel_count("2", &v) == 0 && v == 2u);
+    CHECK_TRUE("bredr count odd", cli_parse_bredr_channel_count("21", &v) != 0);
+    CHECK_TRUE("bredr count 0", cli_parse_bredr_channel_count("0", &v) != 0);
+    CHECK_TRUE("bredr count 80", cli_parse_bredr_channel_count("80", &v) != 0);
+    CHECK_TRUE("bredr count junk", cli_parse_bredr_channel_count("12x", &v) != 0);
+    CHECK_TRUE("bredr count empty", cli_parse_bredr_channel_count("", &v) != 0);
+    CHECK_TRUE("bredr count neg", cli_parse_bredr_channel_count("-2", &v) != 0);
+
+    CHECK_TRUE("bredr bottom 78", cli_parse_bredr_bottom("78", &v) == 0 && v == 78u);
+    CHECK_TRUE("bredr bottom 79", cli_parse_bredr_bottom("79", &v) != 0);
+    CHECK_TRUE("le count 40", cli_parse_le_channel_count("40", &v) == 0 && v == 40u);
+    CHECK_TRUE("le count 0", cli_parse_le_channel_count("0", &v) != 0);
+    CHECK_TRUE("le count 41", cli_parse_le_channel_count("41", &v) != 0);
+    CHECK_TRUE("le bottom 39", cli_parse_le_bottom("39", &v) == 0 && v == 39u);
+    CHECK_TRUE("le bottom 40", cli_parse_le_bottom("40", &v) != 0);
+
+    CHECK_TRUE("lap hex", cli_parse_lap("0x9E8B33", &lap) == 0 && lap == 0x9E8B33u);
+    CHECK_TRUE("lap max", cli_parse_lap("0xFFFFFF", &lap) == 0 && lap == 0xFFFFFFu);
+    CHECK_TRUE("lap too big", cli_parse_lap("0x1000000", &lap) != 0);
+    CHECK_TRUE("ac errors 64", cli_parse_ac_errors("64", &v) == 0 && v == 64u);
+    CHECK_TRUE("ac errors 65", cli_parse_ac_errors("65", &v) != 0);
+
+    CHECK_TRUE("on", cli_parse_on_off("on", &b) == 0 && b);
+    CHECK_TRUE("1", cli_parse_on_off("1", &b) == 0 && b);
+    CHECK_TRUE("off", cli_parse_on_off("off", &b) == 0 && !b);
+    CHECK_TRUE("0", cli_parse_on_off("0", &b) == 0 && !b);
+    CHECK_TRUE("NULL is on", cli_parse_on_off(NULL, &b) == 0 && b);
+    CHECK_TRUE("bad on/off", cli_parse_on_off("maybe", &b) != 0);
+
+    CHECK_TRUE("view names", strcmp(cli_view_name(APP_OUTPUT_MODE_FULL), "full") == 0 &&
+                                 strcmp(cli_view_name(APP_OUTPUT_MODE_DEVICES), "devices") == 0);
+}
+
+static void test_defaults(void)
+{
+    cli_opts_t o;
+    cli_opts_defaults(&k_le, &o);
+    CHECK_TRUE("default view summary", o.view == APP_OUTPUT_MODE_SUMMARY);
+    CHECK_TRUE("default crc on", o.enforce_crc);
+    CHECK_TRUE("le default bottom 37", o.bottom == 37u);
+    CHECK_TRUE("le default count", o.channels >= 1u && o.channels <= 40u);
+    cli_opts_defaults(&k_bredr, &o);
+    CHECK_TRUE("bredr default bottom 0", o.bottom == 0u);
+    CHECK_TRUE("bredr default count", o.channels >= 2u && o.channels <= 79u);
+    CHECK_TRUE("default no lap", !o.lap_filter_enabled);
+}
+
+static void test_parse_le(void)
+{
+    cli_opts_t o;
+    const char *args[] = {"le", "-v", "full", "-c", "3", "-b", "38",
+                          "--enforce-crc", "off", "--debug", "--exhaustive",
+                          "--pfb-threads", "2", "-g", "16"};
+    CHECK_TRUE("le parse ok",
+               parse(&k_le, &o, (int)(sizeof(args) / sizeof(args[0])), args) == CLI_PARSE_OK);
+    CHECK_TRUE("le view", o.view == APP_OUTPUT_MODE_FULL);
+    CHECK_TRUE("le channels", o.channels == 3u && o.channels_explicit);
+    CHECK_TRUE("le bottom", o.bottom == 38u && o.bottom_explicit);
+    CHECK_TRUE("le crc off", !o.enforce_crc);
+    CHECK_TRUE("le debug", o.debug && o.exhaustive);
+    CHECK_TRUE("le pfb", o.pfb_threads == 2u);
+    CHECK_TRUE("le gain", o.gain_raw && strcmp(o.gain_raw, "16") == 0);
+
+    /* -c is an LE count here: 41 is out of range, 3 (odd) is fine. */
+    const char *bad_count[] = {"le", "-c", "41"};
+    CHECK_TRUE("le -c 41 rejected", parse(&k_le, &o, 3, bad_count) == CLI_PARSE_EXIT_FAIL);
+    /* BR/EDR-only options don't exist in LE mode. */
+    const char *lap[] = {"le", "-l", "0x123456"};
+    CHECK_TRUE("le -l rejected", parse(&k_le, &o, 3, lap) == CLI_PARSE_EXIT_FAIL);
+    const char *ac[] = {"le", "--ac-errors", "2"};
+    CHECK_TRUE("le --ac-errors rejected", parse(&k_le, &o, 3, ac) == CLI_PARSE_EXIT_FAIL);
+}
+
+static void test_parse_bredr(void)
+{
+    cli_opts_t o;
+    const char *args[] = {"bredr", "-l", "0x9E8B33", "-c", "all",
+                          "--ac-errors", "3", "-d", "file:x.wav"};
+    CHECK_TRUE("bredr parse ok",
+               parse(&k_bredr, &o, (int)(sizeof(args) / sizeof(args[0])), args) == CLI_PARSE_OK);
+    CHECK_TRUE("bredr lap", o.lap_filter_enabled && o.lap_filter == 0x9E8B33u);
+    CHECK_TRUE("bredr all", o.channels == 79u);
+    CHECK_TRUE("bredr ac", o.ac_errors == 3u);
+    CHECK_TRUE("bredr device spaced arg",
+               o.list_devices && o.device_spec && strcmp(o.device_spec, "file:x.wav") == 0);
+
+    const char *bare_d[] = {"bredr", "-d"};
+    CHECK_TRUE("bare -d ok", parse(&k_bredr, &o, 2, bare_d) == CLI_PARSE_OK);
+    CHECK_TRUE("bare -d lists", o.list_devices && o.device_spec == NULL);
+
+    const char *crc[] = {"bredr", "--enforce-crc", "off"};
+    CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);
+    const char *odd[] = {"bredr", "-c", "21"};
+    CHECK_TRUE("bredr odd count rejected", parse(&k_bredr, &o, 3, odd) == CLI_PARSE_EXIT_FAIL);
+    const char *stray[] = {"bredr", "extra"};
+    CHECK_TRUE("stray positional rejected", parse(&k_bredr, &o, 2, stray) == CLI_PARSE_EXIT_FAIL);
+    const char *bad_view[] = {"bredr", "-v", "rssi"};
+    CHECK_TRUE("bad view rejected", parse(&k_bredr, &o, 3, bad_view) == CLI_PARSE_EXIT_FAIL);
+    const char *pfb[] = {"bredr", "--pfb-threads", "0"};
+    CHECK_TRUE("pfb 0 rejected", parse(&k_bredr, &o, 3, pfb) == CLI_PARSE_EXIT_FAIL);
+}
+
+static void test_parse_record(void)
+{
+    cli_opts_t o;
+    const char *ok[] = {"record", "-c", "20", "-b", "10", "--debug"};
+    CHECK_TRUE("record parse ok", parse(&k_record, &o, 6, ok) == CLI_PARSE_OK);
+    CHECK_TRUE("record window", o.channels == 20u && o.bottom == 10u);
+    const char *view[] = {"record", "-v", "full"};
+    CHECK_TRUE("record -v rejected", parse(&k_record, &o, 3, view) == CLI_PARSE_EXIT_FAIL);
+    const char *exh[] = {"record", "--exhaustive"};
+    CHECK_TRUE("record --exhaustive rejected", parse(&k_record, &o, 2, exh) == CLI_PARSE_EXIT_FAIL);
+
+    FILE *saved = stdout;
+    stdout = fopen("/dev/null", "w");
+    const char *help[] = {"record", "-h"};
+    cli_parse_result_t rh = parse(&k_record, &o, 2, help);
+    const char *ver[] = {"record", "--version"};
+    cli_parse_result_t rv = parse(&k_record, &o, 2, ver);
+    fclose(stdout);
+    stdout = saved;
+    CHECK_TRUE("help exits ok", rh == CLI_PARSE_EXIT_OK);
+    CHECK_TRUE("version exits ok", rv == CLI_PARSE_EXIT_OK);
+}
+
+int main(void)
+{
+    test_value_parsers();
+    test_defaults();
+    test_parse_le();
+    test_parse_bredr();
+    test_parse_record();
+    return test_finish("test_cli_options");
+}

@@ -6,14 +6,11 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
-#include <liquid/liquid.h>
-
 #include "ble_channel_processor.h"
 #include "bredr_channel_processor.h"
 #include "channelizer_service.h"
 #include "ble_registry.h"
 #include "bredr_registry.h"
-#include "bredr_display.h"
 #include "receive_event_models.h"
 #include "sample_dispatcher.h"
 #include "radio_common.h"
@@ -22,14 +19,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define SESSION_BREDR_LNA_GAIN 24u
-#define SESSION_BREDR_VGA_GAIN 18u
-#define SESSION_BLE_LNA_GAIN   24u
-#define SESSION_BLE_VGA_GAIN   18u
-#define SESSION_BLADERF_GAIN_DB RADIO_BLADERF_GAIN_DEFAULT
-
-#define BREDR_SESSION_MAX_CHANNELS 79u
 
 /** Protocol whose channel window defines the radio tuning.
  *  SESSION_REF_BLE is for BLE-only sessions. Hybrid sessions always use
@@ -52,7 +41,7 @@ typedef struct {
 
     /* Unified gain selection (parsed from -g/--gain; see radio_common.h).
      * Zero-initialized (present == 0) means "device defaults":
-     * HackRF 24,18,amp-off, bladeRF SESSION_BLADERF_GAIN_DB. */
+     * see radio_gain_default(). */
     radio_gain_spec_t gain;
 
     /* File replay only: 1 = exhaustive (backpressure, never drop for pacing
@@ -71,10 +60,9 @@ typedef struct {
     unsigned int enforce_crc;  /* 1 = drop frames whose BLE CRC fails (default on) */
 } session_ble_config_t;
 
-typedef struct {
-    uint32_t lap_filter;
-    int lap_filter_enabled;
-} session_bredr_config_t;
+/** BR/EDR settings: access-code error tolerance and the optional LAP
+ *  filter (see bredr_channel_processor.h). */
+typedef bredr_channel_config_t session_bredr_config_t;
 
 /** Per-stage breakdown of where blocks were dropped during a session. Read this
  *  (not the live dispatcher counters) after a run: session_run() resets the
@@ -110,15 +98,8 @@ typedef struct session {
     int ble_enabled;
     int bredr_enabled;
 
-    session_ble_config_t   ble_cfg;
     session_ble_packet_fn  ble_cb;
     void *ble_user;
-
-    /* Invoked (on the session worker thread) the moment the run loop exits,
-     * BEFORE the blocking radio teardown. Lets the UI flip to "stopped"
-     * immediately rather than waiting on device shutdown. */
-    void (*stopped_cb)(void *user);
-    void *stopped_user;
 
     session_bredr_config_t  bredr_cfg;
     session_bredr_packet_fn bredr_cb;
@@ -133,7 +114,7 @@ typedef struct session {
      * bins), 2 MHz grid for
      * BLE-only sessions (power saver, transparent 1 MHz fallback).
      */
-    channelizer_service_t chan_svc;
+    channelizer_service_t *chan_svc;
     int                   chan_svc_running;
 
     ble_registry_t      ble_registry;  /**< owns BLE devices + connections. */
@@ -160,7 +141,6 @@ typedef struct session {
      *  its channels in turn and rarely sleeps, instead of ~119 threads all
      *  being woken per output block. */
     struct session_chan_group *chan_groups;
-    size_t                     chan_group_count;
     int        workers_running;
 
     /* Written by session_request_stop() (often from another thread) and read by
@@ -215,10 +195,6 @@ void session_enable_ble(session_t *session,
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
                            session_bredr_packet_fn cb, void *user);
-/* Register a callback fired on the session worker thread just before the
- * blocking radio teardown begins (i.e. once the capture loop has ended). */
-void session_set_stopped_callback(session_t *session,
-                                  void (*cb)(void *user), void *user);
 int  session_tune(session_t *session,
                   session_protocol_ref_t ref,
                   unsigned int bottom_channel,
@@ -243,11 +219,32 @@ session_layout_status_t session_validate_layout(
     unsigned int bottom_channel,
     unsigned int channel_count);
 
+/**
+ * LO and sample rate that session_tune() applies for a window (band and
+ * range checked; no device check). Lets apps show the tune without
+ * duplicating the layout math.
+ */
+session_layout_status_t session_compute_tune(session_protocol_ref_t ref,
+                                             unsigned int bottom_channel,
+                                             unsigned int channel_count,
+                                             uint32_t *lo_hz,
+                                             uint32_t *rate_hz);
+
+/**
+ * Valid window channel counts for @p device_type on @p ref's grid,
+ * ascending: the counts session_validate_layout() accepts (BR/EDR grid:
+ * even counts plus 79 "all"; LE grid: 1..40). Returns the number written.
+ */
+size_t session_supported_counts(radio_device_type_t device_type,
+                                session_protocol_ref_t ref,
+                                unsigned int *out, size_t max);
+
 /* Thin wrappers so apps never touch the lane planner or radio ceilings
  * directly: snap a BR/EDR count down to the nearest supported lane split,
  * the default BR/EDR or BLE count for a device, and a device's max sample
  * rate (for user-facing diagnostics). */
 unsigned int session_snap_bredr_count(unsigned int count);
+/* The default window is the widest the device sustains. */
 unsigned int session_default_bredr_count(radio_device_type_t device_type);
 unsigned int session_default_ble_count(radio_device_type_t device_type);
 uint32_t session_device_max_rate_hz(radio_device_type_t device_type);
@@ -270,8 +267,6 @@ int  session_run(session_t *session);
 void session_request_stop(session_t *session);
 int  session_destroy(session_t *session);
 
-void session_process_ble_event(session_t *session, const ble_event_t *event);
-void session_process_bredr_event(session_t *session, const bredr_event_t *event);
 
 /** Snapshot polling API for the device/connection list (caller-provided
  *  array, core fills up to @p max entries and returns the number written). */

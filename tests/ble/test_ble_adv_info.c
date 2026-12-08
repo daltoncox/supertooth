@@ -7,16 +7,7 @@
 #include "ble_codec.h"
 #include "bt_assigned_numbers.h"
 #include "device_models.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
 
 static void test_flags_tx_power(void)
 {
@@ -239,7 +230,5 @@ int main(void)
     test_service_cap_overflow();
     test_cod();
     test_assigned_numbers();
-    if (g_failures == 0)
-        printf("PASS test_ble_adv_info\n");
-    return g_failures ? 1 : 0;
+    return test_finish("test_ble_adv_info");
 }

@@ -24,18 +24,7 @@
 #include "bredr_clock_recovery.h"
 #include "receive_event_models.h"
 #include "capture_151FC475.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                             \
-    do                                                                                \
-    {                                                                                 \
-        if (!(cond))                                                                  \
-        {                                                                             \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            g_failures++;                                                             \
-        }                                                                             \
-    } while (0)
+#include "test_assert.h"
 
 typedef struct
 {
@@ -58,7 +47,7 @@ static int find_clean_frame(clean_frame_t *out)
         f.has_header = 1u;
         f.header_raw = p->header_raw;
         uint8_t true_clk = (uint8_t)((p->clkn >> 1) & 0x3fu);
-        if (bredr_hec_ok_for_clk6_clean(&f, CAP_TRUE_UAP, true_clk))
+        if (bredr_header_hec_ok(&f, CAP_TRUE_UAP, true_clk, BREDR_HEADER_FEC_STRICT))
         {
             out->frame = f;
             out->clkn0 = p->clkn;
@@ -75,7 +64,7 @@ static int find_clean_frame(clean_frame_t *out)
         f.has_header = 1u;
         f.header_raw = p->header_raw;
         uint8_t true_clk = (uint8_t)((p->clkn >> 1) & 0x3fu);
-        if (bredr_hec_ok_for_clk6_clean(&f, CAP_TRUE_UAP, true_clk))
+        if (bredr_header_hec_ok(&f, CAP_TRUE_UAP, true_clk, BREDR_HEADER_FEC_STRICT))
         {
             out->frame = f;
             out->clkn0 = p->clkn;
@@ -219,11 +208,5 @@ int main(void)
         free(p);
     }
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_drift_confirm: %d assertion(s) failed\n", g_failures);
-        return 1;
-    }
-    printf("test_drift_confirm: two-packet drift confirmation behaves as specified\n");
-    return 0;
+    return test_finish("test_drift_confirm");
 }

@@ -17,18 +17,8 @@
 
 #include "session.h"
 #include "wav.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 #define FIXTURE_RATE_HZ 4000000u
 #define FIXTURE_FRAMES 2000000u /* 0.5 s at 4 Msps */
@@ -110,37 +100,26 @@ static void run_once(const char *path, int enable_ble, int enable_bredr,
     session_destroy(&session);
 }
 
+static float complex noise_sample(size_t i, void *ctx)
+{
+    (void)i;
+    float v = (float)test_lcg_next((uint32_t *)ctx) / 8388608.0f - 1.0f;
+    return 0.25f * v + 0.25f * v * _Complex_I;
+}
+
 int main(void)
 {
     char path[256];
 
-    snprintf(path, sizeof(path), "/tmp/test_exhaustive_replay_%d.wav",
-             (int)getpid());
+    test_tmp_path(path, sizeof(path), "test_exhaustive_replay");
 
     /* Deterministic noise fixture: unlikely to decode, exercises the full
      * sample path (RF -> channelizer -> workers) without depending on
      * protocol content. */
-    {
-        static float complex tx[8192];
-        wav_writer_t w;
-        uint32_t left = FIXTURE_FRAMES;
-        uint32_t lcg = 0x12345678u;
-        TEST_ASSERT(wav_write_open(path, FIXTURE_RATE_HZ, WAV_SAMP_S16,
-                                   FIXTURE_LO_HZ, &w) == 0);
-        while (left > 0u)
-        {
-            size_t n = left > 8192u ? 8192u : left;
-            for (size_t i = 0u; i < n; i++)
-            {
-                lcg = lcg * 1664525u + 1013904223u;
-                float v = (float)(lcg >> 8) / 8388608.0f - 1.0f;
-                tx[i] = 0.25f * v + 0.25f * v * _Complex_I;
-            }
-            TEST_ASSERT(wav_write_frames(&w, tx, n) == 0);
-            left -= (uint32_t)n;
-        }
-        TEST_ASSERT(wav_write_close(&w) == 0);
-    }
+    uint32_t lcg = 0x12345678u;
+    TEST_ASSERT(test_write_wav_fixture(path, FIXTURE_RATE_HZ, FIXTURE_LO_HZ,
+                                       FIXTURE_FRAMES, noise_sample,
+                                       &lcg) == 0);
 
     /* BREDR-only, BLE-only (RF channels 0-1, 4 Msps) and hybrid (shared
      * BREDR-ref window) must all replay drop-free. */
@@ -150,12 +129,5 @@ int main(void)
 
     unlink(path);
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_exhaustive_replay: %d failure(s)\n",
-                g_failures);
-        return 1;
-    }
-    printf("test_exhaustive_replay: ok\n");
-    return 0;
+    return test_finish("test_exhaustive_replay");
 }

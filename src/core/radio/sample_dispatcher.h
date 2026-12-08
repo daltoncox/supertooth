@@ -29,7 +29,7 @@ typedef struct sample_block
     float complex samples[SAMPLE_BLOCK_SAMPLE_CAPACITY];
     unsigned int num_samples;
     uint64_t block_base_sample;
-    unsigned int refcount;
+    _Atomic unsigned int refcount;
 } sample_block_t;
 
 typedef struct
@@ -78,7 +78,12 @@ void sample_block_retain(sample_block_t *block);
 
 int sample_dispatcher_init(sample_dispatcher_t *dispatcher);
 void sample_dispatcher_destroy(sample_dispatcher_t *dispatcher);
-void sample_dispatcher_reset(sample_dispatcher_t *dispatcher);
+
+/** Heap-allocate and init a dispatcher into @p out. Returns 0 / -1. */
+int  sample_dispatcher_create(sample_dispatcher_t **out);
+/** Destroy and free a dispatcher made by sample_dispatcher_create(), then
+ *  NULL the caller's pointer. NULL-safe. */
+void sample_dispatcher_free(sample_dispatcher_t **dispatcher);
 void sample_dispatcher_note_drop(sample_dispatcher_t *dispatcher, int debug_enabled);
 sample_block_t *sample_dispatcher_acquire_block(sample_dispatcher_t *dispatcher);
 unsigned int sample_dispatcher_push_block(sample_dispatcher_t *dispatcher,

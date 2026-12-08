@@ -1,0 +1,260 @@
+/**
+ * @file test_bredr_codec.c
+ * @brief BR/EDR codec: packet-type table, header decode/HEC, whitening,
+ *        FEC block counting, address formatting, and full-frame decode of
+ *        synthetic DH1/AUX1 packets. Also covers the shared bt_bits helpers.
+ */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "bredr_codec.h"
+#include "bt_bits.h"
+#include "test_assert.h"
+
+#define UAP 0x47u
+#define CLK6 17u
+
+/* HEC for 10 header bits under @p uap (inverse of the UAP-from-HEC decode). */
+static uint8_t find_hec(uint16_t data, uint8_t uap)
+{
+    for (unsigned int hec = 0; hec < 256u; hec++)
+        if (bredr_decode_uap_from_hec(data, (uint8_t)hec) == uap)
+            return (uint8_t)hec;
+    return 0u;
+}
+
+/* Build a whitened, 1/3-FEC encoded raw header. */
+static uint64_t encode_header(uint8_t lt, uint8_t type, uint8_t flow,
+                              uint8_t arqn, uint8_t seqn, uint8_t uap,
+                              uint8_t clk6)
+{
+    uint16_t data = (uint16_t)(lt | (type << 3) | (flow << 7) | (arqn << 8) |
+                               (seqn << 9));
+    uint32_t bits = data | ((uint32_t)find_hec(data, uap) << 10);
+    uint8_t plain[3] = {(uint8_t)bits, (uint8_t)(bits >> 8), (uint8_t)(bits >> 16)};
+    uint8_t white[3];
+    bredr_whiten(plain, BREDR_HEADER_BITS, clk6, 0u, white, sizeof(white));
+
+    uint64_t raw = 0u;
+    for (unsigned int k = 0; k < BREDR_HEADER_BITS; k++)
+        if (bt_bit_get(white, k))
+            raw |= 7ull << (3u * k);
+    return raw;
+}
+
+/* A single-slot ACL frame carrying @p user bytes (CRC appended). */
+static void build_acl_frame(bredr_frame_t *f, uint8_t type, const uint8_t *user,
+                            unsigned int len)
+{
+    memset(f, 0, sizeof(*f));
+    f->phy = RECEIVER_PHY_BR;
+    f->has_header = 1u;
+    f->header_raw = encode_header(3u, type, 1u, 0u, 1u, UAP, CLK6);
+
+    uint8_t payload[32] = {0};
+    payload[0] = (uint8_t)(2u | (1u << 2) | (len << 3)); /* L2CAP start, flow */
+    memcpy(&payload[1], user, len);
+    uint16_t crc = bredr_payload_crc(payload, (1u + len) * 8u, UAP);
+    payload[1u + len] = (uint8_t)crc;
+    payload[2u + len] = (uint8_t)(crc >> 8);
+
+    unsigned int bits = (3u + len) * 8u;
+    bredr_whiten(payload, bits, CLK6, BREDR_PAYLOAD_WHITENING_OFFSET,
+                 f->air_payload, sizeof(f->air_payload));
+    f->air_payload_bits = bits;
+}
+
+static void test_type_table(void)
+{
+    static const struct {
+        uint8_t type;
+        const char *name;
+        bredr_payload_family_t family;
+        bredr_fec_mode_t fec;
+        unsigned int air, hdr, max_user, sync;
+    } spec[] = {
+        {BREDR_PT_NULL, "NULL", BREDR_PAYLOAD_FAMILY_CONTROL, BREDR_FEC_MODE_NONE, 0, 0, 0, 0},
+        {BREDR_PT_POLL, "POLL", BREDR_PAYLOAD_FAMILY_CONTROL, BREDR_FEC_MODE_NONE, 0, 0, 0, 0},
+        {BREDR_PT_FHS, "FHS", BREDR_PAYLOAD_FAMILY_FHS, BREDR_FEC_MODE_2_3, 240, 0, 0, 0},
+        {BREDR_PT_DM1, "DM1", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_2_3, 240, 1, 17, 0},
+        {BREDR_PT_DH1, "DH1", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 240, 1, 27, 0},
+        {BREDR_PT_HV1, "HV1", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_1_3, 240, 0, 0, 10},
+        {BREDR_PT_HV2, "HV2", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_2_3, 240, 0, 0, 20},
+        {BREDR_PT_HV3, "HV3", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_NONE, 256, 0, 0, 30},
+        {BREDR_PT_DV, "DV", BREDR_PAYLOAD_FAMILY_HYBRID, BREDR_FEC_MODE_NONE, 560, 1, 9, 0},
+        {BREDR_PT_AUX1, "AUX1", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 240, 1, 29, 0},
+        {BREDR_PT_DM3, "DM3", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_2_3, 1500, 2, 121, 0},
+        {BREDR_PT_DH3, "DH3", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 1496, 2, 183, 0},
+        {BREDR_PT_EV4, "EV4", BREDR_PAYLOAD_FAMILY_ESCO, BREDR_FEC_MODE_2_3, 1470, 0, 0, 122},
+        {BREDR_PT_EV5, "EV5", BREDR_PAYLOAD_FAMILY_ESCO, BREDR_FEC_MODE_NONE, 1456, 0, 0, 182},
+        {BREDR_PT_DM5, "DM5", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_2_3, 2745, 2, 224, 0},
+        {BREDR_PT_DH5, "DH5", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 2744, 2, 339, 0},
+    };
+    for (size_t i = 0; i < sizeof(spec) / sizeof(spec[0]); i++)
+    {
+        const bredr_type_info_t *info = bredr_type_info(spec[i].type);
+        CHECK(strcmp(info->name, spec[i].name) == 0, "type %u name", spec[i].type);
+        CHECK(info->family == spec[i].family, "type %u family", spec[i].type);
+        CHECK(info->fec == spec[i].fec, "type %u fec", spec[i].type);
+        CHECK(info->max_air_bits == spec[i].air, "type %u air bits", spec[i].type);
+        CHECK(info->acl_header_bytes == spec[i].hdr, "type %u hdr", spec[i].type);
+        CHECK(info->acl_max_user_bytes == spec[i].max_user, "type %u max", spec[i].type);
+        CHECK(info->sync_bytes == spec[i].sync, "type %u sync", spec[i].type);
+        /* FEC-coded payloads span whole blocks. */
+        if (info->fec == BREDR_FEC_MODE_2_3)
+            CHECK(info->max_air_bits % 15u == 0u, "type %u 2/3 blocks", spec[i].type);
+    }
+    TEST_ASSERT(!bredr_type_info(BREDR_PT_AUX1)->has_crc);
+    TEST_ASSERT(bredr_type_info(BREDR_PT_DH5)->has_crc);
+    TEST_ASSERT(bredr_type_info(BREDR_PT_HV3)->esco_max_bytes == 32u);
+    TEST_ASSERT(bredr_type_info(0x1Fu) == bredr_type_info(0x0Fu)); /* low nibble */
+}
+
+static void test_header(void)
+{
+    bredr_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.has_header = 1u;
+    f.header_raw = encode_header(5u, BREDR_PT_DM3, 1u, 1u, 0u, UAP, CLK6);
+
+    bredr_decoded_header_t h;
+    TEST_ASSERT(bredr_header_decode(&f, CLK6, BREDR_HEADER_FEC_STRICT, &h) == 0);
+    TEST_ASSERT(h.lt_addr == 5u && h.type == BREDR_PT_DM3);
+    TEST_ASSERT(h.flow == 1u && h.arqn == 1u && h.seqn == 0u);
+    TEST_ASSERT(bredr_header_uap(&h) == UAP);
+    TEST_ASSERT(bredr_header_hec_ok(&f, UAP, CLK6, BREDR_HEADER_FEC_STRICT));
+    TEST_ASSERT(!bredr_header_hec_ok(&f, UAP ^ 1u, CLK6, BREDR_HEADER_FEC_STRICT));
+
+    /* One flipped bit in each of three groups: 3 corrections. */
+    f.header_raw ^= (1ull << 0) | (1ull << 10) | (1ull << 50);
+    TEST_ASSERT(bredr_header_decode(&f, CLK6, BREDR_HEADER_FEC_TOLERANT, &h) == 3);
+    TEST_ASSERT(bredr_header_hec_ok(&f, UAP, CLK6, BREDR_HEADER_FEC_TOLERANT));
+    TEST_ASSERT(!bredr_header_hec_ok(&f, UAP, CLK6, BREDR_HEADER_FEC_STRICT));
+    /* A fourth exceeds the tolerant limit, and the output is zeroed. */
+    f.header_raw ^= 1ull << 30;
+    TEST_ASSERT(bredr_header_decode(&f, CLK6, BREDR_HEADER_FEC_TOLERANT, &h) == -1);
+    TEST_ASSERT(h.lt_addr == 0u && h.type == 0u && h.hec == 0u);
+
+    f.has_header = 0u;
+    TEST_ASSERT(bredr_header_decode(&f, CLK6, BREDR_HEADER_FEC_TOLERANT, &h) == -1);
+    TEST_ASSERT(bredr_header_decode(NULL, CLK6, BREDR_HEADER_FEC_TOLERANT, &h) == -1);
+}
+
+static void test_whitening_and_fec_counts(void)
+{
+    uint8_t src[8] = {0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0};
+    uint8_t white[8], back[8];
+    TEST_ASSERT(bredr_whiten(src, 64u, 9u, 18u, white, sizeof(white)) == 8u);
+    TEST_ASSERT(memcmp(src, white, 8) != 0);
+    bredr_whiten(white, 64u, 9u, 18u, back, sizeof(back));
+    TEST_ASSERT(memcmp(src, back, 8) == 0);
+    /* Capacity clamps the output. */
+    TEST_ASSERT(bredr_whiten(src, 64u, 9u, 18u, white, 3u) == 3u);
+
+    uint8_t rep[2] = {0x07u, 0x00u}; /* groups 111, 000, 000 (+ 000 000) */
+    TEST_ASSERT(bredr_fec_count_valid_blocks(BREDR_FEC_MODE_1_3, rep, 15u) == 5);
+    rep[0] = 0x0Bu; /* 011 + 1.. : first group invalid */
+    TEST_ASSERT(bredr_fec_count_valid_blocks(BREDR_FEC_MODE_1_3, rep, 15u) < 5);
+    uint8_t zeros[4] = {0};
+    TEST_ASSERT(bredr_fec_count_valid_blocks(BREDR_FEC_MODE_2_3, zeros, 30u) == 2);
+    TEST_ASSERT(bredr_fec_count_valid_blocks(BREDR_FEC_MODE_2_3, zeros, 20u) == -1);
+    TEST_ASSERT(bredr_fec_count_valid_blocks(BREDR_FEC_MODE_NONE, zeros, 30u) == -1);
+}
+
+static void test_format(void)
+{
+    char buf[16];
+    bredr_format_bdaddr(buf, sizeof(buf), 0x1FC475u, 0x15u, true);
+    TEST_ASSERT(strcmp(buf, "0x151FC475") == 0);
+    bredr_format_bdaddr(buf, sizeof(buf), 0x11FC475u, 0x15u, false);
+    TEST_ASSERT(strcmp(buf, "0x??1FC475") == 0);
+    bredr_format_bdaddr(buf, sizeof(buf), BREDR_LAP_LIAC, 0x99u, false);
+    TEST_ASSERT(strcmp(buf, "0x009E8B00") == 0);
+
+    TEST_ASSERT(bredr_lap_is_inquiry(BREDR_LAP_GIAC));
+    TEST_ASSERT(bredr_lap_is_inquiry(0x1000000u | BREDR_LAP_LIAC));
+    TEST_ASSERT(!bredr_lap_is_inquiry(0x1FC475u));
+}
+
+static void test_decode_frame(void)
+{
+    const uint8_t user[5] = {0xDE, 0xAD, 0xBE, 0xEF, 0x01};
+    bredr_frame_t f;
+    bredr_packet_t pkt;
+
+    build_acl_frame(&f, BREDR_PT_DH1, user, sizeof(user));
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.header.hec_ok == 1u);
+    TEST_ASSERT(pkt.header.type == BREDR_PT_DH1 && pkt.header.lt_addr == 3u);
+    TEST_ASSERT(pkt.family == BREDR_PAYLOAD_FAMILY_ACL);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_FULL_PAYLOAD);
+    TEST_ASSERT(pkt.limit == BREDR_DECODE_LIMIT_NONE);
+    TEST_ASSERT(pkt.payload.acl.llid == 2u && pkt.payload.acl.flow == 1u);
+    TEST_ASSERT(pkt.payload.acl.length == sizeof(user));
+    TEST_ASSERT(memcmp(pkt.payload.acl.user_payload, user, sizeof(user)) == 0);
+    TEST_ASSERT(pkt.payload.acl.has_crc && pkt.payload.acl.crc_ok);
+
+    /* Wrong UAP: the HEC fails. */
+    TEST_ASSERT(bredr_decode_frame(&f, UAP ^ 0x10u, CLK6, &pkt) == -1);
+    TEST_ASSERT(pkt.limit == BREDR_DECODE_LIMIT_HEC_FAILED);
+
+    /* AUX1 carries no CRC. */
+    build_acl_frame(&f, BREDR_PT_AUX1, user, sizeof(user));
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_FULL_PAYLOAD);
+    TEST_ASSERT(!pkt.payload.acl.has_crc);
+
+    /* Truncated: drop the CRC and half the data. */
+    build_acl_frame(&f, BREDR_PT_DH1, user, sizeof(user));
+    f.air_payload_bits = 3u * 8u;
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_PARTIAL_PAYLOAD);
+    TEST_ASSERT(pkt.limit == BREDR_DECODE_LIMIT_TRUNCATED_PAYLOAD);
+
+    /* Shortened access code. */
+    f.has_header = 0u;
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == -1);
+    TEST_ASSERT(pkt.limit == BREDR_DECODE_LIMIT_NO_HEADER);
+    TEST_ASSERT(bredr_decode_frame(NULL, UAP, CLK6, &pkt) == -1);
+}
+
+static void test_bt_bits(void)
+{
+    TEST_ASSERT(bt_reverse8(0x01u) == 0x80u);
+    TEST_ASSERT(bt_reverse8(0xB4u) == 0x2Du);
+
+    uint8_t buf[4] = {0};
+    bt_bit_or(buf, 0u, 1u);
+    bt_bit_or(buf, 9u, 1u);
+    bt_bit_or(buf, 10u, 0u);
+    TEST_ASSERT(buf[0] == 0x01u && buf[1] == 0x02u);
+    TEST_ASSERT(bt_bit_get(buf, 9u) == 1u && bt_bit_get(buf, 10u) == 0u);
+    TEST_ASSERT(bt_bits_read(buf, 8u, 4u) == 0x2u);
+
+    uint8_t out[2] = {0xFF, 0xFF};
+    bt_bits_copy(buf, 9u, 3u, out);
+    TEST_ASSERT(out[0] == 0x01u);
+
+    const uint8_t le[4] = {0x78, 0x56, 0x34, 0x12};
+    TEST_ASSERT(bt_le16(le) == 0x5678u);
+    TEST_ASSERT(bt_le24(le) == 0x345678u);
+    TEST_ASSERT(bt_le32(le) == 0x12345678u);
+    TEST_ASSERT(bt_popcount64(0xF0F0ull) == 8u);
+
+    TEST_ASSERT(bt_sample_to_ticks(1000u, 2000000u, 1600u) == 1u);
+    TEST_ASSERT(bt_sample_to_ticks(2000000u, 2000000u, 1600u) == 1600u);
+    TEST_ASSERT(bt_sample_to_ticks(5u, 0u, 1600u) == 0u);
+}
+
+int main(void)
+{
+    test_type_table();
+    test_header();
+    test_whitening_and_fec_counts();
+    test_format();
+    test_decode_frame();
+    test_bt_bits();
+    return test_finish("test_bredr_codec");
+}

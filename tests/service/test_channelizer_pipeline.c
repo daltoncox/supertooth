@@ -24,24 +24,12 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "channelizer_service.h"
-
-static int g_failures = 0;
-
-#define CHECK_TRUE(name, cond)                                                \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %-60s condition false\n", name);                     \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "channelizer_service_internal.h"
+#include "test_assert.h"
+#include "test_util.h"
 
 static uint32_t g_rng = 99u;
-static uint32_t rnd(void)
-{
-    g_rng = g_rng * 1664525u + 1013904223u;
-    return g_rng >> 8;
-}
+static uint32_t rnd(void) { return test_lcg_next(&g_rng); }
 
 static sample_dispatcher_t *make_rf(void)
 {
@@ -411,11 +399,5 @@ int main(void)
 
     test_live_shutdown();
 
-    if (g_failures)
-    {
-        printf("test_channelizer_pipeline: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_channelizer_pipeline: OK\n");
-    return 0;
+    return test_finish("test_channelizer_pipeline");
 }

@@ -8,17 +8,7 @@
 #include <string.h>
 
 #include "radio_common.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                   \
-    do {                                                                    \
-        if (!(cond))                                                        \
-        {                                                                   \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            g_failures++;                                                   \
-        }                                                                   \
-    } while (0)
+#include "test_assert.h"
 
 int main(void)
 {
@@ -90,11 +80,10 @@ int main(void)
     TEST_ASSERT(out.present == 1);
 
     /* Defaults. */
-    radio_gain_default(RADIO_DEVICE_HACKRF, &out);
+    radio_gain_default(&out);
     TEST_ASSERT(out.present == 0 && out.hackrf_lna == 24 &&
-                out.hackrf_vga == 18 && out.hackrf_amp == 0);
-    radio_gain_default(RADIO_DEVICE_BLADERF, &out);
-    TEST_ASSERT(out.present == 0 && out.bladerf_gain_db == 30);
+                out.hackrf_vga == 18 && out.hackrf_amp == 0 &&
+                out.bladerf_gain_db == 30);
 
     /* Live-type predicate + type names respect compiled-in backends. */
 #if HAVE_HACKRF
@@ -113,11 +102,5 @@ int main(void)
 #endif
     TEST_ASSERT(radio_device_type_is_live(RADIO_DEVICE_FILE) == 0);
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_gain_spec: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_gain_spec: ok\n");
-    return 0;
+    return test_finish("test_gain_spec");
 }

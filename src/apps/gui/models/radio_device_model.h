@@ -2,6 +2,7 @@
 #define RADIO_DEVICE_MODEL_H
 
 #include <QStringListModel>
+#include <QVariantMap>
 
 #include <qqmlintegration.h>
 
@@ -46,8 +47,10 @@ public:
      *  the CLI via session_default_*_count). */
     Q_INVOKABLE unsigned int defaultBredrCount(int inputType) const;
     Q_INVOKABLE unsigned int defaultBleCount(int inputType) const;
-    Q_INVOKABLE unsigned int maxBredrCount(int inputType) const;
-    Q_INVOKABLE unsigned int maxBleCount(int inputType) const;
+    /** {loHz, rateHz} the session tunes for a window ({} if out of band). */
+    Q_INVOKABLE QVariantMap tuneFor(bool leGrid, int bottom, int count) const;
+    /** LE channel number of an LE RF index. */
+    Q_INVOKABLE int leChannelForRf(int rf) const;
 
     /**
      * Valid capture-window channel counts for an input type, ascending

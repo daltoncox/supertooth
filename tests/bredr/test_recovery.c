@@ -18,18 +18,7 @@
 #include "bredr_clock_recovery.h"
 #include "receive_event_models.h"
 #include "golden_vectors.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                                             \
-    do                                                                                                \
-    {                                                                                                 \
-        if (!(cond))                                                                                  \
-        {                                                                                             \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
-            g_failures++;                                                                             \
-        }                                                                                             \
-    } while (0)
+#include "test_assert.h"
 
 static void run_case(const golden_case_t *c)
 {
@@ -107,12 +96,5 @@ int main(void)
         if (golden_cases[i].n > 0)
             run_case(&golden_cases[i]);
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_recovery: %d assertion(s) failed\n", g_failures);
-        return 1;
-    }
-
-    printf("test_recovery: native UAP recovery converges to expected UAP across %zu golden cases\n", n);
-    return 0;
+    return test_finish("test_recovery");
 }

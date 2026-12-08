@@ -22,21 +22,13 @@
  * pad with enough zero bits to let spurious candidates complete and reject.
  */
 #include <stdio.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
 #include "ble_test_stream.h"
 #include "ble_registry.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
 
 #define CH_DATA 4u
 #define CH_ADV 37u
@@ -217,6 +209,42 @@ static void bts_feed_collect(ble_bitstream_decoder_t *proc,
     }
 }
 
+/* Snapshot of the registry's connection for @p aa (false when absent). */
+static bool find_conn(const ble_registry_t *r, uint32_t aa,
+                      ble_connection_snapshot_t *out)
+{
+    ble_connection_snapshot_t conns[8];
+    size_t n = ble_registry_get_connections(r, conns, 8u);
+    for (size_t i = 0; i < n; i++)
+        if (conns[i].access_address == aa)
+        {
+            *out = conns[i];
+            return true;
+        }
+    return false;
+}
+
+/* Confirm @p aa / @p init over the air: three empty packets promote the AA
+ * and seed the candidate, one non-empty packet proves it. */
+static void confirm_over_air(ble_registry_t *registry, uint32_t aa, uint32_t init)
+{
+    ble_bitstream_decoder_t dec;
+    ble_bitstream_decoder_init(&dec, CH_DATA);
+    ble_test_stream_t s;
+    ble_test_out_t out;
+    const uint8_t payload[2] = {0x5Au, 0xA5u};
+    bts_reset(&s);
+    for (int i = 0; i < 3; i++)
+    {
+        stream_data_packet(&s, aa, 0x01u, NULL, 0u, CH_DATA, init);
+        stream_zeros(&s, FLUSH_ZEROS);
+    }
+    stream_data_packet(&s, aa, 0x02u, payload, sizeof(payload), CH_DATA, init);
+    stream_zeros(&s, FLUSH_ZEROS);
+    bts_feed_collect(&dec, registry, &s, &out);
+    TEST_ASSERT(out.count == 1u);
+}
+
 /* ---------------------------------------------------------------------------
  * 1. Advertising detection regression (decoder-only framing).
  * ---------------------------------------------------------------------------*/
@@ -262,7 +290,7 @@ static void test_data_confirmed(void)
 {
     ble_registry_t registry;
     ble_registry_init(&registry, NULL);
-    ble_registry_confirm_for_test(&registry, AA_DATA, INIT_DATA);
+    confirm_over_air(&registry, AA_DATA, INIT_DATA);
 
     ble_bitstream_decoder_t dec;
     ble_bitstream_decoder_init(&dec, CH_DATA);
@@ -324,8 +352,8 @@ static void test_data_unknown_aa_silent(void)
     /* The registry gates on promote-on-promise: a brand-new access address
      * must recur (BLE_REGISTRY_PROMOTE_THRESHOLD raw frames) before it
      * earns a slot, so a one-off unknown AA leaves no entry behind. */
-    ble_link_t snap;
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) != 0);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(!find_conn(&registry, AA_DATA, &snap));
 
     ble_registry_free(&registry);
 }
@@ -358,11 +386,10 @@ static void test_recovery_lifecycle(void)
         TEST_ASSERT(out.count == 0u);
     }
 
-    ble_link_t snap;
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) == 0);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_COLLECTING);
     TEST_ASSERT(snap.candidate_count == 1u);
-    TEST_ASSERT(snap.candidates[0] == INIT_DATA);
 
     /* Phase 2: a non-empty packet proves the candidate -> confirmed, and
      * the proving packet itself is surfaced. */
@@ -374,7 +401,7 @@ static void test_recovery_lifecycle(void)
     bts_feed_collect(&dec, &registry, &s, &out);
     TEST_ASSERT(out.count == 1u);
 
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) == 0);
+    TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_CONFIRMED);
     TEST_ASSERT(snap.crc_init == INIT_DATA);
     TEST_ASSERT(snap.candidate_count == 0u);
@@ -437,11 +464,10 @@ static void test_connect_ind_seeding(void)
     if (out.count == 1u)
         TEST_ASSERT(out.frames[0].kind == BLE_FRAME_ADVERTISING);
 
-    ble_link_t snap;
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) == 0);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_COLLECTING);
     TEST_ASSERT(snap.candidate_count == 1u);
-    TEST_ASSERT(snap.candidates[0] == INIT_DATA);
 
     /* Data packet on a different decoder proves the seeded candidate. */
     const uint8_t payload[3] = {0x11u, 0x22u, 0x33u};
@@ -451,7 +477,7 @@ static void test_connect_ind_seeding(void)
     bts_feed_collect(&dec_data, &registry, &s, &out);
     TEST_ASSERT(out.count == 1u);
 
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) == 0);
+    TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_CONFIRMED);
     TEST_ASSERT(snap.crc_init == INIT_DATA);
 
@@ -480,8 +506,8 @@ static void test_connect_ind_corrupt_no_seed(void)
     /* The adv frame is still surfaced (advertising is not CRC-gated in the
      * framer), but its CRC fails so nothing is seeded. */
     TEST_ASSERT(out.count == 1u);
-    ble_link_t snap;
-    TEST_ASSERT(ble_registry_find_link_for_test(&registry, AA_DATA, &snap) != 0);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(!find_conn(&registry, AA_DATA, &snap));
 
     /* The data packet now has no candidate to prove -> rejected. */
     const uint8_t payload[3] = {0x11u, 0x22u, 0x33u};
@@ -1016,11 +1042,5 @@ int main(void)
     test_pending_queue_bounded();
     test_reinit_discards_partial();
 
-    if (g_failures)
-    {
-        printf("test_ble_bitstream_decoder: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_ble_bitstream_decoder: OK\n");
-    return 0;
+    return test_finish("test_ble_bitstream_decoder");
 }

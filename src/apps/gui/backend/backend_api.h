@@ -36,11 +36,6 @@ extern "C" {
 #define BACKEND_SESSION_BLE    1
 #define BACKEND_SESSION_BREDR  2
 
-/* BLE advertising channel defaults (mirrors CLI). */
-#define BACKEND_BLE_CH37 37u
-#define BACKEND_BLE_CH38 38u
-#define BACKEND_BLE_CH39 39u
-
 #define BACKEND_ADDR_TEXT_LEN   32
 #define BACKEND_TYPE_TEXT_LEN   32
 #define BACKEND_INFO_TEXT_LEN   160
@@ -120,25 +115,51 @@ typedef struct
     int      rssi_valid;              /**< 0 => no signal yet */
     uint64_t first_seen_ms;
     uint64_t last_seen_ms;
-    unsigned long total_packets;
-    unsigned int   packet_rate;
+    unsigned long total_packets;       /**< packet rate is derived per poll */
     uint32_t crc_init;              /**< BLE connection CRCInit (0 if not found) */
     int      crc_init_confirmed;    /**< 0 while CRCInit is still unconfirmed */
     unsigned int crc_init_candidates; /**< distinct CRCInit candidates accumulated */
     uint64_t group_id;              /**< BR/EDR piconet linkage: member -> owning
                                          connection_id, connection -> own id,
-                                         0 = standalone / LE (no group) */
-    int      lt_slot;               /**< -1 = BR/EDR connection, 255 = central,
-                                         0..7 = peripheral LT_ADDR,
-                                         -2 = other (LE / standalone) */
+                                         0 = LE (no group) */
+    int      lt_slot;               /**< BR/EDR member: 255 = central, 0..7 =
+                                         LT_ADDR; -1 otherwise */
+    int      inquiry;               /**< BR/EDR connection row for GIAC/LIAC */
 } backend_entity_t;
 
 /**
- * Invoked (on the session worker thread) the moment the capture loop ends,
- * BEFORE the blocking radio teardown. Lets the GUI flip to "stopped"
- * immediately rather than waiting on device shutdown.
+ * Device-list row as the shared list rules see it (mirrors the core's
+ * device_list_node_t): kind / id / group_id / lt_slot / inquiry come from
+ * backend_entity_t; the tree flags are outputs.
  */
-typedef void (*backend_stopped_fn)(void *user);
+typedef struct
+{
+    int      kind;
+    uint64_t id;
+    uint64_t group_id;
+    int      lt_slot;
+    int      inquiry;
+    int      is_last_child;  /**< last member of its piconet (└─) */
+    int      has_children;   /**< connection with members beneath it */
+} backend_device_node_t;
+
+/** Piconet predicates and in-piconet rank (connection 0, Central 1,
+ *  LT_ADDR 2) used to keep a piconet contiguous when sorting. */
+int backend_device_is_piconet_connection(const backend_device_node_t *n);
+int backend_device_is_piconet_member(const backend_device_node_t *n);
+int backend_device_tree_rank(const backend_device_node_t *n);
+
+/** Set the tree flags of @p n rows given in display order. */
+void backend_device_assign_tree_flags(backend_device_node_t *const *rows, size_t n);
+
+/** Type column label (static string). */
+const char *backend_device_type_label(const backend_device_node_t *n,
+                                      const char *addr_type);
+
+/** Identifier column (tree flags must be assigned first). */
+void backend_device_identifier(const backend_device_node_t *n, const char *addr,
+                               const char *label, const char *name,
+                               char *out, size_t cap);
 
 /** Opaque session handle (hides session_t). */
 typedef struct backend_session backend_session_t;
@@ -150,13 +171,9 @@ void backend_session_destroy(backend_session_t *session);
  *  emits, etc.). Must be called before starting a session. */
 void backend_set_debug(int on);
 
-/**
- * Register the capture-stopped callback. @p on_stopped is invoked on the
- * session worker thread just before the blocking radio teardown begins.
- */
-void backend_session_set_stopped_callback(backend_session_t *session,
-                                          backend_stopped_fn on_stopped,
-                                          void *user);
+/** BR/EDR access-code bit errors accepted by the next run (0 = exact). */
+void backend_session_set_ac_errors(backend_session_t *session,
+                                   unsigned int max_ac_errors);
 
 /* RX gain selection for the GUI session runners below. Plain ints (no core
  * headers) so the Qt/C++ side can construct it from QML SpinBox values.
@@ -222,11 +239,9 @@ int backend_session_run_bredr(backend_session_t *session,
 /**
  * Start a blocking hybrid (BR/EDR + BLE) receive session from a single
  * stream covering the configured BR/EDR channel window (channel_count MHz
- * starting at bottom_channel, LO at a half-MHz). BLE fans out inside the
- * window from the shared 1 MHz channelizer. ble_channel
- * is the advertising channel (37/38/39) whose center lies inside the
- * window, or 0 to leave the BLE worker idle. Values are clamped/validated
- * defensively. Blocks until backend_session_request_stop() is called
+ * starting at bottom_channel, LO at a half-MHz). When @p enable_ble is
+ * non-zero, BLE fans out inside the window from the shared 1 MHz
+ * channelizer. Values are clamped/validated defensively. Blocks until backend_session_request_stop() is called
  * (call from a worker thread). Both BR/EDR and BLE decoded frames are
  * delivered through @p on_row.
  *
@@ -238,7 +253,7 @@ int backend_session_run_bredr(backend_session_t *session,
 int backend_session_run_hybrid(backend_session_t *session,
                                unsigned int channel_count,
                                unsigned int bottom_channel,
-                               uint8_t ble_channel,
+                               int enable_ble,
                                int input_type,
                                const char *device_id,
                                int enforce_crc,
@@ -295,23 +310,16 @@ int backend_list_devices(int input_type, char ***out_identifiers,
 void backend_free_device_list(char ***identifiers, size_t count);
 
 /**
- * Per-device capture-window sizing, shared with the CLI defaults
- * (session_default_bredr/ble_count). Lets the QML spectrum clamp to what
- * the selected radio can sustain instead of hardcoded HackRF-class limits.
+ * Per-device default capture window, shared with the CLI: the widest
+ * window the selected radio sustains (so also the GUI's ceiling).
  */
 unsigned int backend_default_bredr_count(int input_type);
 unsigned int backend_default_ble_count(int input_type);
-unsigned int backend_max_bredr_count(int input_type);
-unsigned int backend_max_ble_count(int input_type);
 
 /**
- * Valid capture-window channel counts for an input type, ascending.
- * Same validity the CLI enforces via session_validate_layout(): the
- * lane-split set the channelizer can stage (BR/EDR grid: even 2..20,
- * then 24,28,32,36,40,42,48,54,60,64,72, plus 79 at 80 Msps) clipped to
- * what the radio can sustain — not every even count in range (e.g. 22
- * has no lane split). LE grid: the 2 MHz-span counts the lane planner
- * accepts, likewise device-clipped.
+ * Valid capture-window channel counts for an input type, ascending
+ * (session_supported_counts(): the widths the channelizer stages, clipped
+ * to what the radio sustains; e.g. 22 is not offered).
  * @param le_grid  Non-zero for the LE grid, zero for the BR/EDR grid.
  * @param out      Output array (capacity @p max).
  * @return Number of counts written (0 when none valid).
@@ -325,8 +333,22 @@ int backend_supported_counts(int input_type, int le_grid,
  * Caller provides the buffer; safe to call from the GUI thread while a
  * capture runs (the core getters lock internally).
  */
+/**
+ * Radio LO and sample rate the session tunes for a window: @p count
+ * channels from @p bottom on the LE grid (LE RF indices) or the BR/EDR grid.
+ * @return 0 on success, -1 for an out-of-band window.
+ */
+int backend_compute_tune(int le_grid, unsigned int bottom, unsigned int count,
+                         uint32_t *lo_hz, uint32_t *rate_hz);
+
+/** LE channel number (0..39, advertising = 37/38/39) of LE RF index @p rf. */
+unsigned int backend_le_channel_for_rf(unsigned int rf);
+
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max);
+
+/** Build version string (e.g. "v1.2.3" or a git describe). */
+const char *backend_version(void);
 
 #ifdef __cplusplus
 }

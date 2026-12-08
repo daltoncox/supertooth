@@ -1,73 +1,67 @@
 #include "radio_common.h"
 
 #include "file.h"
+#include "radio_backend.h"
+#include "flag_util.h"
 
-#if HAVE_HACKRF
-#include "hackrf.h"
-#endif
-#if HAVE_BLADERF
-#include "bladerf.h"
-#endif
-
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+/* Compiled-in backends by type; NULL for disabled types. */
+static const radio_backend_ops_t *const radio_backends[RADIO_DEVICE_TYPE_COUNT] = {
+#if HAVE_HACKRF
+    [RADIO_DEVICE_HACKRF] = &hackrf_backend_ops,
+#endif
+    [RADIO_DEVICE_FILE] = &file_backend_ops,
+#if HAVE_BLADERF
+    [RADIO_DEVICE_BLADERF] = &bladerf_backend_ops,
+#endif
+};
+
+static const radio_backend_ops_t *radio_backend(radio_device_type_t type)
+{
+    return ((unsigned)type < RADIO_DEVICE_TYPE_COUNT) ? radio_backends[type] : NULL;
+}
+
 struct radio_device
 {
-    radio_device_type_t device_type;
+    const radio_backend_ops_t *ops;
     void *impl;
 };
 
+/* Map a backend's native status to a RADIO_* code. */
+static int radio_status(const radio_backend_ops_t *ops, int native)
+{
+    if (native == 0)
+        return RADIO_SUCCESS;
+    return native == ops->not_found ? RADIO_DEVICE_NOT_FOUND : RADIO_ERROR;
+}
+
 const char *radio_device_type_name(radio_device_type_t type)
 {
-    switch (type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return "hackrf";
-#endif
-    case RADIO_DEVICE_FILE:
-        return "file";
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return "bladerf";
-#endif
-    default:
-        return NULL;
-    }
+    const radio_backend_ops_t *ops = radio_backend(type);
+    return ops ? ops->name : NULL;
 }
 
 int radio_device_type_is_live(radio_device_type_t type)
 {
-    switch (type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return 1;
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return 1;
-#endif
-    default:
-        return 0;
-    }
+    const radio_backend_ops_t *ops = radio_backend(type);
+    return ops && ops->live;
 }
 
-void radio_gain_default(radio_device_type_t type, radio_gain_spec_t *out)
+void radio_gain_default(radio_gain_spec_t *out)
 {
-    if (!out)
-        return;
-    memset(out, 0, sizeof(*out));
-    out->present = 0;
-    out->hackrf_lna = RADIO_HACKRF_LNA_DEFAULT;
-    out->hackrf_vga = RADIO_HACKRF_VGA_DEFAULT;
-    out->hackrf_amp = 0;
-    out->bladerf_gain_db = RADIO_BLADERF_GAIN_DEFAULT;
-    (void)type;
+    *out = (radio_gain_spec_t){
+        .present = 0,
+        .hackrf_lna = RADIO_HACKRF_LNA_DEFAULT,
+        .hackrf_vga = RADIO_HACKRF_VGA_DEFAULT,
+        .hackrf_amp = 0,
+        .bladerf_gain_db = RADIO_BLADERF_GAIN_DEFAULT,
+    };
 }
 
 /* Strict integer parse: no trailing junk, no overflow. */
@@ -100,7 +94,7 @@ int radio_parse_gain_spec(radio_device_type_t type, const char *str,
 
     if (!str || !out)
         GAIN_FAIL("empty gain spec");
-    radio_gain_default(type, &tmp);
+    radio_gain_default(&tmp);
 
     switch (type)
     {
@@ -224,48 +218,25 @@ int radio_open(radio_device_t **out_device,
                sample_dispatcher_t *dispatcher,
                int debug_enabled)
 {
-    radio_device_t *device = NULL;
-    int result = -1;
+    const radio_backend_ops_t *ops = radio_backend(device_type);
 
-    if (!out_device || !dispatcher)
-        return -1;
-
+    if (!out_device || !dispatcher || !ops)
+        return RADIO_ERROR;
     *out_device = NULL;
-    device = (radio_device_t *)calloc(1, sizeof(*device));
+
+    radio_device_t *device = (radio_device_t *)calloc(1, sizeof(*device));
     if (!device)
-        return -1;
+        return RADIO_ERROR;
+    device->ops = ops;
 
-    device->device_type = device_type;
-
-    switch (device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        result = hackrf_radio_open(&device->impl, device_id, dispatcher,
-                                   debug_enabled);
-        break;
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        result = bladerf_radio_open(&device->impl, device_id, dispatcher,
-                                    debug_enabled);
-        break;
-#endif
-    case RADIO_DEVICE_FILE:
-        /* For file replay the "device id" is the capture path. */
-        result = file_radio_open(&device->impl, device_id, dispatcher,
-                                 debug_enabled);
-        break;
-    default:
-        break;
-    }
-
+    /* For file replay the "device id" is the capture path. */
+    int result = radio_status(ops, ops->open(&device->impl, device_id,
+                                             dispatcher, debug_enabled));
     if (result != RADIO_SUCCESS)
     {
         free(device);
         return result;
     }
-
     *out_device = device;
     return RADIO_SUCCESS;
 }
@@ -273,188 +244,141 @@ int radio_open(radio_device_t **out_device,
 int radio_configure(radio_device_t *device, const radio_stream_config_t *config)
 {
     if (!device)
-        return -1;
-
-    switch (device->device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return hackrf_radio_configure(device->impl, config);
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return bladerf_radio_configure(device->impl, config);
-#endif
-    case RADIO_DEVICE_FILE:
-        return file_radio_configure(device->impl, config);
-    default:
-        return -1;
-    }
+        return RADIO_ERROR;
+    return radio_status(device->ops, device->ops->configure(device->impl, config));
 }
 
 int radio_start_rx(radio_device_t *device)
 {
     if (!device)
-        return -1;
-
-    switch (device->device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return hackrf_radio_start_rx(device->impl);
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return bladerf_radio_start_rx(device->impl);
-#endif
-    case RADIO_DEVICE_FILE:
-        return file_radio_start_rx(device->impl);
-    default:
-        return -1;
-    }
+        return RADIO_ERROR;
+    return radio_status(device->ops, device->ops->start_rx(device->impl));
 }
 
 int radio_stop_rx(radio_device_t *device)
 {
     if (!device)
-        return -1;
-
-    switch (device->device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return hackrf_radio_stop_rx(device->impl);
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return bladerf_radio_stop_rx(device->impl);
-#endif
-    case RADIO_DEVICE_FILE:
-        return file_radio_stop_rx(device->impl);
-    default:
-        return -1;
-    }
+        return RADIO_ERROR;
+    return radio_status(device->ops, device->ops->stop_rx(device->impl));
 }
 
 void radio_close(radio_device_t *device)
 {
     if (!device)
         return;
-
-    switch (device->device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        hackrf_radio_close(device->impl);
-        break;
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        bladerf_radio_close(device->impl);
-        break;
-#endif
-    case RADIO_DEVICE_FILE:
-        file_radio_close(device->impl);
-        break;
-    default:
-        break;
-    }
-
+    device->ops->close(device->impl);
     free(device);
 }
 
 int radio_is_finished(radio_device_t *device)
 {
-    if (!device)
+    if (!device || !device->ops->is_finished)
         return 0;
-
-    switch (device->device_type)
-    {
-    case RADIO_DEVICE_FILE:
-        return file_radio_is_finished(device->impl);
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-#endif
-    default:
-        return 0;
-    }
+    return device->ops->is_finished(device->impl);
 }
 
 void radio_set_replay_mode(radio_device_t *device, int exhaustive)
 {
-    if (!device)
-        return;
-
-    switch (device->device_type)
-    {
-    case RADIO_DEVICE_FILE:
-        file_radio_set_exhaustive(device->impl, exhaustive);
-        break;
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-#endif
-    default:
-        break;
-    }
+    if (device && device->ops->set_replay_mode)
+        device->ops->set_replay_mode(device->impl, exhaustive);
 }
 
 int radio_get_max_sample_rate_for_type(radio_device_type_t type,
                                        uint32_t *out_rate_hz)
 {
-    if (!out_rate_hz)
-        return -1;
-
-    switch (type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return hackrf_radio_get_max_sample_rate(NULL, out_rate_hz);
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return bladerf_radio_get_max_sample_rate(NULL, out_rate_hz);
-#endif
-    case RADIO_DEVICE_FILE:
-        /* Replay of an existing capture is not bound by ADC limits. */
-        *out_rate_hz = RADIO_MAX_SAMPLE_RATE_HZ;
-        return RADIO_SUCCESS;
-    default:
-        return -1;
-    }
+    const radio_backend_ops_t *ops = radio_backend(type);
+    if (!out_rate_hz || !ops)
+        return RADIO_ERROR;
+    *out_rate_hz = ops->max_rate_hz;
+    return RADIO_SUCCESS;
 }
 
 int radio_list_devices(radio_device_type_t device_type,
                        char ***out_identifiers,
                        size_t *out_count)
 {
-    if (!out_identifiers || !out_count)
-        return -1;
+    const radio_backend_ops_t *ops = radio_backend(device_type);
+    if (!out_identifiers || !out_count || !ops)
+        return RADIO_ERROR;
 
     *out_identifiers = NULL;
     *out_count = 0u;
-
-    switch (device_type)
-    {
-#if HAVE_HACKRF
-    case RADIO_DEVICE_HACKRF:
-        return hackrf_list_devices(out_identifiers, out_count);
-#endif
-#if HAVE_BLADERF
-    case RADIO_DEVICE_BLADERF:
-        return bladerf_list_devices(out_identifiers, out_count);
-#endif
-    case RADIO_DEVICE_FILE:
-        /* Captures are user paths, not enumerable hardware. */
+    /* File captures are user paths, not enumerable hardware. */
+    if (!ops->list_devices)
         return RADIO_SUCCESS;
-    default:
-        return -1;
+    return radio_status(ops, ops->list_devices(out_identifiers, out_count));
+}
+
+int radio_push_live(sample_dispatcher_t *dispatcher, uint64_t *clock,
+                    const void *src, unsigned int num_samples,
+                    radio_convert_fn convert,
+                    const _Atomic unsigned int *stop, int debug_enabled)
+{
+    for (unsigned int off = 0u; off < num_samples;)
+    {
+        unsigned int n = num_samples - off;
+        if (n > SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES)
+            n = SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES;
+        if (flag_is_set(stop))
+            return -1;
+
+        sample_block_t *block = sample_dispatcher_acquire_block(dispatcher);
+        if (!block)
+        {
+            sample_dispatcher_note_drop(dispatcher, debug_enabled);
+            *clock += (uint64_t)(num_samples - off);
+            return 0;
+        }
+        block->num_samples = n;
+        block->block_base_sample = *clock;
+        *clock += n;
+        convert(block->samples, src, off, n);
+        atomic_thread_fence(memory_order_release);
+        sample_dispatcher_push_block(dispatcher, block);
+        sample_block_release(block);
+        off += n;
     }
+    return 0;
+}
+
+int radio_id_list_push(radio_id_list_t *list, const char *id)
+{
+    if (list->count == list->cap)
+    {
+        size_t cap = list->cap ? list->cap * 2u : 4u;
+        char **ids = (char **)realloc(list->ids, cap * sizeof(*ids));
+        if (!ids)
+            return -1;
+        list->ids = ids;
+        list->cap = cap;
+    }
+    char *copy = strdup(id);
+    if (!copy)
+        return -1;
+    list->ids[list->count++] = copy;
+    return 0;
+}
+
+void radio_id_list_take(radio_id_list_t *list, char ***out_ids, size_t *out_count)
+{
+    if (list->count == 0u)
+    {
+        radio_id_list_discard(list);
+        *out_ids = NULL;
+        *out_count = 0u;
+        return;
+    }
+    *out_ids = list->ids;
+    *out_count = list->count;
+    *list = (radio_id_list_t){ 0 };
+}
+
+void radio_id_list_discard(radio_id_list_t *list)
+{
+    for (size_t i = 0u; i < list->count; i++)
+        free(list->ids[i]);
+    free(list->ids);
+    *list = (radio_id_list_t){ 0 };
 }
 
 void radio_free_device_list(char ***identifiers, size_t count)
@@ -527,13 +451,12 @@ int radio_enumerate_devices(radio_device_entry_t **out_entries,
                 entries = resized;
                 capacity = grown;
             }
-            id = (char *)malloc(strlen(identifiers[i]) + 1u);
+            id = strdup(identifiers[i]);
             if (!id)
             {
                 radio_free_device_list(&identifiers, n);
                 goto fail;
             }
-            strcpy(id, identifiers[i]);
             entries[count].type = type;
             entries[count].id = id;
             count++;

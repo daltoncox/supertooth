@@ -33,10 +33,6 @@ int file_radio_is_finished(void *device);
  *   exhaustive == 0 → wall-clock paced, live-equivalent timing and drops. */
 void file_radio_set_exhaustive(void *device, int exhaustive);
 
-/* Header facts for pre-flight checks and banners (0 when unknown/closed). */
-uint32_t file_radio_get_file_sample_rate(void *device);
-uint64_t file_radio_get_file_center_hz(void *device);
-
 /* Header-only compatibility check: verifies the WAV at @p path is readable
  * 2ch IQ and (when @p expected_rate_hz != 0) that its sample rate matches the
  * tuned session rate. Prints a specific stderr message on mismatch. Returns

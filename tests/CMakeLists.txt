@@ -1,49 +1,37 @@
 # Tests for supertooth.
 #
-# Protocol-family-specific test suites live in their own subdirectories
-# (e.g. `bredr/`, `ble/`). Each subdirectory has its own CMakeLists.txt
-# that defines its test executables and registers them with ctest.
+# Each test is a small executable that returns 0 on success and non-zero on
+# failure (no framework; shared assertion/fixture helpers live in common/).
+# Register a test with supertooth_add_test(); it adds the executable, the
+# ctest entry, and the `tests` aggregate target dependency in one place.
+#
+#   supertooth_add_test(<name> [SOURCES <src>...] [DEFINES <def>...]
+#                       [LIBS <lib>...])
+#
+# SOURCES defaults to <name>.c in the calling directory.
+
+find_package(Threads REQUIRED)
+
+add_custom_target(tests)
+
+function(supertooth_add_test name)
+    cmake_parse_arguments(ARG "" "" "SOURCES;DEFINES;LIBS" ${ARGN})
+    if(NOT ARG_SOURCES)
+        set(ARG_SOURCES ${name}.c)
+    endif()
+    add_executable(${name} ${ARG_SOURCES})
+    target_include_directories(${name} PRIVATE ${PROJECT_SOURCE_DIR}/tests/common)
+    target_link_libraries(${name} PRIVATE ${ARG_LIBS} supertooth_core Threads::Threads)
+    if(ARG_DEFINES)
+        target_compile_definitions(${name} PRIVATE ${ARG_DEFINES})
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+    add_dependencies(tests ${name})
+endfunction()
 
 add_subdirectory(bredr)
+add_subdirectory(cli)
 add_subdirectory(ble)
 add_subdirectory(dsp)
 add_subdirectory(radio)
 add_subdirectory(service)
-
-set(_supertooth_test_targets
-    test_fec_2_3
-    test_crc
-    test_recovery
-    test_capture_151FC475
-    test_replay_frame_dump
-    test_drift_confirm
-    test_bredr_bitstream_decoder
-    test_bredr_registry
-    test_ble_crc_reverse
-    test_ble_data_codec
-    test_ble_bitstream_decoder
-    test_ble_adv_info
-    test_ble_registry
-    test_ble_display
-    test_radio_list_devices
-    test_gain_spec
-    test_wav_io
-    test_file_device
-    test_dispatcher_backpressure
-    test_reader_view
-    test_channel_layout
-    test_collector_blocking
-    test_exhaustive_replay
-    test_rssi_window
-    test_rssi_tracker
-    test_channelizer_slice
-    test_channelizer_service
-    test_channelizer_pipeline
-    test_e2e_ble_wideband
-)
-
-# NOTE: tests/repro_liquid_qdetector_overrun.c is intentionally NOT wired into
-# ctest -- it is a standalone upstream liquid-dsp repro (cc ... -lliquid),
-# not a project regression test. Do not add it as an executable here.
-add_custom_target(tests)
-add_dependencies(tests ${_supertooth_test_targets})

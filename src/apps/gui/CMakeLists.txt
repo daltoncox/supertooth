@@ -1,7 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
-
-project(Supertooth LANGUAGES C CXX)
-
+enable_language(CXX)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Quick QuickLayouts Graphs)
@@ -15,10 +12,20 @@ if(APPLE)
     set_source_files_properties(${MAC_ICNS} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
 endif()
 
+# The C facade over the core. The GUI links only this library: core include
+# directories do not propagate past it, so the compiler enforces that the
+# C++ side includes nothing but backend_api.h.
+add_library(supertooth_backend STATIC
+    backend/backend_api.c
+    backend/backend_api.h
+)
+target_include_directories(supertooth_backend PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/backend
+)
+target_link_libraries(supertooth_backend PRIVATE supertooth_core)
+
 qt_add_executable(appSupertooth
     main.cpp
-    backend/backend_api.h
-    backend/backend_api.c
     controllers/receiver_controller.h
     controllers/receiver_controller.cpp
     models/frame_list_model.h
@@ -51,6 +58,7 @@ qt_add_qml_module(appSupertooth
         qml/Sidebar.qml
         qml/components/LabeledComboBox.qml
         qml/components/ChannelSpectrum.qml
+        qml/components/ResizableHeader.qml
         qml/views/FrameListView.qml
         qml/views/DeviceListView.qml
         qml/views/ConfigView.qml
@@ -96,16 +104,17 @@ endif()
 target_include_directories(appSupertooth PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/models
     ${CMAKE_CURRENT_SOURCE_DIR}/controllers
-    ${CMAKE_CURRENT_SOURCE_DIR}/backend
 )
 
 target_link_libraries(appSupertooth
-    PRIVATE Qt6::Quick Qt6::QuickLayouts Qt6::Graphs supertooth_core
+    PRIVATE Qt6::Quick Qt6::QuickLayouts Qt6::Graphs supertooth_backend
 )
 
 if(LINUX)
+    # The only PNG is 1024x1024, which is not a size the hicolor theme
+    # indexes; pixmaps is the size-agnostic fallback for Icon= lookups.
     install(FILES ${LINUX_PNG}
-        DESTINATION share/icons/hicolor/512x512/apps
+        DESTINATION share/pixmaps
         RENAME "supertooth-app.png"
     )
     install(FILES "${CMAKE_SOURCE_DIR}/packaging/supertooth.desktop"

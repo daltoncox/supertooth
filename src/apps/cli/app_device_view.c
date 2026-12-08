@@ -23,6 +23,8 @@
 #include <unistd.h>
 
 #include "app_common.h"
+#include "bredr_codec.h"
+#include "device_list.h"
 #include "device_models.h"
 #include "session.h"
 
@@ -49,21 +51,13 @@ typedef struct
     char    appearance[DEVICE_APPEARANCE_MAX];
     char    flags[DEVICE_FLAGS_MAX];
     char    device_class[DEVICE_COD_MAX];
-    uint64_t id;
-    int     kind;
+    device_list_node_t node; /* kind, id, piconet linkage, tree flags */
     float   rssi_db;
     int     rssi_valid;
     uint64_t first_seen_ms;
     uint64_t last_seen_ms;
     unsigned long total_packets;
     unsigned int  packet_rate;
-    uint64_t group_id;      /* BR/EDR piconet linkage: member -> owning
-                               connection_id, connection -> own id,
-                               0 = standalone / LE (no group) */
-    int     lt_slot;        /* -1 = BR/EDR connection, 255 = central,
-                               0..7 = peripheral, -2 = other */
-    int     is_last_child;  /* 1 when last member of its piconet group */
-    int     has_children;   /* 1 when a connection has member rows beneath it */
     char    type[32];                       /* derived Type column */
     char    identifier[96];                 /* derived Identifier column */
 } dev_entity_t;
@@ -83,105 +77,14 @@ struct app_device_view
  * Formatting helpers (mirror DeviceListModel QML formatting)
  * ---------------------------------------------------------------------------*/
 
-/* Replicates DeviceListModel::typeLabelFor(proto, device, addrType). */
-static void compute_type(const char *proto, const char *device,
-                         const char *addr_type, char *out, size_t n)
+/* Type and Identifier columns plus the BR/EDR piconet tree come from the
+ * shared device_list rules (the GUI's DeviceListModel uses the same). */
+static void derive_labels(dev_entity_t *e)
 {
-    if (strcmp(proto, "LE") == 0)
-    {
-        if (strcmp(device, "connection") == 0) { snprintf(out, n, "CONN"); return; }
-        if (addr_type && addr_type[0])         { snprintf(out, n, "%s", addr_type); return; }
-        snprintf(out, n, "ADV_ADDR"); return;
-    }
-    if (strcmp(proto, "BR/EDR") == 0)
-    {
-        if (strcmp(device, "connection") == 0)  { snprintf(out, n, "CONN"); return; }
-        if (strcmp(device, "INQUIRY") == 0)  { snprintf(out, n, "INQUIRY"); return; }
-        snprintf(out, n, "LT_ADDR"); return;
-    }
-    snprintf(out, n, "--");
-}
-
-/* Mirrors DeviceListModel::identifierLabelFor(row): BR/EDR piconets render
- * hardcoded-expanded (connection as plain address parent, members as
- * ├─/└─ children with short labels). INQUIRY / standalone / LE rows keep
- * the old format. */
-static int is_piconet_connection(const dev_entity_t *e)
-{
-    return strcmp(e->proto, "BR/EDR") == 0 &&
-           strcmp(e->device, "connection") == 0 && e->lt_slot == -1;
-}
-
-static int is_piconet_member(const dev_entity_t *e)
-{
-    return strcmp(e->proto, "BR/EDR") == 0 &&
-           e->group_id != 0u && e->lt_slot >= 0;
-}
-
-static int tree_rank(const dev_entity_t *e)
-{
-    if (is_piconet_connection(e))
-        return 0;
-    if (e->lt_slot == 255)
-        return 1;
-    return 2;
-}
-
-static void compute_identifier(const char *proto, const char *device,
-                               const char *addr, const char *addr_type,
-                               const char *name, int lt_slot, uint64_t group_id,
-                               int is_last, int has_children,
-                               char *out, size_t n)
-{
-    (void)addr_type;
-    (void)has_children;
-    if (strcmp(proto, "BR/EDR") == 0)
-    {
-        if (strcmp(device, "INQUIRY") == 0)
-        {
-            snprintf(out, n, "%s", addr ? addr : "");
-            return;
-        }
-        if (strcmp(device, "connection") == 0 && lt_slot == -1)
-        {
-            snprintf(out, n, "%s", addr ? addr : "");
-            return;
-        }
-        if (group_id != 0u && lt_slot >= 0)
-        {
-            const char *prefix = is_last ? "└─ " : "├─ ";
-            if (strcmp(device, "Central") == 0)
-                snprintf(out, n, "%sCentral", prefix);
-            else
-                snprintf(out, n, "%s%s", prefix, device);
-            return;
-        }
-        const char *suffix = "";
-        if (strcmp(device, "Central") == 0)
-            suffix = "C";
-        else if (strncmp(device, "LT_ADDR ", 8) == 0)
-            suffix = device + 8;
-        else
-            suffix = device;
-        if (suffix[0] == '\0')
-        {
-            snprintf(out, n, "%s", addr ? addr : "");
-            return;
-        }
-        snprintf(out, n, "%s-%s", addr ? addr : "", suffix);
-        return;
-    }
-    if (strcmp(device, "connection") == 0)
-    {
-        snprintf(out, n, "%s", (addr && addr[0]) ? addr : "Connection");
-        return;
-    }
-    if (name && name[0])
-    {
-        snprintf(out, n, "%s", name);
-        return;
-    }
-    snprintf(out, n, "%s", (addr && addr[0]) ? addr : "Unknown");
+    snprintf(e->type, sizeof(e->type), "%s",
+             device_list_type_label(&e->node, e->addr_type));
+    device_list_identifier(&e->node, e->addr, e->device, e->name,
+                           e->identifier, sizeof(e->identifier));
 }
 
 static void fmt_rssi(int valid, float db, char *out, size_t n)
@@ -221,8 +124,10 @@ static int cmp_identifier(const void *a, const void *b)
      * singletons so a group is never split. */
     if (strcmp(ea->proto, "BR/EDR") == 0)
     {
-        int ga = is_piconet_connection(ea) || is_piconet_member(ea);
-        int gb = is_piconet_connection(eb) || is_piconet_member(eb);
+        int ga = device_list_is_piconet_connection(&ea->node) ||
+                 device_list_is_piconet_member(&ea->node);
+        int gb = device_list_is_piconet_connection(&eb->node) ||
+                 device_list_is_piconet_member(&eb->node);
         if (ga && gb)
         {
             /* Group by stable piconet linkage, not the address string:
@@ -232,7 +137,7 @@ static int cmp_identifier(const void *a, const void *b)
              * always first; only piconet-to-piconet order is directional
              * (CLI is ascending-only). Final tie-breaks use raw fields,
              * never the ├─/└─ prefixed identifier (assigned post-sort). */
-            if (ea->group_id != eb->group_id)
+            if (ea->node.group_id != eb->node.group_id)
             {
                 const char *as = ea->addr;
                 const char *bs = eb->addr;
@@ -242,14 +147,14 @@ static int cmp_identifier(const void *a, const void *b)
                 int lt = strcmp(ak, bk);
                 if (lt != 0)
                     return lt;
-                return (ea->group_id < eb->group_id) ? -1 : 1;
+                return (ea->node.group_id < eb->node.group_id) ? -1 : 1;
             }
-            int ra = tree_rank(ea);
-            int rb = tree_rank(eb);
+            int ra = device_list_tree_rank(&ea->node);
+            int rb = device_list_tree_rank(&eb->node);
             if (ra != rb)
                 return ra - rb;
-            if (ea->lt_slot != eb->lt_slot)
-                return ea->lt_slot - eb->lt_slot;
+            if (ea->node.lt_slot != eb->node.lt_slot)
+                return ea->node.lt_slot - eb->node.lt_slot;
             t = strcmp(ea->addr, eb->addr);
             if (t != 0)
                 return t;
@@ -262,46 +167,6 @@ static int cmp_identifier(const void *a, const void *b)
     if (t != 0)
         return t;
     return strcmp(ea->identifier, eb->identifier);
-}
-
-/* Mark the last member of each piconet group (└─ vs ├─). Expects rows in
- * display order. */
-static void assign_tree_flags(dev_entity_t *e, size_t n)
-{
-    for (size_t i = 0; i < n; i++)
-    {
-        e[i].is_last_child = 0;
-        e[i].has_children = 0;
-    }
-    for (size_t i = 0; i < n; i++)
-    {
-        if (!is_piconet_member(&e[i]))
-            continue;
-        int last = 1;
-        for (size_t j = i + 1u; j < n; j++)
-        {
-            if (is_piconet_member(&e[j]) && e[j].group_id == e[i].group_id)
-            {
-                last = 0;
-                break;
-            }
-        }
-        e[i].is_last_child = last;
-    }
-    for (size_t i = 0; i < n; i++)
-    {
-        if (!is_piconet_connection(&e[i]))
-            continue;
-        for (size_t j = 0; j < n; j++)
-        {
-            if (is_piconet_member(&e[j]) &&
-                (e[j].group_id == e[i].group_id || e[j].group_id == e[i].id))
-            {
-                e[i].has_children = 1;
-                break;
-            }
-        }
-    }
 }
 
 /* 1-second packet rate = delta of total_packets since the previous poll. */
@@ -360,14 +225,13 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     {
         dev_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        e->id = bd[i].id; e->kind = (int)bd[i].kind;
+        e->node.id = bd[i].id; e->node.kind = bd[i].kind;
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->addr, sizeof(e->addr), "%s", bd[i].addr_str);
         snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
-        e->group_id = bd[i].connection_id;
-        e->lt_slot = (bd[i].connection_id == 0u) ? -2 : (int)bd[i].lt_addr;
-        e->is_last_child = 0;
-        e->has_children = 0;
+        /* Device snapshots always belong to a live connection (ids >= 1). */
+        e->node.group_id = bd[i].connection_id;
+        e->node.lt_slot = (int)bd[i].lt_addr;
         e->rssi_valid = bd[i].rssi_valid; e->rssi_db = bd[i].rssi_db;
         e->first_seen_ms = bd[i].first_seen_ms;
         e->last_seen_ms = bd[i].last_seen_ms;
@@ -377,14 +241,13 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     {
         dev_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        e->id = bp[i].id; e->kind = (int)bp[i].kind;
+        e->node.id = bp[i].id; e->node.kind = bp[i].kind;
+        e->node.inquiry = bredr_lap_is_inquiry(bp[i].lap);
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->addr, sizeof(e->addr), "%s", bp[i].addr_str);
         snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
-        e->group_id = bp[i].id;
-        e->lt_slot = -1;
-        e->is_last_child = 0;
-        e->has_children = 0;
+        e->node.group_id = bp[i].id;
+        e->node.lt_slot = DEVICE_LIST_LT_NONE;
         e->rssi_valid = bp[i].rssi_valid; e->rssi_db = bp[i].rssi_db;
         e->first_seen_ms = bp[i].first_seen_ms;
         e->last_seen_ms = bp[i].last_seen_ms;
@@ -394,8 +257,9 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     {
         dev_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        e->id = ld[i].id; e->kind = (int)ld[i].kind;
+        e->node.id = ld[i].id; e->node.kind = ld[i].kind;
         snprintf(e->proto, sizeof(e->proto), "LE");
+        e->node.lt_slot = DEVICE_LIST_LT_NONE; /* no piconet (group_id 0) */
         snprintf(e->addr, sizeof(e->addr), "%s", ld[i].addr_str);
         snprintf(e->device, sizeof(e->device), "%s", ld[i].label);
         snprintf(e->addr_type, sizeof(e->addr_type), "%s", ld[i].addr_type);
@@ -413,57 +277,40 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     {
         dev_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        e->id = lp[i].id; e->kind = (int)lp[i].kind;
+        e->node.id = lp[i].id; e->node.kind = lp[i].kind;
         snprintf(e->proto, sizeof(e->proto), "LE");
+        e->node.lt_slot = DEVICE_LIST_LT_NONE; /* no piconet (group_id 0) */
         snprintf(e->addr, sizeof(e->addr), "%s", lp[i].addr_str);
         snprintf(e->device, sizeof(e->device), "%s", lp[i].label);
-        e->id = lp[i].id;
         e->rssi_valid = lp[i].rssi_valid; e->rssi_db = lp[i].rssi_db;
         e->first_seen_ms = lp[i].first_seen_ms;
         e->last_seen_ms = lp[i].last_seen_ms;
         e->total_packets = lp[i].total_packets;
     }
 
+    /* Provisional identifiers (tree tails all ├─) for sorting; the comparator
+     * orders grouped rows by linkage, never by these prefixes. */
     for (size_t i = 0; i < n; i++)
-    {
-        /* LE rows carry no piconet linkage; mark explicitly (memset left
-         * lt_slot 0, which would collide with peripheral LT_ADDR 0). */
-        if (strcmp(out[i].proto, "LE") == 0)
-        {
-            out[i].group_id = 0u;
-            out[i].lt_slot = -2;
-            out[i].is_last_child = 0;
-            out[i].has_children = 0;
-        }
-        compute_type(out[i].proto, out[i].device, out[i].addr_type,
-                     out[i].type, sizeof(out[i].type));
-        /* Provisional prefixes; the post-sort pass in dev_view_tick
-         * corrects member tails (└─ vs ├─). The comparator ignores
-         * prefixes for grouped rows, so order is unaffected. */
-        compute_identifier(out[i].proto, out[i].device, out[i].addr,
-                           out[i].addr_type, out[i].name,
-                           out[i].lt_slot, out[i].group_id, 0, 0,
-                           out[i].identifier, sizeof(out[i].identifier));
-    }
+        derive_labels(&out[i]);
 
     free(bd); free(bp); free(ld); free(lp);
     return n;
 }
 
-/* Re-derive tree identifiers after sorting: members get ├─/└─ tails. */
+/* Assign the piconet tree flags in display order and re-derive the
+ * identifiers (members get their final ├─/└─ tails). */
 static void relabel_tree_prefixes(dev_entity_t *e, size_t n)
 {
-    assign_tree_flags(e, n);
+    device_list_node_t **nodes = malloc(n * sizeof(*nodes));
+    if (!nodes)
+        return;
     for (size_t i = 0; i < n; i++)
-    {
-        if (!is_piconet_member(&e[i]) && !is_piconet_connection(&e[i]))
-            continue;
-        compute_identifier(e[i].proto, e[i].device, e[i].addr,
-                           e[i].addr_type, e[i].name,
-                           e[i].lt_slot, e[i].group_id,
-                           e[i].is_last_child, e[i].has_children,
-                           e[i].identifier, sizeof(e[i].identifier));
-    }
+        nodes[i] = &e[i].node;
+    device_list_assign_tree_flags(nodes, n);
+    free(nodes);
+    for (size_t i = 0; i < n; i++)
+        if (device_list_is_piconet_member(&e[i].node))
+            derive_labels(&e[i]);
 }
 
 /* Display-cell width of a UTF-8 string: continuation bytes (10xxxxxx) occupy
@@ -538,7 +385,8 @@ static void dev_view_tick(app_device_view_t *v)
     relabel_tree_prefixes(ents, n);
     for (size_t i = 0; i < n; i++)
         ents[i].packet_rate =
-            compute_rate(v, ents[i].kind, ents[i].id, ents[i].total_packets);
+            compute_rate(v, (int)ents[i].node.kind, ents[i].node.id,
+                         ents[i].total_packets);
 
     app_output_lock();
     if (v->is_tty)

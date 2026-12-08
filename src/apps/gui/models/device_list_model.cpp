@@ -47,7 +47,7 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
                                        ? r.rssiDb
                                        : kRssiSentinel);
     case ProtoRole:       return r.proto;
-    case TypeRole:        return typeLabelFor(r.proto, r.device, r.addrType);
+    case TypeRole:        return typeLabelFor(r);
     case AddrRole:        return r.addr;
     case DeviceRole:      return r.device;
     case IdentifierRole:  return identifierLabelFor(r);
@@ -68,72 +68,70 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
     return {};
 }
 
-void DeviceListModel::setRows(const QVariantList &rows)
+DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
 {
-    /* Preserve per-entity RSSI history across polls (rows are rebuilt each
-     * poll from scratch, so carry the series forward by stable id). */
+    Row r;
+    r.id = m.value(QStringLiteral("id")).toInt();
+    r.proto = m.value(QStringLiteral("proto")).toString();
+    r.device = m.value(QStringLiteral("device")).toString();
+    r.addr = m.value(QStringLiteral("addr")).toString();
+    r.addrType = m.value(QStringLiteral("addrType")).toString();
+    r.displayName = m.value(QStringLiteral("displayName")).toString();
+    r.manufacturer = m.value(QStringLiteral("manufacturer")).toString();
+    r.services = m.value(QStringLiteral("services")).toString();
+    r.appearance = m.value(QStringLiteral("appearance")).toString();
+    r.flags = m.value(QStringLiteral("flags")).toString();
+    r.deviceClass = m.value(QStringLiteral("deviceClass")).toString();
+    const QVariant txp = m.value(QStringLiteral("txPower"));
+    r.txPowerValid = txp.isValid() ? 1 : 0;
+    r.txPower = txp.isValid() ? txp.toInt() : 0;
+    r.rssiValid = m.value(QStringLiteral("rssiValid")).toBool() ? 1 : 0;
+    r.rssiDb = r.rssiValid ? m.value(QStringLiteral("rssiDb")).toDouble()
+                           : qQNaN();
+    r.firstSeenMs = m.value(QStringLiteral("firstSeenMs")).toLongLong();
+    r.lastSeenMs = m.value(QStringLiteral("lastSeenMs")).toLongLong();
+    r.firstFrameMs = r.firstSeenMs;
+    r.packetsSeen = m.value(QStringLiteral("packetsSeen")).toULongLong();
+    r.crcInit = (uint32_t)m.value(QStringLiteral("crcInit")).toUInt();
+    r.crcInitConfirmed =
+        m.value(QStringLiteral("crcInitConfirmed")).toBool() ? 1 : 0;
+    r.crcInitCandidates = m.value(QStringLiteral("crcInitCandidates")).toInt();
+    r.node.kind = m.value(QStringLiteral("kind")).toInt();
+    r.node.id = (uint64_t)r.id;
+    r.node.group_id = m.value(QStringLiteral("groupId")).toULongLong();
+    r.node.lt_slot = m.value(QStringLiteral("ltSlot"), -1).toInt();
+    r.node.inquiry = m.value(QStringLiteral("inquiry")).toBool() ? 1 : 0;
+    return r;
+}
+
+QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &rows)
+{
+    /* Rows are rebuilt from scratch each poll: carry each entity's RSSI
+     * history and packet count forward by stable id. */
     QHash<int, QVector<QPointF>> oldSeries;
     for (const Row &r : m_rows)
         oldSeries.insert(r.id, r.avgSeries);
-
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
     QVector<Row> next;
     next.reserve(rows.size());
     for (const QVariant &v : rows)
     {
-        const QVariantMap m = v.toMap();
-        Row r;
-        r.id = m.value(QStringLiteral("id")).toInt();
-        r.proto = m.value(QStringLiteral("proto")).toString();
-        r.device = m.value(QStringLiteral("device")).toString();
-        r.addr = m.value(QStringLiteral("addr")).toString();
-        r.addrType = m.value(QStringLiteral("addrType")).toString();
-        r.displayName = m.value(QStringLiteral("displayName")).toString();
-        r.manufacturer = m.value(QStringLiteral("manufacturer")).toString();
-        r.services = m.value(QStringLiteral("services")).toString();
-        r.appearance = m.value(QStringLiteral("appearance")).toString();
-        r.flags = m.value(QStringLiteral("flags")).toString();
-        r.deviceClass = m.value(QStringLiteral("deviceClass")).toString();
-        const QVariant txp = m.value(QStringLiteral("txPower"));
-        r.txPowerValid = txp.isValid() ? 1 : 0;
-        r.txPower = txp.isValid() ? txp.toInt() : 0;
-        r.rssiValid = m.value(QStringLiteral("rssiValid")).toBool() ? 1 : 0;
-        r.rssiDb = r.rssiValid
-                       ? m.value(QStringLiteral("rssiDb")).toDouble()
-                       : qQNaN();
-        r.firstSeenMs = m.value(QStringLiteral("firstSeenMs")).toLongLong();
-        r.lastSeenMs = m.value(QStringLiteral("lastSeenMs")).toLongLong();
-        r.firstFrameMs = r.firstSeenMs;
-        const qulonglong pk =
-            m.value(QStringLiteral("packetsSeen")).toULongLong();
-        const qulonglong prev = m_prevPackets.value(r.id, pk);
-        const qulonglong delta = (pk >= prev) ? (pk - prev) : 0;
+        Row r = parseRow(v.toMap());
+
+        const qulonglong prev = m_prevPackets.value(r.id, r.packetsSeen);
+        const qulonglong delta = (r.packetsSeen >= prev) ? (r.packetsSeen - prev) : 0;
         r.lastRate = (int)qMin(delta, 100000ULL);
-        m_prevPackets[r.id] = pk;
-        r.packetsSeen = pk;
+        m_prevPackets[r.id] = r.packetsSeen;
 
-        r.crcInit = (uint32_t)m.value(QStringLiteral("crcInit")).toUInt();
-        r.crcInitConfirmed = m.value(QStringLiteral("crcInitConfirmed")).toBool() ? 1 : 0;
-        r.crcInitCandidates = m.value(QStringLiteral("crcInitCandidates")).toInt();
-
-        r.groupId = m.value(QStringLiteral("groupId")).toULongLong();
-        r.ltSlot = m.contains(QStringLiteral("ltSlot"))
-                       ? m.value(QStringLiteral("ltSlot")).toInt()
-                       : -2;
-        r.isLastChild = 0;
-        r.hasChildren = 0;
-
-        QVector<QPointF> series = oldSeries.value(r.id);
+        r.avgSeries = oldSeries.value(r.id);
         if (r.rssiValid)
         {
             const double x = (now - r.firstFrameMs) / 1000.0;
-            series.append(QPointF(x, r.rssiDb));
-            if (series.size() > kMaxSeriesPoints)
-                series.removeFirst();
+            r.avgSeries.append(QPointF(x, r.rssiDb));
+            if (r.avgSeries.size() > kMaxSeriesPoints)
+                r.avgSeries.removeFirst();
         }
-        r.avgSeries = series;
-
         next.append(r);
     }
 
@@ -145,166 +143,158 @@ void DeviceListModel::setRows(const QVariantList &rows)
         std::stable_sort(next.begin(), next.end(),
                          [this](const Row &a, const Row &b) { return lessThan(a, b); });
     assignTreeFlags(next);
+    return next;
+}
 
-    /* Decide how much of the model changed and emit the lightest signal that
-     * is correct:
-     *   - same ids, same order  -> dataChanged      (delegates untouched)
-     *   - same ids, new order   -> layoutChanged     (delegates reused, reordered)
-     *   - ids added/removed     -> incremental insert/remove (see below)
-     * beginResetModel()/endResetModel() must be avoided for the common
-     * data-refresh case: it destroys and recreates every delegate on the GUI
-     * thread every poll and starves input handling during a live capture. */
-    bool sameSet = (next.size() == m_rows.size());
-    if (sameSet && next.size() > 0)
+void DeviceListModel::emitAllRowsChanged()
+{
+    if (m_rows.isEmpty())
+        return;
+    emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
+                     {RssiRole, ProtoRole, TypeRole, AddrRole, DeviceRole,
+                      IdentifierRole, FirstSeenRole, LastSeenRole,
+                      PacketsSeenRole, PacketRateRole, DeviceIdRole});
+}
+
+bool DeviceListModel::hasSameIds(const QVector<Row> &next) const
+{
+    if (next.size() != m_rows.size())
+        return false;
+    QSet<int> curIds;
+    curIds.reserve(m_rows.size());
+    for (const Row &r : m_rows)
+        curIds.insert(r.id);
+    for (const Row &r : next)
+        if (!curIds.contains(r.id))
+            return false;
+    return true;
+}
+
+void DeviceListModel::applySameIds(const QVector<Row> &next)
+{
+    bool sameOrder = true;
+    for (int i = 0; sameOrder && i < next.size(); ++i)
+        sameOrder = next.at(i).id == m_rows.at(i).id;
+
+    m_rows = next;
+    rebuildLookup();
+    if (sameOrder)
     {
-        QSet<int> curIds;
-        curIds.reserve(m_rows.size());
-        for (const Row &r : m_rows)
-            curIds.insert(r.id);
-        for (const Row &r : next)
-        {
-            if (!curIds.contains(r.id))
-            {
-                sameSet = false;
-                break;
-            }
-        }
-    }
-
-    if (sameSet)
-    {
-        bool sameOrder = (next.size() == m_rows.size());
-        for (int i = 0; sameOrder && i < next.size(); ++i)
-        {
-            if (next.at(i).id != m_rows.at(i).id)
-                sameOrder = false;
-        }
-
-        m_rows = next;
-        rebuildLookup();
-
-        if (sameOrder)
-        {
-            if (!m_rows.isEmpty())
-                emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
-                                 {RssiRole, ProtoRole, TypeRole, AddrRole,
-                                  DeviceRole, IdentifierRole, FirstSeenRole,
-                                  LastSeenRole, PacketsSeenRole, PacketRateRole,
-                                  DeviceIdRole});
-        }
-        else
-        {
-            emit layoutAboutToBeChanged();
-            emit layoutChanged();
-        }
+        emitAllRowsChanged();
     }
     else
     {
-        /* Membership changed (devices joined/left): update incrementally so
-         * delegates are reused instead of destroyed. beginResetModel() would
-         * recreate every delegate and stall input for the whole table; the
-         * sequence below costs O(delta). */
-        const int oldSize = m_rows.size();
+        emit layoutAboutToBeChanged();
+        emit layoutChanged();
+    }
+}
 
-        QSet<int> newIds;
-        newIds.reserve(next.size());
-        for (const Row &r : next)
-            newIds.insert(r.id);
+void DeviceListModel::applyMembershipChange(const QVector<Row> &next)
+{
+    const int oldSize = m_rows.size();
 
-        // Drop rate history for departed ids so m_prevPackets can't grow
-        // without bound across long captures with heavy device churn.
-        for (auto it = m_prevPackets.begin(); it != m_prevPackets.end();)
+    QSet<int> newIds;
+    newIds.reserve(next.size());
+    for (const Row &r : next)
+        newIds.insert(r.id);
+
+    // Drop rate history for departed ids so m_prevPackets can't grow
+    // without bound across long captures with heavy device churn.
+    for (auto it = m_prevPackets.begin(); it != m_prevPackets.end();)
+        it = newIds.contains(it.key()) ? std::next(it) : m_prevPackets.erase(it);
+
+    // Step 1: precise removals, descending so indexes stay valid.
+    for (int i = m_rows.size() - 1; i >= 0; --i)
+    {
+        if (!newIds.contains(m_rows.at(i).id))
         {
-            if (!newIds.contains(it.key()))
-                it = m_prevPackets.erase(it);
-            else
-                ++it;
+            beginRemoveRows(QModelIndex(), i, i);
+            m_rows.removeAt(i);
+            endRemoveRows();
         }
+    }
+    rebuildLookup();
 
-        // Step 1: precise removals, descending so indexes stay valid.
-        for (int i = m_rows.size() - 1; i >= 0; --i)
+    // Step 2: refresh survivor payloads in place (by stable id).
+    QHash<int, Row> freshById;
+    freshById.reserve(next.size());
+    for (const Row &r : next)
+        freshById.insert(r.id, r);
+    for (Row &row : m_rows)
+    {
+        auto it = freshById.find(row.id);
+        if (it != freshById.end())
+            row = it.value();
+    }
+
+    // Step 3: do survivors sit in final relative order already? Walk `next`,
+    // skipping new arrivals; the rest must match m_rows exactly for pure
+    // inserts to be valid.
+    bool survivorsOrdered = true;
+    int cur = 0;
+    for (const Row &r : next)
+    {
+        if (!m_rowById.contains(r.id))
+            continue; // new arrival, handled by the insert below
+        if (cur >= m_rows.size() || m_rows.at(cur).id != r.id)
         {
-            if (!newIds.contains(m_rows.at(i).id))
+            survivorsOrdered = false;
+            break;
+        }
+        ++cur;
+    }
+    if (cur != m_rows.size())
+        survivorsOrdered = false;
+
+    if (survivorsOrdered)
+    {
+        // Step 4a: pure inserts at final sorted positions.
+        int pos = 0;
+        for (const Row &r : next)
+        {
+            if (pos < m_rows.size() && m_rows.at(pos).id == r.id)
             {
-                beginRemoveRows(QModelIndex(), i, i);
-                m_rows.removeAt(i);
-                endRemoveRows();
+                ++pos;
+                continue;
             }
+            beginInsertRows(QModelIndex(), pos, pos);
+            m_rows.insert(pos, r);
+            endInsertRows();
+            ++pos;
         }
         rebuildLookup();
-
-        // Step 2: refresh survivor payloads in place (by stable id).
-        QHash<int, Row> freshById;
-        freshById.reserve(next.size());
-        for (const Row &r : next)
-            freshById.insert(r.id, r);
-        for (int i = 0; i < m_rows.size(); ++i)
-        {
-            const int id = m_rows.at(i).id;
-            auto it = freshById.find(id);
-            if (it != freshById.end())
-                m_rows[i] = it.value();
-        }
-
-        // Step 3: do survivors sit in final relative order already?
-        // Walk `next`, skipping ids that are new arrivals; the remaining
-        // sequence must match m_rows exactly for pure inserts to be valid.
-        bool survivorsOrdered = true;
-        {
-            int cur = 0;
-            for (const Row &r : next)
-            {
-                if (!m_rowById.contains(r.id))
-                    continue; // new arrival, handled by the insert below
-                if (cur >= m_rows.size() || m_rows.at(cur).id != r.id)
-                {
-                    survivorsOrdered = false;
-                    break;
-                }
-                ++cur;
-            }
-            if (cur != m_rows.size())
-                survivorsOrdered = false;
-        }
-
-        if (survivorsOrdered)
-        {
-            // Step 4a: pure inserts at final sorted positions.
-            int pos = 0;
-            for (const Row &r : next)
-            {
-                if (pos < m_rows.size() && m_rows.at(pos).id == r.id)
-                {
-                    ++pos;
-                    continue;
-                }
-                beginInsertRows(QModelIndex(), pos, pos);
-                m_rows.insert(pos, r);
-                endInsertRows();
-                ++pos;
-            }
-            rebuildLookup();
-            if (!m_rows.isEmpty())
-                emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
-                                 {RssiRole, ProtoRole, TypeRole, AddrRole,
-                                  DeviceRole, IdentifierRole, FirstSeenRole,
-                                  LastSeenRole, PacketsSeenRole, PacketRateRole,
-                                  DeviceIdRole});
-        }
-        else
-        {
-            // Step 4b: survivors reordered as well — assign the pre-sorted
-            // `next` wholesale and reuse delegates via layoutChanged (still
-            // no reset, so no delegate destruction).
-            m_rows = next;
-            rebuildLookup();
-            emit layoutAboutToBeChanged();
-            emit layoutChanged();
-        }
-
-        if (m_rows.size() != oldSize)
-            emit countChanged();
+        emitAllRowsChanged();
     }
+    else
+    {
+        // Step 4b: survivors reordered as well: assign the pre-sorted `next`
+        // wholesale and reuse delegates via layoutChanged (still no reset,
+        // so no delegate destruction).
+        m_rows = next;
+        rebuildLookup();
+        emit layoutAboutToBeChanged();
+        emit layoutChanged();
+    }
+
+    if (m_rows.size() != oldSize)
+        emit countChanged();
+}
+
+void DeviceListModel::setRows(const QVariantList &rows)
+{
+    const QVector<Row> next = buildRows(rows);
+
+    /* Emit the lightest signal that is correct:
+     *   - same ids, same order  -> dataChanged    (delegates untouched)
+     *   - same ids, new order   -> layoutChanged  (delegates reused, reordered)
+     *   - ids added/removed     -> incremental insert/remove
+     * beginResetModel()/endResetModel() must be avoided for the common
+     * data-refresh case: it destroys and recreates every delegate on the GUI
+     * thread every poll and starves input handling during a live capture. */
+    if (hasSameIds(next))
+        applySameIds(next);
+    else
+        applyMembershipChange(next);
 }
 
 void DeviceListModel::clear()
@@ -446,122 +436,44 @@ void DeviceListModel::sortBy(const QString &roleName, Qt::SortOrder order)
     maybeResort();
 }
 
-QString DeviceListModel::typeLabelFor(const QString &proto, const QString &device,
-                                      const QString &addrType)
+QString DeviceListModel::typeLabelFor(const Row &r)
 {
-    if (proto == QStringLiteral("LE"))
-    {
-        if (device == QStringLiteral("connection"))
-            return QStringLiteral("CONN");
-        if (!addrType.isEmpty())
-            return addrType;
-        return QStringLiteral("ADV_ADDR");
-    }
-    if (proto == QStringLiteral("BR/EDR"))
-    {
-        if (device == QStringLiteral("connection"))
-            return QStringLiteral("CONN");
-        if (device == QStringLiteral("INQUIRY"))
-            return QStringLiteral("INQUIRY");
-        return QStringLiteral("LT_ADDR");
-    }
-    return QStringLiteral("--");
-}
-
-bool DeviceListModel::isPiconetConnection(const Row &r)
-{
-    return r.proto == QStringLiteral("BR/EDR") &&
-           r.device == QStringLiteral("connection") && r.ltSlot == -1;
-}
-
-bool DeviceListModel::isPiconetMember(const Row &r)
-{
-    return r.proto == QStringLiteral("BR/EDR") && r.groupId != 0u &&
-           r.ltSlot >= 0;
-}
-
-int DeviceListModel::treeRank(const Row &r)
-{
-    if (isPiconetConnection(r))
-        return 0;
-    if (r.ltSlot == 255)
-        return 1;
-    return 2;
-}
-
-void DeviceListModel::assignTreeFlags(QVector<Row> &rows)
-{
-    // Rows are in display order: within each piconet group the connection
-    // comes first, then members. The last member of each group gets └─
-    // (other members get ├─).
-    QHash<qulonglong, int> lastMemberIdx;
-    QSet<qulonglong> groupsWithMembers;
-    for (int i = 0; i < rows.size(); ++i)
-    {
-        rows[i].isLastChild = 0;
-        rows[i].hasChildren = 0;
-        if (!isPiconetMember(rows[i]))
-            continue;
-        const qulonglong key = rows[i].groupId;
-        groupsWithMembers.insert(key);
-        auto it = lastMemberIdx.find(key);
-        if (it != lastMemberIdx.end())
-            rows[it.value()].isLastChild = 0;
-        rows[i].isLastChild = 1;
-        if (it != lastMemberIdx.end())
-            it.value() = i;
-        else
-            lastMemberIdx.insert(key, i);
-    }
-    // Connections render as a plain address. Members whose parent
-    // connection hasn't been polled yet still group by groupId and get
-    // └─/├─ among themselves.
-    for (int i = 0; i < rows.size(); ++i)
-    {
-        if (!isPiconetConnection(rows[i]))
-            continue;
-        if (groupsWithMembers.contains(rows[i].groupId) ||
-            groupsWithMembers.contains((qulonglong)rows[i].id))
-            rows[i].hasChildren = 1;
-    }
-    Q_UNUSED(lastMemberIdx);
+    return QString::fromUtf8(
+        backend_device_type_label(&r.node, r.addrType.toUtf8().constData()));
 }
 
 QString DeviceListModel::identifierLabelFor(const Row &r)
 {
-    if (r.proto == QStringLiteral("BR/EDR"))
-    {
-        if (r.device == QStringLiteral("INQUIRY"))
-            return r.addr;
-        if (isPiconetConnection(r))
-            return r.addr;
-        if (isPiconetMember(r))
-        {
-            const QString prefix = r.isLastChild
-                                       ? QStringLiteral("└─ ")
-                                       : QStringLiteral("├─ ");
-            if (r.device == QStringLiteral("Central"))
-                return prefix + QStringLiteral("Central");
-            return prefix + r.device;
-        }
-        QString suffix;
-        if (r.device == QStringLiteral("Central"))
-            suffix = QStringLiteral("C");
-        else if (r.device.startsWith(QStringLiteral("LT_ADDR ")))
-            suffix = r.device.mid(QStringLiteral("LT_ADDR ").length());
-        else
-            suffix = r.device;
-        if (suffix.isEmpty())
-            return r.addr;
-        return r.addr + QStringLiteral("-") + suffix;
-    }
+    char buf[BACKEND_ADDR_TEXT_LEN + BACKEND_NAME_TEXT_LEN];
+    backend_device_identifier(&r.node, r.addr.toUtf8().constData(),
+                              r.device.toUtf8().constData(),
+                              r.displayName.toUtf8().constData(),
+                              buf, sizeof(buf));
+    return QString::fromUtf8(buf);
+}
 
-    if (r.device == QStringLiteral("connection"))
-        return r.addr.isEmpty() ? QStringLiteral("Connection") : r.addr;
+bool DeviceListModel::isPiconetConnection(const Row &r)
+{
+    return backend_device_is_piconet_connection(&r.node) != 0;
+}
 
-    if (!r.displayName.isEmpty())
-        return r.displayName;
-    return r.addr.isEmpty() ? QStringLiteral("Unknown") : r.addr;
+bool DeviceListModel::isPiconetMember(const Row &r)
+{
+    return backend_device_is_piconet_member(&r.node) != 0;
+}
+
+int DeviceListModel::treeRank(const Row &r)
+{
+    return backend_device_tree_rank(&r.node);
+}
+
+void DeviceListModel::assignTreeFlags(QVector<Row> &rows)
+{
+    QVector<backend_device_node_t *> nodes;
+    nodes.reserve(rows.size());
+    for (Row &r : rows)
+        nodes.append(&r.node);
+    backend_device_assign_tree_flags(nodes.data(), (size_t)nodes.size());
 }
 
 QString DeviceListModel::formatLastSeen(qint64 ms)
@@ -612,7 +524,7 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
                 // strings can disagree within one piconet. Piconets order
                 // by LAP (addr suffix: the UAP prefix may disagree); the
                 // numeric groupId only breaks LAP ties.
-                if (a.groupId != b.groupId)
+                if (a.node.group_id != b.node.group_id)
                 {
                     const QString al = a.addr.length() >= 6
                                            ? a.addr.right(6)
@@ -623,8 +535,8 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
                     if (al != bl)
                         return cmpStr(al, bl);
                     if (asc)
-                        return a.groupId < b.groupId;
-                    return a.groupId > b.groupId;
+                        return a.node.group_id < b.node.group_id;
+                    return a.node.group_id > b.node.group_id;
                 }
                 // Parent always first; members Central then LT_ADDR numeric,
                 // regardless of sort direction. Only piconet-to-piconet
@@ -633,8 +545,8 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
                 const int rb = treeRank(b);
                 if (ra != rb)
                     return ra < rb;
-                if (a.ltSlot != b.ltSlot)
-                    return a.ltSlot < b.ltSlot;
+                if (a.node.lt_slot != b.node.lt_slot)
+                    return a.node.lt_slot < b.node.lt_slot;
                 // Raw fields only: identifierLabelFor() embeds the ├─/└─
                 // prefixes, which are assigned after sorting and would feed
                 // stale flags back into the comparator.
@@ -645,16 +557,15 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
             if (ag != bg)
                 return ag ? true : false;
         }
-        const QString ta = typeLabelFor(a.proto, a.device, a.addrType);
-        const QString tb = typeLabelFor(b.proto, b.device, b.addrType);
+        const QString ta = typeLabelFor(a);
+        const QString tb = typeLabelFor(b);
         if (ta != tb)
             return cmpStr(ta, tb);
         return cmpStr(identifierLabelFor(a), identifierLabelFor(b));
     }
 
     if (m_sortRoleName == QStringLiteral("type"))
-        return cmpStr(typeLabelFor(a.proto, a.device, a.addrType),
-                      typeLabelFor(b.proto, b.device, b.addrType));
+        return cmpStr(typeLabelFor(a), typeLabelFor(b));
     if (m_sortRoleName == QStringLiteral("proto"))
         return cmpStr(a.proto, b.proto);
     if (m_sortRoleName == QStringLiteral("lastSeen"))
@@ -665,25 +576,6 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
         return cmpInt(a.lastRate, b.lastRate);
 
     return false;
-}
-
-QVariant DeviceListModel::sortKey(const Row &r) const
-{
-    if (m_sortRoleName == QStringLiteral("rssi"))
-        return r.rssiValid ? r.rssiDb : kRssiSentinel;
-    if (m_sortRoleName == QStringLiteral("lastSeen"))
-        return r.lastSeenMs;
-    if (m_sortRoleName == QStringLiteral("firstSeen"))
-        return r.firstSeenMs;
-    if (m_sortRoleName == QStringLiteral("packetRate"))
-        return r.lastRate;
-    if (m_sortRoleName == QStringLiteral("proto"))
-        return r.proto;
-    if (m_sortRoleName == QStringLiteral("type"))
-        return typeLabelFor(r.proto, r.device, r.addrType);
-    if (m_sortRoleName == QStringLiteral("identifier"))
-        return identifierLabelFor(r);
-    return {};
 }
 
 void DeviceListModel::maybeResort()

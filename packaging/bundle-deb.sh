@@ -18,7 +18,7 @@ Layout:
   /usr/bin/supertooth       CLI (multiplexed: hybrid, ble, bredr, record)
   /usr/bin/supertooth-desktop  Qt GUI application
   /usr/share/applications/  supertooth.desktop (via cmake --install, left in place)
-  /usr/share/icons/...      supertooth-app.png (via cmake --install, left in place)
+  /usr/share/pixmaps/...    supertooth-app.png (via cmake --install, left in place)
 
 All linkage is private: RPATH (\$ORIGIN/../lib) on every binary, \$ORIGIN
 on bundled libraries, and qt.conf for plugin/QML paths.  The bundled

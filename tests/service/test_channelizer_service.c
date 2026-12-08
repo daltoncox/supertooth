@@ -13,27 +13,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "channelizer_service.h"
-
-static int g_failures = 0;
-
-#define CHECK_U64(name, actual, expected)                                     \
-    do {                                                                      \
-        uint64_t a_ = (uint64_t)(actual), e_ = (uint64_t)(expected);          \
-        if (a_ != e_) {                                                       \
-            printf("FAIL %-34s expected %llu got %llu\n", name,               \
-                   (unsigned long long)e_, (unsigned long long)a_);           \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
-
-#define CHECK_TRUE(name, cond)                                                \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %-34s condition false\n", name);                     \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "channelizer_service_internal.h"
+#include "test_assert.h"
 
 static void test_plan(void)
 {
@@ -144,16 +125,16 @@ static void check_readers(channelizer_service_t *s, const char *tag)
         memset(&r, 0, sizeof(r));
         CHECK_TRUE(tag, channelizer_service_bredr_reader_init(s, nb, &r) != 0);
         CHECK_TRUE(tag, channelizer_service_ble_reader_init(s, nl, &r) != 0);
-        CHECK_TRUE(tag, channelizer_service_bredr_center(s, nb) == 0u);
-        CHECK_TRUE(tag, channelizer_service_ble_center(s, nl) == 0u);
+        CHECK_TRUE(tag, channelizer_service_bredr_channel(s, nb) < 0);
+        CHECK_TRUE(tag, channelizer_service_ble_rf(s, nl) < 0);
     }
     for (size_t i = 0u; i < nb; i++)
     {
         sample_reader_t r;
         memset(&r, 0, sizeof(r));
-        uint32_t center = channelizer_service_bredr_center(s, i);
-        if (channelizer_service_bredr_reader_init(s, i, &r) != 0 ||
-            center == 0u)
+        int ch = channelizer_service_bredr_channel(s, i);
+        uint32_t center = 2402000000u + (uint32_t)ch * 1000000u;
+        if (channelizer_service_bredr_reader_init(s, i, &r) != 0 || ch < 0)
         {
             printf("FAIL %s bredr[%zu] reader init\n", tag, i);
             g_failures++;
@@ -173,9 +154,6 @@ static void check_readers(channelizer_service_t *s, const char *tag)
         sample_reader_destroy(&r);
     }
     /* One owned output dispatcher, shared by every channel reader. */
-    CHECK_U64(tag, channelizer_service_dispatcher_count(s), 1u);
-    CHECK_TRUE(tag, channelizer_service_dispatcher_at(s, 0u) ==
-                        channelizer_service_out(s));
     CHECK_TRUE(tag, channelizer_service_out(s) != NULL);
 }
 
@@ -198,8 +176,7 @@ static void test_init_narrowband(void)
     CHECK_U64("narrowband M", s.M, 20u);
     CHECK_U64("narrowband M2", s.M2, 10u);
     CHECK_TRUE("narrowband workers", s.workers >= 1u);
-    CHECK_U64("narrowband dispatchers",
-              channelizer_service_dispatcher_count(&s), 1u);
+    CHECK_TRUE("narrowband out dispatcher", channelizer_service_out(&s) != NULL);
     CHECK_U64("narrowband bredr", s.bredr_count, 20u);
     CHECK_U64("narrowband ble", s.ble_count, 10u);
     /* LO on a half-MHz boundary: the bank is centred on the aligned LO and
@@ -236,8 +213,7 @@ static void test_init_wideband(void)
                channelizer_service_init(&s, rf, &cfg) == 0);
     CHECK_U64("wideband M", s.M, 80u);
     CHECK_U64("wideband M2", s.M2, 40u);
-    CHECK_U64("wideband dispatchers",
-              channelizer_service_dispatcher_count(&s), 1u);
+    CHECK_TRUE("wideband out dispatcher", channelizer_service_out(&s) != NULL);
     CHECK_U64("wideband bredr (all 79)", s.bredr_count, 79u);
     CHECK_U64("wideband ble (all 40)", s.ble_count, 40u);
     /* LO already grid-aligned: no premix on any worker. */
@@ -292,11 +268,5 @@ int main(void)
     test_init_wideband();
     test_init_fallback();
 
-    if (g_failures)
-    {
-        printf("test_channelizer_service: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_channelizer_service: OK\n");
-    return 0;
+    return test_finish("test_channelizer_service");
 }

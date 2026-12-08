@@ -9,6 +9,9 @@
  * From https://bitbucket.org/bluetooth-SIG/public (raw/main).
  * To refresh: re-fetch the YAML files above and re-run the generator
  * (tools script kept out of tree; see commit message), then rebuild + test.
+ * Hand edits since generation (re-apply after regenerating):
+ *   - major device class 31: dropped a literal "\\n" escaped from the YAML.
+ *   - bt_format_uuid128() at the end of the file.
  */
 #include "bt_assigned_numbers.h"
 
@@ -4840,7 +4843,7 @@ static const char * const bt_cod_major_names[] = {
     [7] = "Wearable",
     [8] = "Toy",
     [9] = "Health",
-    [31] = "Uncategorized (device code not specified)\\n",
+    [31] = "Uncategorized (device code not specified)",
 };
 
 const char *bt_cod_major_service_name(unsigned int bit)
@@ -5022,4 +5025,13 @@ void bt_cod_format(uint32_t cod, char *out, size_t cap)
         snprintf(out, cap, "%s / %s (services: %s)", maj, min, services);
     else
         snprintf(out, cap, "%s / %s", maj, min);
+}
+
+void bt_format_uuid128(const uint8_t u[16], char out[BT_UUID128_STR_LEN])
+{
+    /* On air the UUID is little-endian: print from the last byte. */
+    snprintf(out, BT_UUID128_STR_LEN,
+             "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+             u[15], u[14], u[13], u[12], u[11], u[10], u[9], u[8],
+             u[7], u[6], u[5], u[4], u[3], u[2], u[1], u[0]);
 }

@@ -3,9 +3,6 @@
  * @brief See channelizer_slice.h.
  */
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #include "channelizer_slice.h"
 
 #include <math.h>

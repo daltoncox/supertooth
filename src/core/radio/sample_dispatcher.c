@@ -1,4 +1,5 @@
 #include "sample_dispatcher.h"
+#include "flag_util.h"
 
 #include <stddef.h>
 #include <stdatomic.h>
@@ -12,7 +13,7 @@ static void sample_block_acquire(sample_block_t *block)
     if (!block)
         return;
 
-    __atomic_add_fetch(&block->refcount, 1u, __ATOMIC_ACQ_REL);
+    atomic_fetch_add_explicit(&block->refcount, 1u, memory_order_acq_rel);
 }
 
 void sample_block_release(sample_block_t *block)
@@ -20,7 +21,7 @@ void sample_block_release(sample_block_t *block)
     if (!block)
         return;
 
-    __atomic_sub_fetch(&block->refcount, 1u, __ATOMIC_ACQ_REL);
+    atomic_fetch_sub_explicit(&block->refcount, 1u, memory_order_acq_rel);
 }
 
 void sample_block_retain(sample_block_t *block)
@@ -33,7 +34,7 @@ static int sample_block_is_free(const sample_block_t *block)
     if (!block)
         return 0;
 
-    return __atomic_load_n(&block->refcount, __ATOMIC_ACQUIRE) == 0u;
+    return atomic_load_explicit(&block->refcount, memory_order_acquire) == 0u;
 }
 
 static int sample_reader_queue_init(sample_reader_t *reader)
@@ -86,10 +87,10 @@ int sample_reader_wait_pop(sample_reader_t *reader,
         return -1;
 
     pthread_mutex_lock(&reader->mutex);
-    while (atomic_load_explicit(shutdown_requested, memory_order_acquire) == 0u &&
+    while (!flag_is_set(shutdown_requested) &&
            reader->count == 0u)
         pthread_cond_wait(&reader->cv, &reader->mutex);
-    if (atomic_load_explicit(shutdown_requested, memory_order_acquire) != 0u)
+    if (flag_is_set(shutdown_requested))
     {
         pthread_mutex_unlock(&reader->mutex);
         return -1;
@@ -134,6 +135,8 @@ static int sample_dispatcher_add_reader(sample_dispatcher_t *dispatcher,
     return 0;
 }
 
+static void sample_dispatcher_reset(sample_dispatcher_t *dispatcher);
+
 int sample_dispatcher_init(sample_dispatcher_t *dispatcher)
 {
     if (!dispatcher)
@@ -149,6 +152,29 @@ void sample_dispatcher_destroy(sample_dispatcher_t *dispatcher)
         return;
 
     sample_dispatcher_reset(dispatcher);
+}
+
+int sample_dispatcher_create(sample_dispatcher_t **out)
+{
+    *out = (sample_dispatcher_t *)calloc(1, sizeof(**out));
+    if (!*out)
+        return -1;
+    if (sample_dispatcher_init(*out) != 0)
+    {
+        free(*out);
+        *out = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+void sample_dispatcher_free(sample_dispatcher_t **dispatcher)
+{
+    if (!dispatcher || !*dispatcher)
+        return;
+    sample_dispatcher_destroy(*dispatcher);
+    free(*dispatcher);
+    *dispatcher = NULL;
 }
 
 int sample_reader_init(sample_reader_t *reader,
@@ -261,7 +287,7 @@ int sample_reader_next(sample_reader_t *reader,
     return 0;
 }
 
-void sample_dispatcher_reset(sample_dispatcher_t *dispatcher)
+static void sample_dispatcher_reset(sample_dispatcher_t *dispatcher)
 {
     if (!dispatcher)
         return;
@@ -312,11 +338,6 @@ unsigned int sample_dispatcher_push_block(sample_dispatcher_t *dispatcher,
     if (!dispatcher || !block)
         return 0u;
 
-    static unsigned long push_dbg = 0;
-    if (dispatcher->reader_count == 0u && (push_dbg++ % 500u) == 0u)
-        fprintf(stderr,
-                "[dispatcher] push with reader_count=0 (block leaked!)\n");
-
     for (unsigned int i = 0; i < dispatcher->reader_count; i++)
     {
         sample_reader_t *reader = dispatcher->readers[i];
@@ -361,19 +382,11 @@ int sample_dispatcher_can_push(sample_dispatcher_t *dispatcher)
  * timestamp). */
 #define SAMPLE_DISPATCHER_BACKPRESSURE_NS 1000000L
 
-static void sample_dispatcher_wait_quantum(const _Atomic unsigned int *shutdown)
+static void sample_dispatcher_wait_quantum(void)
 {
     struct timespec ts = {.tv_sec = 0,
                           .tv_nsec = SAMPLE_DISPATCHER_BACKPRESSURE_NS};
-    (void)shutdown;
     nanosleep(&ts, NULL);
-}
-
-static int sample_dispatcher_shutdown_set(const _Atomic unsigned int *shutdown)
-{
-    if (!shutdown)
-        return 0;
-    return atomic_load_explicit(shutdown, memory_order_acquire) != 0u;
 }
 
 sample_block_t *sample_dispatcher_acquire_blocking(
@@ -388,9 +401,9 @@ sample_block_t *sample_dispatcher_acquire_blocking(
         sample_block_t *block = sample_dispatcher_acquire_block(dispatcher);
         if (block)
             return block;
-        if (sample_dispatcher_shutdown_set(shutdown))
+        if (flag_is_set(shutdown))
             return NULL;
-        sample_dispatcher_wait_quantum(shutdown);
+        sample_dispatcher_wait_quantum();
     }
 }
 
@@ -406,9 +419,9 @@ unsigned int sample_dispatcher_push_blocking(
     {
         if (sample_dispatcher_can_push(dispatcher))
             return sample_dispatcher_push_block(dispatcher, block);
-        if (sample_dispatcher_shutdown_set(shutdown))
+        if (flag_is_set(shutdown))
             return 0u;
-        sample_dispatcher_wait_quantum(shutdown);
+        sample_dispatcher_wait_quantum();
     }
 }
 

@@ -14,6 +14,7 @@
 #endif
 
 #define RADIO_SUCCESS 0
+#define RADIO_ERROR (-1)
 #define RADIO_DEVICE_NOT_FOUND (-2)
 
 /* Maximum sample rate the channelization service can stage (80 Msps in four
@@ -97,10 +98,10 @@ int radio_parse_gain_spec(radio_device_type_t type, const char *str,
                           char *err, size_t err_len);
 
 /**
- * Fill @p out with the default gains for @p type (used when `-g` is
+ * Fill @p out with the default gains of every device (used when `-g` is
  * omitted). `present` is 0 on output.
  */
-void radio_gain_default(radio_device_type_t type, radio_gain_spec_t *out);
+void radio_gain_default(radio_gain_spec_t *out);
 
 /**
  * One-line usage for the `-g/--gain` flag, and the multi-line

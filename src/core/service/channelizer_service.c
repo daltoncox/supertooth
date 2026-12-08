@@ -3,11 +3,11 @@
  * @brief See channelizer_service.h.
  */
 
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
-#include "channelizer_service.h"
+#include "channelizer_service_internal.h"
+#include "flag_util.h"
+#include "time_util.h"
 
+#include <stdbool.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,11 +26,12 @@
  * is missed. */
 #define SVC_WAIT_NS 20000000L
 
-/* Window-width policy (UI-facing): the widths the CLI/GUI offer are the
- * historical even <=20 MHz equal splits, so the allowlist stays identical
- * even though the planner itself is no longer lane-bound. */
-#define SVC_POLICY_LANE_RATE_HZ 20000000u
-#define SVC_POLICY_MAX_LANES 4u
+/* Offered window widths (UI-facing). The planner accepts any even bin
+ * count, but the CLI/GUI only offer rates that split into at most
+ * SVC_OFFERED_MAX_SPLITS equal parts of <= SVC_OFFERED_SPLIT_RATE_HZ, each a
+ * whole number of grid channels (the historical HackRF-sized lane split). */
+#define SVC_OFFERED_SPLIT_RATE_HZ 20000000u
+#define SVC_OFFERED_MAX_SPLITS 4u
 
 int channelizer_service_plan(unsigned int sample_rate_hz,
                               uint32_t grid_hz,
@@ -54,19 +55,19 @@ int channelizer_service_plan(unsigned int sample_rate_hz,
     return 0;
 }
 
-/* Is (Fs, grid) one of the offered window widths? (See policy note above.) */
-static int svc_policy_ok(unsigned int sample_rate_hz, uint32_t grid_hz)
+/* Is (Fs, grid) one of the offered window widths? */
+static bool svc_width_offered(unsigned int sample_rate_hz, uint32_t grid_hz)
 {
     if (channelizer_service_plan(sample_rate_hz, grid_hz, NULL) != 0)
-        return 0;
-    unsigned int K = (sample_rate_hz + SVC_POLICY_LANE_RATE_HZ - 1u) /
-                     SVC_POLICY_LANE_RATE_HZ;
-    if (K < 1u || K > SVC_POLICY_MAX_LANES || sample_rate_hz % K != 0u)
-        return 0;
-    unsigned int lane_hz = sample_rate_hz / K;
-    if (lane_hz % grid_hz != 0u)
-        return 0;
-    unsigned int M = lane_hz / grid_hz;
+        return false;
+    unsigned int K = (sample_rate_hz + SVC_OFFERED_SPLIT_RATE_HZ - 1u) /
+                     SVC_OFFERED_SPLIT_RATE_HZ;
+    if (K < 1u || K > SVC_OFFERED_MAX_SPLITS || sample_rate_hz % K != 0u)
+        return false;
+    unsigned int split_hz = sample_rate_hz / K;
+    if (split_hz % grid_hz != 0u)
+        return false;
+    unsigned int M = split_hz / grid_hz;
     return M >= 2u && (M & 1u) == 0u;
 }
 
@@ -96,12 +97,12 @@ int channelizer_service_valid_bredr_count(unsigned int C)
      * than 79 MHz. The LO lands on the 1 MHz raster, so there is no
      * half-channel grid residual to premix. */
     if (C == CHANNELIZER_SERVICE_MAX_BREDR_CHANNELS)
-        return svc_policy_ok(80000000u, CHANNELIZER_BANK_GRID_BR_EDR_HZ);
+        return svc_width_offered(80000000u, CHANNELIZER_BANK_GRID_BR_EDR_HZ);
     if (C < 2u || C > CHANNELIZER_SERVICE_MAX_BREDR_CHANNELS)
         return 0;
     if ((C & 1u) != 0u)
         return 0;
-    return svc_policy_ok(C * 1000000u, CHANNELIZER_BANK_GRID_BR_EDR_HZ);
+    return svc_width_offered(C * 1000000u, CHANNELIZER_BANK_GRID_BR_EDR_HZ);
 }
 
 unsigned int channelizer_service_snap_bredr_count(unsigned int C)
@@ -128,11 +129,11 @@ unsigned int channelizer_service_snap_bredr_count(unsigned int C)
 int channelizer_service_valid_sample_rate(unsigned int sample_rate_hz,
                                            uint32_t grid_hz)
 {
-    if (svc_policy_ok(sample_rate_hz, grid_hz))
+    if (svc_width_offered(sample_rate_hz, grid_hz))
         return 1;
     /* 2 MHz -> 1 MHz fallback (BLE-only power saver). */
     if (grid_hz == CHANNELIZER_BANK_GRID_BLE_HZ &&
-        svc_policy_ok(sample_rate_hz, CHANNELIZER_BANK_GRID_BR_EDR_HZ))
+        svc_width_offered(sample_rate_hz, CHANNELIZER_BANK_GRID_BR_EDR_HZ))
         return 1;
     return 0;
 }
@@ -148,76 +149,29 @@ static size_t svc_max_slice(unsigned int M, unsigned int M2)
     return max_frames * (size_t)M2;
 }
 
-static int svc_alloc_dispatcher(sample_dispatcher_t **out)
-{
-    *out = (sample_dispatcher_t *)calloc(1, sizeof(**out));
-    if (!*out)
-        return -1;
-    if (sample_dispatcher_init(*out) != 0)
-    {
-        free(*out);
-        *out = NULL;
-        return -1;
-    }
-    return 0;
-}
 
-static void svc_free_dispatcher(sample_dispatcher_t **d)
-{
-    if (!d || !*d)
-        return;
-    sample_dispatcher_destroy(*d);
-    free(*d);
-    *d = NULL;
-}
-
-static void svc_build_descriptors(channelizer_service_t *s)
+/* Describe each of @p count channels (centres @p base_hz + i * @p step_hz)
+ * that falls inside the capture span; returns how many were written. */
+static size_t svc_build_channel_table(const channelizer_service_t *s,
+                                      uint32_t base_hz, uint32_t step_hz,
+                                      unsigned int count, unsigned int stride,
+                                      channelizer_channel_t *out)
 {
     const unsigned int Fs = s->cfg.sample_rate_hz;
-    const unsigned int stride = s->grid_actual_hz / 1000000u;
+    size_t n = 0u;
 
-    s->bredr_count = 0u;
-    for (unsigned int c = 0u;
-         c < CHANNELIZER_SERVICE_MAX_BREDR_CHANNELS; c++)
+    for (unsigned int ch = 0u; ch < count; ch++)
     {
-        uint32_t center =
-            SVC_BREDR_BASE_HZ + (uint64_t)c * SVC_BREDR_STEP_HZ;
+        uint32_t center = base_hz + ch * step_hz;
         int32_t offset = (int32_t)center - (int32_t)s->cfg.lo_hz;
         if (labs((long)offset) >= (int32_t)(Fs / 2u))
             continue;
-        int bin = channelizer_bank_bin_for_center(
-            s->M, s->lo_eff_hz, center, s->grid_actual_hz);
+        int bin = channelizer_bank_bin_for_center(s->M, s->lo_eff_hz, center,
+                                                  s->grid_actual_hz);
         if (bin < 0)
             continue;
-        channelizer_channel_t *d =
-            &s->bredr_desc[s->bredr_count++];
-        d->dispatcher       = s->out;
-        d->bin              = (unsigned int)bin;
-        d->M                = s->M;
-        d->stride           = 1u; /* BR/EDR always reads every frame */
-        d->input_decimation = s->M2;
-        d->center_hz        = center;
-        d->rssi_cal_db      = CHANNELIZER_BANK_RSSI_CAL_DB;
-    }
-
-    /* BLE descriptors use the service grid (stride 2 at 2 MHz): only the
-     * BLE-only service requests 2 MHz; hybrid BLE fans out over the shared
-     * 1 MHz service with stride 1. */
-    s->ble_count = 0u;
-    for (unsigned int rf = 0u;
-         rf < CHANNELIZER_SERVICE_MAX_BLE_CHANNELS; rf++)
-    {
-        uint32_t center =
-            SVC_BLE_BASE_HZ + (uint64_t)rf * SVC_BLE_STEP_HZ;
-        int32_t offset = (int32_t)center - (int32_t)s->cfg.lo_hz;
-        if (labs((long)offset) >= (int32_t)(Fs / 2u))
-            continue;
-        int bin = channelizer_bank_bin_for_center(
-            s->M, s->lo_eff_hz, center, s->grid_actual_hz);
-        if (bin < 0)
-            continue;
-        channelizer_channel_t *d = &s->ble_desc[s->ble_count++];
-        d->dispatcher       = s->out;
+        channelizer_channel_t *d = &out[n++];
+        d->index            = ch;
         d->bin              = (unsigned int)bin;
         d->M                = s->M;
         d->stride           = stride;
@@ -225,6 +179,58 @@ static void svc_build_descriptors(channelizer_service_t *s)
         d->center_hz        = center;
         d->rssi_cal_db      = CHANNELIZER_BANK_RSSI_CAL_DB;
     }
+    return n;
+}
+
+static void svc_build_descriptors(channelizer_service_t *s)
+{
+    /* BR/EDR always reads every frame. BLE uses the service grid (stride 2
+     * at 2 MHz): only the BLE-only service requests 2 MHz; hybrid BLE fans
+     * out over the shared 1 MHz service with stride 1. */
+    s->bredr_count = svc_build_channel_table(
+        s, SVC_BREDR_BASE_HZ, SVC_BREDR_STEP_HZ,
+        CHANNELIZER_SERVICE_MAX_BREDR_CHANNELS, 1u, s->bredr_desc);
+    s->ble_count = svc_build_channel_table(
+        s, SVC_BLE_BASE_HZ, SVC_BLE_STEP_HZ,
+        CHANNELIZER_SERVICE_MAX_BLE_CHANNELS,
+        s->grid_actual_hz / CHANNELIZER_BANK_GRID_BR_EDR_HZ, s->ble_desc);
+}
+
+static void svc_sync_destroy(channelizer_service_t *s)
+{
+    pthread_cond_destroy(&s->commit_cv);
+    pthread_cond_destroy(&s->space_cv);
+    pthread_cond_destroy(&s->work_cv);
+    pthread_mutex_destroy(&s->out_mu);
+    pthread_mutex_destroy(&s->mu);
+    s->sync_live = 0;
+}
+
+/* Init the service's mutexes and condition variables, all or nothing. */
+static int svc_sync_init(channelizer_service_t *s)
+{
+    if (pthread_mutex_init(&s->mu, NULL) != 0)
+        return -1;
+    if (pthread_mutex_init(&s->out_mu, NULL) != 0)
+        goto fail_mu;
+    if (pthread_cond_init(&s->work_cv, NULL) != 0)
+        goto fail_out_mu;
+    if (pthread_cond_init(&s->space_cv, NULL) != 0)
+        goto fail_work;
+    if (pthread_cond_init(&s->commit_cv, NULL) != 0)
+        goto fail_space;
+    s->sync_live = 1;
+    return 0;
+
+fail_space:
+    pthread_cond_destroy(&s->space_cv);
+fail_work:
+    pthread_cond_destroy(&s->work_cv);
+fail_out_mu:
+    pthread_mutex_destroy(&s->out_mu);
+fail_mu:
+    pthread_mutex_destroy(&s->mu);
+    return -1;
 }
 
 int channelizer_service_init(channelizer_service_t *s,
@@ -264,7 +270,6 @@ int channelizer_service_init(channelizer_service_t *s,
     float as = cfg->as != 0.0f ? cfg->as : CHANNELIZER_BANK_DEFAULT_AS;
     s->hist_frames = channelizer_slice_hist_frames(m);
 
-    unsigned int n_dsp = 0u;
     size_t hist_cap = channelizer_slice_max_hist(s->M2, s->hist_frames,
                                                  CHANNELIZER_SERVICE_FRAME_GROUP);
     s->max_hist = hist_cap;
@@ -272,24 +277,10 @@ int channelizer_service_init(channelizer_service_t *s,
     s->job_count = s->workers * CHANNELIZER_SERVICE_SLICES_PER_WORKER +
                    CHANNELIZER_SERVICE_SLICES_EXTRA;
 
-    if (pthread_mutex_init(&s->mu, NULL) != 0)
+    if (svc_sync_init(s) != 0)
         goto fail;
-    if (pthread_mutex_init(&s->out_mu, NULL) != 0)
-    {
-        pthread_mutex_destroy(&s->mu);
-        goto fail;
-    }
-    if (pthread_cond_init(&s->work_cv, NULL) != 0 ||
-        pthread_cond_init(&s->space_cv, NULL) != 0 ||
-        pthread_cond_init(&s->commit_cv, NULL) != 0)
-    {
-        pthread_mutex_destroy(&s->mu);
-        pthread_mutex_destroy(&s->out_mu);
-        goto fail;
-    }
-    s->sync_live = 1;
 
-    if (svc_alloc_dispatcher(&s->out) != 0)
+    if (sample_dispatcher_create(&s->out) != 0)
         goto fail;
 
     for (unsigned int k = 0u; k < s->workers; k++)
@@ -297,13 +288,12 @@ int channelizer_service_init(channelizer_service_t *s,
         if (channelizer_slice_init(&s->slice_dsp[k], cfg->sample_rate_hz,
                                    cfg->lo_hz, grid, m, as) != 0)
             goto fail;
-        n_dsp++;
+        s->dsp_count++;
         s->xpose[k] = (float complex *)malloc(
             SAMPLE_BLOCK_SAMPLE_CAPACITY * sizeof(float complex));
         if (!s->xpose[k])
             goto fail;
     }
-    s->dsps_live = 1;
 
     s->tail_cap = hist_cap;
     s->tail     = (float complex *)calloc(hist_cap, sizeof(float complex));
@@ -337,45 +327,19 @@ int channelizer_service_init(channelizer_service_t *s,
     return 0;
 
 fail:
-    if (s->reader_live)
-        sample_reader_destroy(&s->rf_reader);
-    for (unsigned int k = 0u; k < n_dsp; k++)
-        channelizer_slice_destroy(&s->slice_dsp[k]);
-    for (unsigned int k = 0u; k < CHANNELIZER_SERVICE_MAX_WORKERS; k++)
-        free(s->xpose[k]);
-    for (unsigned int j = 0u; j < CHANNELIZER_SERVICE_MAX_SLICES; j++)
-        free(s->jobs[j].hist);
-    free(s->tail);
-    svc_free_dispatcher(&s->out);
-    if (s->sync_live)
-    {
-        pthread_cond_destroy(&s->work_cv);
-        pthread_cond_destroy(&s->space_cv);
-        pthread_cond_destroy(&s->commit_cv);
-        pthread_mutex_destroy(&s->mu);
-        pthread_mutex_destroy(&s->out_mu);
-    }
-    memset(s, 0, sizeof(*s));
+    channelizer_service_destroy(s);
     return -1;
 }
 
-static int svc_shutdown(const channelizer_service_t *s)
+static bool svc_shutdown(const channelizer_service_t *s)
 {
-    return s->cfg.shutdown &&
-           atomic_load_explicit(s->cfg.shutdown, memory_order_acquire) != 0u;
+    return flag_is_set(s->cfg.shutdown);
 }
 
 /* Timed wait: bounded so a missed wakeup can never hang shutdown. */
 static void svc_wait(pthread_cond_t *cv, pthread_mutex_t *mu)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    ts.tv_nsec += SVC_WAIT_NS;
-    if (ts.tv_nsec >= 1000000000L)
-    {
-        ts.tv_sec++;
-        ts.tv_nsec -= 1000000000L;
-    }
+    struct timespec ts = deadline_after_ns(SVC_WAIT_NS);
     pthread_cond_timedwait(cv, mu, &ts);
 }
 
@@ -576,13 +540,9 @@ static void svc_transpose(const float complex *restrict src,
 
 static void *svc_worker(void *arg)
 {
-    channelizer_service_t *s;
-    unsigned int w;
-    {
-        typeof(((channelizer_service_t *)0)->worker_ctx[0]) *ctx = arg;
-        s = ctx->svc;
-        w = ctx->index;
-    }
+    const channelizer_worker_ctx_t *ctx = (const channelizer_worker_ctx_t *)arg;
+    channelizer_service_t *s = ctx->svc;
+    const unsigned int w = ctx->index;
     channelizer_slice_t *dsp = &s->slice_dsp[w];
     const unsigned int M = s->M;
 
@@ -703,15 +663,13 @@ int channelizer_service_start(channelizer_service_t *s)
         if (pthread_create(&s->worker_threads[k], NULL, svc_worker,
                            &s->worker_ctx[k]) != 0)
         {
-            s->running = 1; /* let stop() join what exists */
-            channelizer_service_stop(s);
+            channelizer_service_stop(s); /* joins what started */
             return -1;
         }
         s->threads_started++;
     }
     if (pthread_create(&s->feeder_thread, NULL, svc_feeder, s) != 0)
     {
-        s->running = 1;
         channelizer_service_stop(s);
         return -1;
     }
@@ -754,7 +712,7 @@ void channelizer_service_stop(channelizer_service_t *s)
      * owner's flag mirrors session_request_stop; the session is tearing
      * down whenever this runs. */
     if (s->cfg.shutdown)
-        atomic_store_explicit((_Atomic unsigned int *)s->cfg.shutdown, 1u,
+        atomic_store_explicit(s->cfg.shutdown, 1u,
                               memory_order_release);
     channelizer_service_signal(s);
     if (s->feeder_started)
@@ -786,21 +744,42 @@ void channelizer_service_signal(channelizer_service_t *s)
         sample_reader_signal(&s->rf_reader);
 }
 
-size_t channelizer_service_dispatcher_count(
-    const channelizer_service_t *s)
-{
-    return (s && s->out) ? 1u : 0u;
-}
-
-sample_dispatcher_t *channelizer_service_dispatcher_at(
-    const channelizer_service_t *s, size_t i)
-{
-    return (s && i == 0u) ? s->out : NULL;
-}
-
 unsigned int channelizer_service_worker_count(const channelizer_service_t *s)
 {
     return s ? s->workers : 0u;
+}
+
+channelizer_service_t *channelizer_service_create(sample_dispatcher_t *rf,
+                                                  const channelizer_service_config_t *cfg)
+{
+    channelizer_service_t *s = (channelizer_service_t *)calloc(1, sizeof(*s));
+    if (!s)
+        return NULL;
+    if (channelizer_service_init(s, rf, cfg) != 0)
+    {
+        free(s);
+        return NULL;
+    }
+    return s;
+}
+
+void channelizer_service_free(channelizer_service_t *s)
+{
+    if (!s)
+        return;
+    channelizer_service_stop(s);
+    channelizer_service_destroy(s);
+    free(s);
+}
+
+unsigned int channelizer_service_bins(const channelizer_service_t *s)
+{
+    return s ? s->M : 0u;
+}
+
+uint32_t channelizer_service_grid_hz(const channelizer_service_t *s)
+{
+    return s ? s->grid_actual_hz : 0u;
 }
 
 sample_dispatcher_t *channelizer_service_out(const channelizer_service_t *s)
@@ -826,28 +805,27 @@ size_t channelizer_service_get_ble_count(const channelizer_service_t *s)
     return s ? s->ble_count : 0u;
 }
 
-uint32_t channelizer_service_bredr_center(const channelizer_service_t *s,
-                                          size_t idx)
+int channelizer_service_bredr_channel(const channelizer_service_t *s, size_t idx)
 {
     if (!s || idx >= s->bredr_count)
-        return 0u;
-    return s->bredr_desc[idx].center_hz;
+        return -1;
+    return (int)s->bredr_desc[idx].index;
 }
 
-uint32_t channelizer_service_ble_center(const channelizer_service_t *s,
-                                        size_t idx)
+int channelizer_service_ble_rf(const channelizer_service_t *s, size_t idx)
 {
     if (!s || idx >= s->ble_count)
-        return 0u;
-    return s->ble_desc[idx].center_hz;
+        return -1;
+    return (int)s->ble_desc[idx].index;
 }
 
-static int svc_reader_init_from(const channelizer_channel_t *d,
+static int svc_reader_init_from(channelizer_service_t *s,
+                                const channelizer_channel_t *d,
                                 sample_reader_t *reader)
 {
-    if (!d || !reader || !d->dispatcher)
+    if (!s->out)
         return -1;
-    if (sample_reader_init(reader, d->dispatcher) != 0)
+    if (sample_reader_init(reader, s->out) != 0)
         return -1;
     if (sample_reader_configure_view(reader, d->bin, d->M, d->stride,
                                      d->input_decimation,
@@ -866,7 +844,7 @@ int channelizer_service_bredr_reader_init(channelizer_service_t *s,
 {
     if (!s || idx >= s->bredr_count || !reader)
         return -1;
-    return svc_reader_init_from(&s->bredr_desc[idx], reader);
+    return svc_reader_init_from(s, &s->bredr_desc[idx], reader);
 }
 
 int channelizer_service_ble_reader_init(channelizer_service_t *s,
@@ -875,7 +853,7 @@ int channelizer_service_ble_reader_init(channelizer_service_t *s,
 {
     if (!s || idx >= s->ble_count || !reader)
         return -1;
-    return svc_reader_init_from(&s->ble_desc[idx], reader);
+    return svc_reader_init_from(s, &s->ble_desc[idx], reader);
 }
 
 void channelizer_service_destroy(channelizer_service_t *s)
@@ -888,12 +866,8 @@ void channelizer_service_destroy(channelizer_service_t *s)
         sample_reader_destroy(&s->rf_reader);
         s->reader_live = 0;
     }
-    if (s->dsps_live)
-    {
-        for (unsigned int k = 0u; k < s->workers; k++)
-            channelizer_slice_destroy(&s->slice_dsp[k]);
-        s->dsps_live = 0;
-    }
+    for (unsigned int k = 0u; k < s->dsp_count; k++)
+        channelizer_slice_destroy(&s->slice_dsp[k]);
     for (unsigned int k = 0u; k < CHANNELIZER_SERVICE_MAX_WORKERS; k++)
     {
         free(s->xpose[k]);
@@ -902,14 +876,8 @@ void channelizer_service_destroy(channelizer_service_t *s)
     for (unsigned int j = 0u; j < CHANNELIZER_SERVICE_MAX_SLICES; j++)
         free(s->jobs[j].hist);
     free(s->tail);
-    svc_free_dispatcher(&s->out);
+    sample_dispatcher_free(&s->out);
     if (s->sync_live)
-    {
-        pthread_cond_destroy(&s->work_cv);
-        pthread_cond_destroy(&s->space_cv);
-        pthread_cond_destroy(&s->commit_cv);
-        pthread_mutex_destroy(&s->mu);
-        pthread_mutex_destroy(&s->out_mu);
-    }
+        svc_sync_destroy(s);
     memset(s, 0, sizeof(*s));
 }

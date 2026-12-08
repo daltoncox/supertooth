@@ -42,7 +42,6 @@ typedef struct
     wav_sample_type_t sample_type;
     uint64_t center_freq_hz; /* from auxi, or 0 when absent/implausible */
     uint64_t total_frames;   /* complex samples in data chunk */
-    long data_offset;        /* file offset of first data byte */
     size_t bytes_per_frame;  /* num_channels * bits/8 */
 } wav_info_t;
 
@@ -63,9 +62,7 @@ void wav_read_close(FILE *fp);
 typedef struct
 {
     FILE *fp;
-    uint32_t sample_rate_hz;
     wav_sample_type_t sample_type;
-    uint64_t center_freq_hz; /* written to auxi (0 = still writes auxi w/ 0) */
     size_t bytes_per_frame;
     long riff_size_off; /* offsets to patch on close */
     long data_size_off;

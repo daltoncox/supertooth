@@ -19,18 +19,7 @@
 #include <string.h>
 
 #include "sample_dispatcher.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
 
 #define M_LANE 20u
 #define STRIDE 2u
@@ -264,11 +253,5 @@ int main(void)
     test_held_auto_release();
     test_bad_args();
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_reader_view: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_reader_view: ok\n");
-    return 0;
+    return test_finish("test_reader_view");
 }

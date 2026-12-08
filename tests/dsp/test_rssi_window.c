@@ -2,7 +2,7 @@
  *
  * Regression cover for the polyphase-channelizer RSSI work:
  *
- *  - receiver_rssi_access_code_window: BR/EDR RSSI is measured over the
+ *  - rssi_access_code_window: BR/EDR RSSI is measured over the
  *    access code at detection time.  The decoder cannot know a packet's true
  *    length (the header is whitened until CLK1-6 is recovered) and completes
  *    after a fixed maximum-length body, so averaging at completion dilutes
@@ -25,16 +25,7 @@
 #include "channelizer_bank.h"
 #include "channelizer_slice.h"
 #include "rssi_measurements.h"
-
-static int g_failures = 0;
-
-#define CHECK(cond, fmt, ...)                                                 \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d " fmt "\n", __FILE__, __LINE__, __VA_ARGS__);  \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
 
 /* Production block geometry: the channelizer service emits CAP/M - 2 frames. */
 #define BLOCK_SAMPLES 13105u
@@ -48,26 +39,24 @@ static int g_failures = 0;
  * -------------------------------------------------------------------------- */
 static void test_access_code_window(void)
 {
-    unsigned int start = 0u, end = 0u, idle = 0u;
+    unsigned int start = 0u, end = 0u;
 
     /* Detection completing at sample 1336 covers the preceding AC span. */
-    receiver_rssi_access_code_window(1336u, AC_SPAN, BLOCK_SAMPLES,
-                                     &start, &end, &idle);
+    rssi_access_code_window(1336u, AC_SPAN, BLOCK_SAMPLES,
+                            &start, &end);
     CHECK(start == 1336u - AC_SPAN, "ac start %u, expected %u", start,
           1336u - AC_SPAN);
     CHECK(end == 1336u, "ac end %u, expected 1336", end);
-    CHECK(idle == start, "ac idle end %u, expected %u", idle, start);
 
     /* An access code that began before this block reports the part present. */
-    receiver_rssi_access_code_window(100u, AC_SPAN, BLOCK_SAMPLES,
-                                     &start, &end, &idle);
+    rssi_access_code_window(100u, AC_SPAN, BLOCK_SAMPLES,
+                            &start, &end);
     CHECK(start == 0u, "straddling ac start %u, expected 0", start);
     CHECK(end == 100u, "straddling ac end %u, expected 100", end);
-    CHECK(idle == 0u, "straddling ac idle %u, expected 0", idle);
 
     /* The end is clamped to what the buffer actually holds. */
-    receiver_rssi_access_code_window(BLOCK_SAMPLES + 500u, AC_SPAN, BLOCK_SAMPLES,
-                                     &start, &end, &idle);
+    rssi_access_code_window(BLOCK_SAMPLES + 500u, AC_SPAN, BLOCK_SAMPLES,
+                            &start, &end);
     CHECK(end == BLOCK_SAMPLES, "clamped ac end %u, expected %u", end,
           BLOCK_SAMPLES);
     CHECK(start == BLOCK_SAMPLES - AC_SPAN, "clamped ac start %u, expected %u",
@@ -104,12 +93,10 @@ static void test_rssi_independent_of_block_position(void)
         for (unsigned int k = 0u; k < BLOCK_SAMPLES; k++)
             buf[k] = (k >= s_lo && k < s_hi) ? 1.0f : 0.01f;
 
-        unsigned int start = 0u, end = 0u, idle = 0u;
-        receiver_rssi_access_code_window(s_hi, AC_SPAN, BLOCK_SAMPLES,
-                                         &start, &end, &idle);
+        unsigned int start = 0u, end = 0u;
+        rssi_access_code_window(s_hi, AC_SPAN, BLOCK_SAMPLES, &start, &end);
 
-        float rssi = receiver_rssi_from_mean_power_range(buf, start, end,
-                                                         RECEIVER_RSSI_INVALID);
+        float rssi = rssi_window_dbr(buf, start, end);
         CHECK(!isnan(rssi), "packet at bit %u produced no RSSI", b0);
         if (rssi < lo) lo = rssi;
         if (rssi > hi) hi = rssi;
@@ -301,98 +288,40 @@ static void test_bank_gain_uniformity(void)
 }
 
 /* --------------------------------------------------------------------------
- * The idle-prefix noise-floor estimate is still tracked (and refreshed only
- * from a long enough idle prefix, EMA-smoothed otherwise), but it is NOT
- * subtracted from the reported RSSI: doing so amplified tiny floor fluctuations
- * into tens of dB of packet-to-packet scatter for weak devices.  The reported
- * value is the raw received power over the signal window.
+ * RSSI is the raw mean power over the signal window: whatever precedes the
+ * window (idle floor, interference) neither enters nor is subtracted from it.
+ * Subtracting a per-packet floor estimate amplified tiny floor fluctuations
+ * into tens of dB of packet-to-packet scatter for weak devices.
  * -------------------------------------------------------------------------- */
-static void test_noise_floor_subtraction(void)
+static void test_window_reports_raw_power(void)
 {
     const unsigned int N = 256u;
-    float complex *buf = malloc(N * sizeof(float complex));
-    if (!buf)
-    {
-        printf("FAIL out of memory\n");
-        g_failures++;
-        return;
-    }
+    float complex buf[256];
 
-    /* Idle prefix (64 samples) is noise/floor at amplitude 0.1 (~ -20 dB);
-     * the signal window is amplitude 0.4 (~ -8 dB). */
-    const float floor_amp = 0.1f;
-    const float sig_amp   = 0.4f;
+    /* Idle prefix [0,64) at amplitude 0.1; signal window at 0.4. */
     for (unsigned int k = 0u; k < N; k++)
-        buf[k] = (k < 64u) ? floor_amp : sig_amp;
-
-    float floor_lin = 0.0f;
-    unsigned int floor_init = 0u;
-
-    /* Idle prefix [0,64) -> floor estimate ~ floor_amp^2. */
-    float rssi = receiver_rssi_signal_dbr(buf, 64u, N, 64u,
-                                          &floor_lin, &floor_init,
-                                          RECEIVER_RSSI_INVALID);
-    CHECK(floor_init == 1u, "floor should be initialised after a long idle", 0);
-    CHECK(fabsf(floor_lin - floor_amp * floor_amp) < 1e-4f,
-          "floor %.6f, expected %.6f", floor_lin, floor_amp * floor_amp);
-
-    /* Reported power is the raw signal-window power (sig_amp^2), NOT
-     * sig_amp^2 - floor_amp^2. */
-    float sig_power = sig_amp * sig_amp;
-    float expected = receiver_rssi_from_linear_power(sig_power,
-                                                      RECEIVER_RSSI_INVALID);
+        buf[k] = (k < 64u) ? 0.1f : 0.4f;
+    float rssi = rssi_window_dbr(buf, 64u, N);
+    float expected = rssi_from_linear_power(0.4f * 0.4f);
     CHECK(fabsf(rssi - expected) < 0.01f,
           "signal RSSI %.3f dB, expected raw %.3f dB", rssi, expected);
 
-    /* EMA fallback: a tiny idle prefix must not refresh the floor, so the
-     * previously seeded value is reused. */
-    float before = floor_lin;
-    receiver_rssi_signal_dbr(buf, 64u, N, 4u, &floor_lin, &floor_init,
-                             RECEIVER_RSSI_INVALID);
-    CHECK(floor_lin == before, "short idle must not refresh the floor", 0);
-
-    free(buf);
-}
-
-/* A decoded packet always carries real signal, so a measured power at or below
- * the estimated noise floor must still report a finite value (the raw received
- * power), never NaN.  Returning NaN here is exactly what produced the "--" RSSI
- * on the frontend for weak-but-present devices. */
-static void test_signal_below_floor_reports_power(void)
-{
-    const unsigned int N = 256u;
-    float complex *buf = malloc(N * sizeof(float complex));
-    if (!buf)
-    {
-        printf("FAIL out of memory\n");
-        g_failures++;
-        return;
-    }
-
-    /* Idle prefix (64 samples) is the noise/interference floor at amplitude
-     * 0.4 (~ -8 dB); the signal window is weaker at amplitude 0.2 (~ -20 dB),
-     * i.e. below the floor.  The old code returned NaN for this case. */
-    const float floor_amp = 0.4f;
-    const float sig_amp   = 0.2f;
+    /* A signal weaker than the preceding floor still reports its power:
+     * a decoded packet always carries real signal, and NaN here would show
+     * as "--" RSSI for weak-but-present devices. */
     for (unsigned int k = 0u; k < N; k++)
-        buf[k] = (k < 64u) ? floor_amp : sig_amp;
-
-    float floor_lin = 0.0f;
-    unsigned int floor_init = 0u;
-
-    float rssi = receiver_rssi_signal_dbr(buf, 64u, N, 64u,
-                                          &floor_lin, &floor_init,
-                                          RECEIVER_RSSI_INVALID);
-    CHECK(!isnan(rssi), "signal below floor produced no RSSI (NaN)", 0);
-
-    /* Reported value must be the raw signal power, not the (negative) excess. */
-    float expected = receiver_rssi_from_linear_power(sig_amp * sig_amp,
-                                                      RECEIVER_RSSI_INVALID);
+        buf[k] = (k < 64u) ? 0.4f : 0.2f;
+    rssi = rssi_window_dbr(buf, 64u, N);
+    expected = rssi_from_linear_power(0.2f * 0.2f);
+    CHECK(!isnan(rssi), "signal below floor produced no RSSI (NaN)");
     CHECK(fabsf(rssi - expected) < 0.01f,
-          "below-floor RSSI %.3f dB, expected raw signal %.3f dB",
-          rssi, expected);
+          "below-floor RSSI %.3f dB, expected raw %.3f dB", rssi, expected);
 
-    free(buf);
+    /* Empty and all-zero windows are the only invalid measurements. */
+    CHECK(isnan(rssi_window_dbr(buf, 10u, 10u)), "empty window must be invalid");
+    for (unsigned int k = 0u; k < N; k++)
+        buf[k] = 0.0f;
+    CHECK(isnan(rssi_window_dbr(buf, 0u, N)), "zero window must be invalid");
 }
 
 /* One standard-normal sample via Box-Muller (spare cached between calls). */
@@ -428,18 +357,16 @@ static void fill_complex_gaussian(float complex *buf, unsigned int n, float powe
     }
 }
 
-/* Measure the packet-to-packet RSSI spread for a *fixed-power* packet embedded
- * in noise, comparing the current "signal - floor" subtraction path against a
- * plain raw-signal-power path.  This isolates the variance introduced purely by
- * estimating/subtracting a noisy per-packet noise floor, which is the dominant
- * cause of the large RSSI swings reported with the polyphase channelizer. */
-static void test_rssi_variance_from_floor_subtraction(void)
+/* Packet-to-packet RSSI spread for a *fixed-power* packet embedded in
+ * noise, for one weak (under the floor) and one strong packet: the raw
+ * window power must stay stable across trials. */
+static void test_rssi_variance_in_noise(void)
 {
-    const unsigned int N        = 256u;
-    const unsigned int idle     = 64u;   /* >= RECEIVER_RSSI_FLOOR_MIN_SAMPLES */
-    const unsigned int sig_start = idle + RECEIVER_RSSI_DEMOD_DELAY_SAMPLES;
-    const unsigned int trials   = 20000u;
-    const float        P_n      = 0.40f; /* noise floor power */
+    const unsigned int N         = 256u;
+    const unsigned int idle      = 64u;
+    const unsigned int sig_start = idle + RSSI_DEMOD_DELAY_SAMPLES;
+    const unsigned int trials    = 20000u;
+    const float        P_n       = 0.40f; /* noise floor power */
 
     float complex *buf = malloc(N * sizeof(float complex));
     if (!buf)
@@ -449,76 +376,44 @@ static void test_rssi_variance_from_floor_subtraction(void)
         return;
     }
 
-    /* (signal_power, label) pairs: one weak (near floor), one strong. */
     const float sig_powers[] = {0.05f, 10.0f};
     const char *labels[]     = {"weak (~9 dB under floor)", "strong (~14 dB over floor)"};
     const size_t np = sizeof(sig_powers) / sizeof(sig_powers[0]);
 
     for (size_t p = 0u; p < np; p++)
     {
-        const float P_sig = sig_powers[p];
-        double sub_lo = 1e300, sub_hi = -1e300;
-        double raw_lo = 1e300, raw_hi = -1e300;
-        double raw_sum = 0.0, raw_sumsq = 0.0;
-        unsigned int raw_n = 0u, sub_nan = 0u, sub_jump = 0u;
+        const float ampl = sqrtf(sig_powers[p]);
+        double lo = 1e300, hi = -1e300, sum = 0.0, sumsq = 0.0;
+        unsigned int n = 0u;
 
         for (unsigned int t = 0u; t < trials; t++)
         {
-            fill_complex_gaussian(buf, idle, P_n);          /* idle prefix = floor */
-            const float ampl = sqrtf(P_sig);
-            for (unsigned int i = sig_start; i < N; i++)     /* signal + noise */
+            fill_complex_gaussian(buf, idle, P_n);
+            for (unsigned int i = sig_start; i < N; i++)
             {
                 float re = std_normal() * sqrtf(P_n * 0.5f);
                 float im = std_normal() * sqrtf(P_n * 0.5f);
                 buf[i]   = ampl + re + im * I;
             }
 
-            float floor_lin = 0.0f;
-            unsigned int floor_init = 0u;
-            float rssi_sub = receiver_rssi_signal_dbr(buf, sig_start, N, idle,
-                                                      &floor_lin, &floor_init,
-                                                      RECEIVER_RSSI_INVALID);
-            float rssi_raw = receiver_rssi_from_mean_power_range(buf, sig_start, N,
-                                                                RECEIVER_RSSI_INVALID);
-
-            if (isnan(rssi_sub))
-                sub_nan++;
-            else
-            {
-                if (rssi_sub < sub_lo) sub_lo = rssi_sub;
-                if (rssi_sub > sub_hi) sub_hi = rssi_sub;
-            }
-            /* A "jump" is the new raw-signal regime: reported value far above a
-             * plausible signal-only level because signal fell under the floor. */
-            if (!isnan(rssi_sub) && (sub_hi - rssi_sub) > 10.0)
-                sub_jump++;
-
-            if (!isnan(rssi_raw))
-            {
-                if (rssi_raw < raw_lo) raw_lo = rssi_raw;
-                if (rssi_raw > raw_hi) raw_hi = rssi_raw;
-                raw_sum += rssi_raw;
-                raw_sumsq += rssi_raw * rssi_raw;
-                raw_n++;
-            }
+            float rssi = rssi_window_dbr(buf, sig_start, N);
+            if (isnan(rssi))
+                continue;
+            if (rssi < lo) lo = rssi;
+            if (rssi > hi) hi = rssi;
+            sum += rssi;
+            sumsq += rssi * rssi;
+            n++;
         }
 
-        double raw_mean = raw_n ? raw_sum / (double)raw_n : 0.0;
-        double raw_var  = raw_n ? (raw_sumsq / (double)raw_n - raw_mean * raw_mean) : 0.0;
-        double raw_std  = raw_var > 0.0 ? sqrt(raw_var) : 0.0;
-        double sub_spread = (sub_hi > sub_lo) ? (sub_hi - sub_lo) : 0.0;
-        double raw_spread = (raw_hi > raw_lo) ? (raw_hi - raw_lo) : 0.0;
+        double mean = n ? sum / (double)n : 0.0;
+        double var  = n ? (sumsq / (double)n - mean * mean) : 0.0;
+        double spread = (hi > lo) ? (hi - lo) : 0.0;
+        printf("  [%s] spread=%.2f dB std=%.2f dB\n", labels[p], spread,
+               var > 0.0 ? sqrt(var) : 0.0);
 
-        printf("  [%s] sub-path spread=%.2f dB (nan=%u, jumps=%u)  "
-               "raw-path spread=%.2f dB std=%.2f dB\n",
-               labels[p], sub_spread, sub_nan, sub_jump, raw_spread, raw_std);
-
-        /* The subtraction path must not be dramatically noisier than simply
-         * reporting the raw received power for the same fixed packet. */
-        CHECK(raw_spread < 3.0, "raw-path spread %.2f dB too high", raw_spread, 0);
-        CHECK(sub_spread < 5.0 * raw_spread + 1.0,
-              "floor-subtraction spread %.2f dB >> raw %.2f dB",
-              sub_spread, raw_spread);
+        CHECK(n == trials, "%u of %u trials produced no RSSI", trials - n, trials);
+        CHECK(spread < 3.0, "RSSI spread %.2f dB too high", spread);
     }
 
     free(buf);
@@ -537,7 +432,7 @@ static void fill_msk_stream(float complex *rf, unsigned int cap,
     {
         unsigned int b = n / (sample_rate / 1000000u);
         int bit = (b & 1u) ? 1 : 0;
-        double freq = (bit ? 1.0 : -1.0) * df + offset_hz;
+        double freq = baseband_hz + (bit ? 1.0 : -1.0) * df + offset_hz;
         phase += 2.0 * M_PI * freq / (double)sample_rate;
         rf[n] = cosf((float)phase) + I * sinf((float)phase);
     }
@@ -566,7 +461,7 @@ static void test_channelizer_rssi_stability(void)
     channelizer_bank_t q;
     uint32_t lo_hz = 2402000000u;
     CHECK(channelizer_bank_init(&q, sample_rate, lo_hz, grid, m, as) == 0,
-          "channelizer init failed", 0);
+          "channelizer init failed");
     uint32_t center = channelizer_bank_center_for_bin(M, q.lo_eff_hz, bin, grid);
     double baseband_hz = (double)(center - q.lo_eff_hz);
 
@@ -602,10 +497,8 @@ static void test_channelizer_rssi_stability(void)
      * ~+-150 kHz off bin centre.  Within that range the measured spread must
      * be small (it is a constant per-device bias anyway, not packet-to-packet
      * variance, but it should not move the reading by much).  A full-bin sweep
-     * is printed below for channelizer characterisation only: at +-1 MHz the
-     * signal sits on/inside the adjacent-bin transition band, where the 60 dB
-     * prototype rolls off (about -6 dB at the bin edge), so several dB of
-     * spread there is expected and NOT asserted against. */
+     * (+-1 MHz) is printed below for channelizer characterisation only; the
+     * 2x-oversampled bank keeps it well under 1 dB, but it is not asserted. */
     double off_lo = 1e300, off_hi = -1e300;
     for (int oi = -6; oi <= 6; oi++)
     {
@@ -613,9 +506,8 @@ static void test_channelizer_rssi_stability(void)
         fill_msk_stream(rf, block_rf, baseband_hz, offset_hz, sample_rate);
         channelizer_bank_reset(&q);
         BUILD_DECIM();
-        float rssi = receiver_rssi_from_mean_power_range(
-            decim, RECEIVER_RSSI_DEMOD_DELAY_SAMPLES,
-            RECEIVER_RSSI_DEMOD_DELAY_SAMPLES + win_decim, RECEIVER_RSSI_INVALID);
+        float rssi = rssi_window_dbr(decim, RSSI_DEMOD_DELAY_SAMPLES,
+            RSSI_DEMOD_DELAY_SAMPLES + win_decim);
         if (rssi < off_lo) off_lo = rssi;
         if (rssi > off_hi) off_hi = rssi;
     }
@@ -623,7 +515,7 @@ static void test_channelizer_rssi_stability(void)
            off_hi - off_lo);
     CHECK(off_hi - off_lo < 4.0,
           "scalloping spread %.2f dB too high at realistic offsets",
-          off_hi - off_lo, 0);
+          off_hi - off_lo);
 
     double full_lo = off_lo, full_hi = off_hi;
     for (int oi = -10; oi <= 10; oi++)
@@ -632,9 +524,8 @@ static void test_channelizer_rssi_stability(void)
         fill_msk_stream(rf, block_rf, baseband_hz, offset_hz, sample_rate);
         channelizer_bank_reset(&q);
         BUILD_DECIM();
-        float rssi = receiver_rssi_from_mean_power_range(
-            decim, RECEIVER_RSSI_DEMOD_DELAY_SAMPLES,
-            RECEIVER_RSSI_DEMOD_DELAY_SAMPLES + win_decim, RECEIVER_RSSI_INVALID);
+        float rssi = rssi_window_dbr(decim, RSSI_DEMOD_DELAY_SAMPLES,
+            RSSI_DEMOD_DELAY_SAMPLES + win_decim);
         if (rssi < full_lo) full_lo = rssi;
         if (rssi > full_hi) full_hi = rssi;
     }
@@ -647,37 +538,35 @@ static void test_channelizer_rssi_stability(void)
     double ali5_lo = 1e300, ali5_hi = -1e300;
     const unsigned int max_dout = (block_rf / M2) / stride + 2u;
     for (unsigned int start = 320u;
-         start + win_decim + RECEIVER_RSSI_DEMOD_DELAY_SAMPLES <= max_dout;
+         start + win_decim + RSSI_DEMOD_DELAY_SAMPLES <= max_dout;
          start += 137u)
     {
         fill_msk_stream(rf, block_rf, baseband_hz, 0.0, sample_rate);
         channelizer_bank_reset(&q);
         BUILD_DECIM();
-        unsigned int wstart = (start / input_decim) + RECEIVER_RSSI_DEMOD_DELAY_SAMPLES;
+        unsigned int wstart = (start / input_decim) + RSSI_DEMOD_DELAY_SAMPLES;
         unsigned int wend = wstart + win_decim;
         if (wend > dout) wend = dout;
-        float rssi = receiver_rssi_from_mean_power_range(decim, wstart, wend,
-                                                         RECEIVER_RSSI_INVALID);
+        float rssi = rssi_window_dbr(decim, wstart, wend);
         if (rssi < ali0_lo) ali0_lo = rssi;
         if (rssi > ali0_hi) ali0_hi = rssi;
 
         fill_msk_stream(rf, block_rf, baseband_hz, 500000.0, sample_rate);
         channelizer_bank_reset(&q);
         BUILD_DECIM();
-        wstart = (start / input_decim) + RECEIVER_RSSI_DEMOD_DELAY_SAMPLES;
+        wstart = (start / input_decim) + RSSI_DEMOD_DELAY_SAMPLES;
         wend = wstart + win_decim;
         if (wend > dout) wend = dout;
-        rssi = receiver_rssi_from_mean_power_range(decim, wstart, wend,
-                                                   RECEIVER_RSSI_INVALID);
+        rssi = rssi_window_dbr(decim, wstart, wend);
         if (rssi < ali5_lo) ali5_lo = rssi;
         if (rssi > ali5_hi) ali5_hi = rssi;
     }
     printf("  [alignment, offset 0]        RSSI spread = %.2f dB\n", ali0_hi - ali0_lo);
     printf("  [alignment, offset +0.5MHz]  RSSI spread = %.2f dB\n", ali5_hi - ali5_lo);
     CHECK(ali0_hi - ali0_lo < 3.0,
-          "alignment spread (offset 0) %.2f dB too high", ali0_hi - ali0_lo, 0);
+          "alignment spread (offset 0) %.2f dB too high", ali0_hi - ali0_lo);
     CHECK(ali5_hi - ali5_lo < 3.0,
-          "alignment spread (offset +0.5MHz) %.2f dB too high", ali5_hi - ali5_lo, 0);
+          "alignment spread (offset +0.5MHz) %.2f dB too high", ali5_hi - ali5_lo);
 
     /* (c) straddle: a packet (preceded/followed by idle zeros) split across two
      * consecutive blocks (carry) vs the same packet wholly inside one block. */
@@ -691,8 +580,7 @@ static void test_channelizer_rssi_stability(void)
     {
         unsigned int wend = pkt_rf / input_decim;
         if (wend > dout) wend = dout;
-        rssi_ctrl = receiver_rssi_from_mean_power_range(
-            decim, RECEIVER_RSSI_DEMOD_DELAY_SAMPLES, wend, RECEIVER_RSSI_INVALID);
+        rssi_ctrl = rssi_window_dbr(decim, RSSI_DEMOD_DELAY_SAMPLES, wend);
     }
 
     /* tail in block A, head in block B; frame emits in B with start clamped 0 */
@@ -706,13 +594,12 @@ static void test_channelizer_rssi_stability(void)
     {
         unsigned int wend = split / input_decim + sps_rf / input_decim;
         if (wend > dout) wend = dout;
-        rssi_strad = receiver_rssi_from_mean_power_range(
-            decim, RECEIVER_RSSI_DEMOD_DELAY_SAMPLES, wend, RECEIVER_RSSI_INVALID);
+        rssi_strad = rssi_window_dbr(decim, RSSI_DEMOD_DELAY_SAMPLES, wend);
     }
     printf("  [straddle vs in-block]       delta = %.2f dB (ctrl=%.2f strad=%.2f)\n",
            rssi_strad - rssi_ctrl, rssi_ctrl, rssi_strad);
     CHECK(rssi_strad - rssi_ctrl > -12.0,
-          "straddle dilution %.2f dB too high", rssi_strad - rssi_ctrl, 0);
+          "straddle dilution %.2f dB too high", rssi_strad - rssi_ctrl);
 
     free(rf); free(out); free(decim);
     channelizer_bank_destroy(&q);
@@ -727,14 +614,9 @@ int main(void)
     test_access_code_window();
     test_rssi_independent_of_block_position();
     test_bank_gain_uniformity();
-    test_noise_floor_subtraction();
-    test_signal_below_floor_reports_power();
-    test_rssi_variance_from_floor_subtraction();
+    test_window_reports_raw_power();
+    test_rssi_variance_in_noise();
     test_channelizer_rssi_stability();
 
-    if (g_failures == 0)
-        printf("test_rssi_window: all checks passed\n");
-    else
-        printf("test_rssi_window: %d failure(s)\n", g_failures);
-    return g_failures == 0 ? 0 : 1;
+    return test_finish("test_rssi_window");
 }

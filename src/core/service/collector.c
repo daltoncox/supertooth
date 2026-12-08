@@ -4,6 +4,11 @@
  */
 
 #include "collector.h"
+#include "flag_util.h"
+#include "time_util.h"
+
+/* Exhaustive-mode wait for room in a full queue, re-checking shutdown. */
+#define COLLECTOR_FULL_WAIT_NS 50000000L
 
 #include <stdlib.h>
 #include <string.h>
@@ -68,18 +73,9 @@ int collector_submit(collector_t *c, const void *item)
          * so shutdown is honored even if the consumer stalls. */
         while (c->count == c->capacity)
         {
-            struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_nsec += 50000000L;
-            if (deadline.tv_nsec >= 1000000000L)
-            {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
+            struct timespec deadline = deadline_after_ns(COLLECTOR_FULL_WAIT_NS);
             pthread_cond_timedwait(&c->cond, &c->mutex, &deadline);
-            if (c->shutdown &&
-                atomic_load_explicit(c->shutdown,
-                                     memory_order_acquire) != 0u)
+            if (flag_is_set(c->shutdown))
             {
                 pthread_mutex_unlock(&c->mutex);
                 return -1;
@@ -109,7 +105,7 @@ int collector_pop(collector_t *c, void *out_item)
     pthread_mutex_lock(&c->mutex);
     while (c->count == 0u)
     {
-        if (atomic_load_explicit(c->shutdown, memory_order_acquire) != 0u)
+        if (flag_is_set(c->shutdown))
         {
             pthread_mutex_unlock(&c->mutex);
             return -1;

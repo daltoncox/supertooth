@@ -1,11 +1,14 @@
 /**
  * @file bredr_codec.h
- * @brief Reusable BR/EDR codec helpers.
+ * @brief BR/EDR codec: packet-type facts, header/payload FEC and whitening,
+ *        HEC/CRC checks, and semantic frame decode.
  */
 
 #ifndef BREDR_CODEC_H
 #define BREDR_CODEC_H
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "bredr_bitstream_decoder.h"
@@ -15,33 +18,56 @@
 extern "C" {
 #endif
 
-#define BREDR_FHS_INFO_BYTES 18u
+/* ---------------------------------------------------------------------------
+ * Constants
+ * ---------------------------------------------------------------------------*/
+
 #define BREDR_ACL_MAX_USER_PAYLOAD_BYTES 1021u
 #define BREDR_SYNC_MAX_PAYLOAD_BYTES 540u
 
-typedef enum
-{
-    BREDR_DECODE_RAW_ONLY = 0,
-    BREDR_DECODE_HEADER_ONLY,
-    BREDR_DECODE_FAMILY_ONLY,
-    BREDR_DECODE_PARTIAL_PAYLOAD,
-    BREDR_DECODE_FULL_PAYLOAD,
-} bredr_decode_status_t;
+/** Logical (FEC-decoded) header bits: LT_ADDR(3) TYPE(4) FLOW ARQN SEQN HEC(8). */
+#define BREDR_HEADER_BITS 18u
+/** Whitening-sequence position of the first payload bit (after the header). */
+#define BREDR_PAYLOAD_WHITENING_OFFSET BREDR_HEADER_BITS
+/** CRC-16 trailer on payloads that carry one. */
+#define BREDR_CRC_BYTES 2u
 
+/** Header decodes needing at most this many 1/3-FEC corrections are accepted
+ * for display and tracking; recovery accepts only error-free headers. */
+#define BREDR_HEADER_FEC_TOLERANT 3
+#define BREDR_HEADER_FEC_STRICT 0
+
+/** True for the General/Limited Inquiry Access Code LAPs. */
+static inline bool bredr_lap_is_inquiry(uint32_t lap)
+{
+    lap &= BREDR_LAP_MASK;
+    return lap == BREDR_LAP_GIAC || lap == BREDR_LAP_LIAC;
+}
+
+/* ---------------------------------------------------------------------------
+ * Packet types
+ * ---------------------------------------------------------------------------*/
+
+/** 4-bit Basic Rate packet TYPE codes (Core Vol 2 Part B 6.5). */
 typedef enum
 {
-    BREDR_DECODE_LIMIT_NONE = 0,
-    BREDR_DECODE_LIMIT_NO_HEADER,
-    BREDR_DECODE_LIMIT_MISSING_CONTEXT,
-    BREDR_DECODE_LIMIT_HEC_FAILED,
-    BREDR_DECODE_LIMIT_UNSUPPORTED_PACKET_TYPE,
-    BREDR_DECODE_LIMIT_UNSUPPORTED_PAYLOAD_CODING,
-    BREDR_DECODE_LIMIT_TRUNCATED_PAYLOAD,
-    BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH,
-    BREDR_DECODE_LIMIT_INVALID_ACL_HEADER,
-    BREDR_DECODE_LIMIT_FEC_UNCORRECTABLE,
-    BREDR_DECODE_LIMIT_ESCO_CRC_UNRESOLVED,
-} bredr_decode_limit_t;
+    BREDR_PT_NULL = 0x0,
+    BREDR_PT_POLL = 0x1,
+    BREDR_PT_FHS = 0x2,
+    BREDR_PT_DM1 = 0x3,
+    BREDR_PT_DH1 = 0x4,
+    BREDR_PT_HV1 = 0x5,
+    BREDR_PT_HV2 = 0x6,
+    BREDR_PT_HV3 = 0x7, /* also EV3 on an eSCO link */
+    BREDR_PT_DV = 0x8,
+    BREDR_PT_AUX1 = 0x9,
+    BREDR_PT_DM3 = 0xA,
+    BREDR_PT_DH3 = 0xB,
+    BREDR_PT_EV4 = 0xC,
+    BREDR_PT_EV5 = 0xD,
+    BREDR_PT_DM5 = 0xE,
+    BREDR_PT_DH5 = 0xF,
+} bredr_packet_type_t;
 
 typedef enum
 {
@@ -62,6 +88,61 @@ typedef enum
     BREDR_FEC_MODE_2_3,
 } bredr_fec_mode_t;
 
+/** Static facts about one packet TYPE code. */
+typedef struct
+{
+    const char *name;
+    bredr_payload_family_t family;
+    bredr_fec_mode_t fec;
+    /** Maximum on-air payload bits (FEC-encoded, as captured). */
+    uint16_t max_air_bits;
+    /** ACL payload-header bytes (1 single-slot, 2 multi-slot; 0 = none). */
+    uint8_t acl_header_bytes;
+    /** Maximum ACL user-payload bytes (0 = not an ACL-style payload). */
+    uint16_t acl_max_user_bytes;
+    /** ACL payload ends in a CRC-16 (AUX1 does not). */
+    bool has_crc;
+    /** SCO/eSCO payload bytes; 0 = not synchronous. */
+    uint16_t sync_bytes;
+    /** Largest payload+CRC length searched for an eSCO CRC match (an HV3
+     * code may carry EV3 up to 30+2 bytes); 0 = plain SCO, no search. */
+    uint16_t esco_max_bytes;
+} bredr_type_info_t;
+
+/** Facts for TYPE code @p type (only the low 4 bits are used). */
+const bredr_type_info_t *bredr_type_info(uint8_t type);
+
+static inline const char *bredr_packet_type_name(uint8_t type)
+{
+    return bredr_type_info(type)->name;
+}
+
+/* ---------------------------------------------------------------------------
+ * Decoded packet
+ * ---------------------------------------------------------------------------*/
+
+typedef enum
+{
+    BREDR_DECODE_RAW_ONLY = 0,
+    BREDR_DECODE_FAMILY_ONLY,
+    BREDR_DECODE_PARTIAL_PAYLOAD,
+    BREDR_DECODE_FULL_PAYLOAD,
+} bredr_decode_status_t;
+
+typedef enum
+{
+    BREDR_DECODE_LIMIT_NONE = 0,
+    BREDR_DECODE_LIMIT_NO_HEADER,
+    BREDR_DECODE_LIMIT_MISSING_CONTEXT,
+    BREDR_DECODE_LIMIT_HEC_FAILED,
+    BREDR_DECODE_LIMIT_UNSUPPORTED_PACKET_TYPE,
+    BREDR_DECODE_LIMIT_UNSUPPORTED_PAYLOAD_CODING,
+    BREDR_DECODE_LIMIT_TRUNCATED_PAYLOAD,
+    BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH,
+    BREDR_DECODE_LIMIT_INVALID_ACL_HEADER,
+    BREDR_DECODE_LIMIT_ESCO_CRC_UNRESOLVED,
+} bredr_decode_limit_t;
+
 typedef struct
 {
     uint8_t lt_addr;
@@ -75,29 +156,10 @@ typedef struct
 
 typedef struct
 {
-    uint64_t parity_bits;
-    uint32_t lap;
-    uint8_t eir;
-    uint8_t reserved;
-    uint8_t sr;
-    uint8_t sp;
-    uint8_t uap;
-    uint16_t nap;
-    uint32_t class_of_device;
-    uint8_t lt_addr;
-    uint32_t clk27_2;
-    uint8_t reserved_tail;
-} bredr_fhs_payload_t;
-
-typedef struct
-{
-    uint8_t llid; // 2 bits (0=reserved, 1=continuation, 2=L2CAP start, 3=control)
-    uint8_t flow; // ACL flow control bit (0 or 1)
-    uint16_t length; // 5 bits in single-slot packets, 10 bits in multi-slot packets. Does not include the header, MIC, or CRC.
+    uint8_t llid;    /* 0 = reserved, 1 = continuation, 2 = L2CAP start, 3 = LMP */
+    uint8_t flow;    /* ACL flow-control bit */
+    uint16_t length; /* user payload bytes (excludes payload header and CRC) */
     uint8_t user_payload[BREDR_ACL_MAX_USER_PAYLOAD_BYTES];
-    uint8_t has_mic;
-    uint32_t mic;
-    uint8_t mic_ok;
     uint8_t has_crc;
     uint16_t crc;
     uint8_t crc_ok;
@@ -115,11 +177,6 @@ typedef struct
 
 typedef struct
 {
-    uint16_t payload_bytes;
-} bredr_unknown_payload_t;
-
-typedef struct
-{
     /** Physical-layer modulation/coding, propagated from the captured frame. */
     receiver_phy_t phy;
     bredr_decode_status_t status;
@@ -130,40 +187,68 @@ typedef struct
     bredr_decoded_header_t header;
     union
     {
-        bredr_fhs_payload_t fhs;
         bredr_acl_payload_t acl;
         bredr_sync_packet_t sync;
-        bredr_unknown_payload_t unknown;
     } payload;
 } bredr_packet_t;
 
-uint8_t bredr_reverse_byte(uint8_t b);
-uint8_t bredr_decode_uap_from_hec(uint16_t data, uint8_t hec);
-
-/* --- packed bit-buffer helpers (LSB-first within each byte) --- */
-
-uint8_t bredr_get_packed_bit(const uint8_t *data, unsigned int bit_pos);
-void bredr_set_packed_bit(uint8_t *data, unsigned int bit_pos, uint8_t bit);
-uint32_t bredr_read_packed_field(const uint8_t *data,
-                                 unsigned int bit_offset,
-                                 unsigned int bit_count);
-void bredr_copy_packed_bits(const uint8_t *src,
-                            unsigned int bit_off,
-                            unsigned int nbits,
-                            uint8_t *dst);
-void bredr_pack_header_raw(uint64_t header_raw, uint8_t packed[7]);
+/* ---------------------------------------------------------------------------
+ * Header
+ * ---------------------------------------------------------------------------*/
 
 /**
- * @brief Decode 1/3-rate FEC bits packed LSB-first.
+ * @brief FEC-decode (1/3 majority vote) and dewhiten a frame's header.
  *
- * The input is processed in 3-bit repetition blocks. Each complete block
- * emits one decoded bit into `output_bits`, also packed LSB-first.
+ * Fills every field of @p out except hec_ok; zeroes it on failure. The FEC
+ * correction count does not depend on @p clk6 (whitening follows FEC).
  *
- * @param input_bits         Packed input bits.
- * @param input_bit_count    Number of valid input bits; must be a multiple of 3.
- * @param output_bits        Packed output buffer.
- * @param output_bit_count   Receives the number of decoded bits written.
- * @return                   Number of corrected bit disagreements, or -1 on invalid input.
+ * @param max_fec_errors Reject decodes needing more 1/3-FEC corrections
+ *                       (BREDR_HEADER_FEC_TOLERANT / _STRICT).
+ * @return The FEC correction count, or -1 when the frame has no header or
+ *         needs more than @p max_fec_errors corrections.
+ */
+int bredr_header_decode(const bredr_frame_t *frame, uint8_t clk6,
+                        int max_fec_errors, bredr_decoded_header_t *out);
+
+/**
+ * @brief Candidate UAP implied by a decoded header's HEC.
+ *
+ * The HEC only narrows the UAP to one of (up to) 36 values for a given
+ * header; callers confirm it with the payload CRC before trusting it.
+ */
+uint8_t bredr_header_uap(const bredr_decoded_header_t *hdr);
+
+/**
+ * @brief Whether @p frame's header passes its HEC for @p uap under @p clk6.
+ *
+ * @return false when the header is missing, needs more than
+ *         @p max_fec_errors FEC corrections, or the HEC does not match.
+ */
+bool bredr_header_hec_ok(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6,
+                         int max_fec_errors);
+
+/**
+ * @brief Recover the candidate UAP from 10 header bits and the 8-bit HEC.
+ *
+ * The inverse of HEC generation: the HEC is run backwards through the LFSR
+ * (XOR 0x65 on the MSB, consuming header bits MSB-first) and the result is
+ * bit-reversed.
+ *
+ * @param data  Header bits: bit 0 = LT_ADDR[0] (first transmitted),
+ *              bit 9 = SEQN.
+ * @param hec   HEC register; bit 7 is the first bit transmitted.
+ */
+uint8_t bredr_decode_uap_from_hec(uint16_t data, uint8_t hec);
+
+/* ---------------------------------------------------------------------------
+ * FEC, whitening, CRC, sync word
+ * ---------------------------------------------------------------------------*/
+
+/**
+ * @brief Decode 1/3-rate (repetition) FEC bits packed LSB-first.
+ *
+ * @param input_bit_count  Must be a multiple of 3.
+ * @return Number of corrected bit disagreements, or -1 on invalid input.
  */
 int bredr_fec_decode_1_3(const uint8_t *input_bits,
                          unsigned int input_bit_count,
@@ -171,17 +256,12 @@ int bredr_fec_decode_1_3(const uint8_t *input_bits,
                          unsigned int *output_bit_count);
 
 /**
- * @brief Decode 2/3-rate FEC bits packed LSB-first.
+ * @brief Decode 2/3-rate FEC ((15,10) shortened Hamming) bits packed
+ *        LSB-first.
  *
- * The input is processed in 15-bit `(15,10)` shortened Hamming codewords.
- * Each complete codeword emits 10 decoded bits into `output_bits`, also
- * packed LSB-first.
- *
- * @param input_bits         Packed input bits.
- * @param input_bit_count    Number of valid input bits; must be a multiple of 15.
- * @param output_bits        Packed output buffer.
- * @param output_bit_count   Receives the number of decoded bits written.
- * @return                   Number of corrected/detected FEC errors, or -1 on invalid input.
+ * @param input_bit_count  Must be a multiple of 15.
+ * @return Number of corrected codewords, or -1 on invalid input or an
+ *         uncorrectable codeword.
  */
 int bredr_fec_decode_2_3(const uint8_t *input_bits,
                          unsigned int input_bit_count,
@@ -189,182 +269,80 @@ int bredr_fec_decode_2_3(const uint8_t *input_bits,
                          unsigned int *output_bit_count);
 
 /**
- * @brief Compute the BR/EDR payload CRC-16 (BT Core Spec Vol 2, Part B, §7.1.1).
+ * @brief Count the FEC blocks of @p mode (3-bit repetition groups or 15-bit
+ *        codewords) that are valid as received, i.e. need no correction.
  *
- * The LFSR is initialised with the bit-reversed UAP in the high byte; bits
- * are consumed in air order (LSB-first within each byte of @p data). The
- * returned value is the 16-bit CRC with the low byte being the first CRC
+ * @return The count, or -1 for BREDR_FEC_MODE_NONE or invalid input
+ *         (@p bit_count must be a non-zero multiple of the block size).
+ */
+int bredr_fec_count_valid_blocks(bredr_fec_mode_t mode, const uint8_t *bits,
+                                 unsigned int bit_count);
+
+/**
+ * @brief Apply (or undo: it is a symmetric XOR) BR/EDR whitening.
+ *
+ * @param src           Packed bits (LSB-first).
+ * @param src_bits      Number of valid bits in @p src.
+ * @param clk6          CLK1-6 whitening key (0-63).
+ * @param offset_bits   Whitening-sequence position of @p src's first bit
+ *                      (0 for the header, BREDR_PAYLOAD_WHITENING_OFFSET for
+ *                      the payload).
+ * @param dst           Output buffer.
+ * @param dst_capacity  Capacity of @p dst in bytes.
+ * @return              Bytes written to @p dst.
+ */
+unsigned int bredr_whiten(const uint8_t *src, unsigned int src_bits,
+                          uint8_t clk6, unsigned int offset_bits,
+                          uint8_t *dst, unsigned int dst_capacity);
+
+/**
+ * @brief BR/EDR payload CRC-16 (Core Vol 2 Part B 7.1.1).
+ *
+ * The register is seeded with the bit-reversed UAP in the high byte; bits
+ * are consumed in air order. The low byte of the result is the first CRC
  * byte on air.
- *
- * @param data        Packed input bits (LSB-first within each byte).
- * @param bit_count   Number of valid input bits.
- * @param uap         8-bit Upper Address Part used to seed the register.
- * @return            16-bit CRC.
  */
-uint16_t bredr_payload_crc(const uint8_t *data,
-                            unsigned int bit_count,
-                            uint8_t uap);
+uint16_t bredr_payload_crc(const uint8_t *data, unsigned int bit_count,
+                           uint8_t uap);
+
+/** True when the CRC-16 stored right after the first @p data_bytes bytes of
+ * @p payload matches the CRC of those bytes. */
+bool bredr_payload_crc_matches(const uint8_t *payload, unsigned int data_bytes,
+                               uint8_t uap);
 
 /**
- * @brief Apply (or undo) BR/EDR whitening on on-air payload bits for a given
- *        CLK1-6.  The operation is a symmetric XOR, so the same routine both
- *        whitens on transmit and dewhitens on receive.
- *
- * The whitening sequence starts at the bit index that follows
- * @p logical_offset_bits of already-whitened bits (18 for a standard BR/EDR
- * payload, i.e. after the access code and packet header).  Because whitening
- * is an XOR, the same routine is used to reconstruct the payload on receive
- * and to build it on transmit.
- *
- * @param src_air         Packed on-air bits (LSB-first within each byte).
- * @param src_air_bits    Number of valid bits in @p src_air.
- * @param clk6            CLK1-6 whitening key (0-63).
- * @param logical_offset_bits  Whitening start offset, in bits (18 for payload).
- * @param dst             Output buffer.
- * @param dst_capacity    Capacity of @p dst, in bytes.
- * @return                Number of bytes written to @p dst.
- */
-unsigned int bredr_xor_whitening_payload(const uint8_t *src_air,
-                                              unsigned int src_air_bits,
-                                              uint8_t clk6,
-                                              unsigned int logical_offset_bits,
-                                              uint8_t *dst,
-                                              unsigned int dst_capacity);
-
-
-
-/**
- * @brief Return the FEC mode used by the on-air payload of the given
- *        BR/EDR packet type.
- *
- * 1/3 is used by HV1. 2/3 is used by DM1, DM3, DM5, HV2, and EV4. All
- * other types return `BREDR_FEC_MODE_NONE`.
- *
- * @param type_code  Lower 4 bits are the BR/EDR type code (0x00..0x0F).
- * @return           The FEC mode.
- */
-bredr_fec_mode_t bredr_fec_mode_for_type(uint8_t type_code);
-
-/**
- * @brief Count the number of 1/3 FEC blocks in @p input_bits that are valid.
- *
- * Each 3-bit block is considered valid iff all three bits are the same
- * (i.e. 000 or 111). The input is processed in 3-bit groups packed
- * LSB-first, exactly as the on-air bit buffer is laid out for
- * `bredr_fec_decode_1_3()`.
- *
- * @param input_bits        Packed input bits (LSB-first within each byte).
- * @param input_bit_count   Number of valid input bits; must be a non-zero
- *                          multiple of 3.
- * @return                  Number of valid 1/3 blocks, or -1 on invalid input.
- */
-int valid_fec_1_3_blocks(const uint8_t *input_bits,
-                         unsigned int input_bit_count);
-
-/**
- * @brief Count the number of 2/3 FEC codewords in @p input_bits that are valid.
- *
- * Each 15-bit `(15,10)` shortened Hamming codeword is considered valid iff
- * its syndrome under the BT spec generator (effective polynomial 0x2B due
- * to reciprocal bit ordering, see `bredr_fec_2_3_remainder`) is zero. The
- * input is processed in 15-bit groups packed LSB-first, exactly as the
- * on-air bit buffer is laid out for `bredr_fec_decode_2_3()`.
- *
- * A codeword that contains a single bit error is **not** valid by this
- * definition: only the original (unmodified) transmitted codewords count.
- *
- * @param input_bits        Packed input bits (LSB-first within each byte).
- * @param input_bit_count   Number of valid input bits; must be a non-zero
- *                          multiple of 15.
- * @return                  Number of valid 2/3 codewords, or -1 on invalid input.
- */
-int valid_fec_2_3_blocks(const uint8_t *input_bits,
-                         unsigned int input_bit_count);
-
-/**
- * @brief Decode a dewhitened 18-bit BR/EDR header into structured fields.
- *
- * The input bits must already be FEC-decoded and dewhitened, in air order:
- *   bits  0- 2  LT_ADDR  (bit 0 = first transmitted)
- *   bits  3- 6  TYPE     (bit 0 = first transmitted)
- *   bit   7     FLOW
- *   bit   8     ARQN
- *   bit   9     SEQN
- *   bits 10-17  HEC      (bit 10 = first transmitted, i.e. LFSR bit 7)
- *
- * @param dewhitened_header  Header bits, one per element (0 or 1).
- * @param out                Decoded header fields.
- */
-void bredr_decode_dewhitened_header(const uint8_t dewhitened_header[18],
-                                    bredr_decoded_header_t *out);
-
-/**
- * @brief Decode and unwhiten the 18 logical BR/EDR header bits.
- *
- * The result is 18 unwhitened bits in air order:
- *   bits  0- 2  LT_ADDR  (bit 0 = first transmitted)
- *   bits  3- 6  TYPE     (bit 0 = first transmitted)
- *   bit   7     FLOW
- *   bit   8     ARQN
- *   bit   9     SEQN
- *   bits 10-17  HEC      (bit 10 = first transmitted, i.e. LFSR bit 7)
- *
- * @param frame  Frame with a valid `header_raw` field (has_header must be 1).
- * @param clk6   CLK1-6 whitening key (0-63).
- * @param bits   Output array of 18 bits, one per element (0 or 1).
- */
-void bredr_decode_header_bits(const bredr_frame_t *frame,
-                              uint8_t clk6,
-                              uint8_t bits[18]);
-
-unsigned int bredr_on_air_payload_bits(uint8_t type_code);
-unsigned int bredr_acl_max_user_payload_bytes(uint8_t type_code);
-
-/**
- * @brief Generate a 64-bit BR/EDR sync word from a 24-bit LAP.
- *
- * Implements the (64,30) linear block code used to encode the LAP into
- * the access code sync word (Bluetooth Core Spec Vol 2, Part B, §6.3.3).
- *
- * @param lap  24-bit Lower Address Part.
- * @return     64-bit sync word in host order (bit 0 = first transmitted).
+ * @brief 64-bit sync word for a 24-bit LAP ((64,30) block code, Core Vol 2
+ *        Part B 6.3.3). Bit 0 is transmitted first.
  */
 uint64_t bredr_gen_syncword(uint32_t lap);
 
-/**
- * @brief Verify the HEC of a BR/EDR header for a given CLK1-6 and UAP.
- *
- * Combines FEC majority-vote decode, header unwhitening, and HEC
- * verification in one call.  Returns 0 if `frame` is NULL or has no header.
- *
- * @param frame  Captured frame with a valid `header_raw` field.
- * @param uap    8-bit Upper Address Part.
- * @param clk6   CLK1-6 whitening key (0–63).
- * @return       1 if the HEC matches, 0 otherwise.
- */
-int bredr_hec_ok_for_clk6(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6);
+/* ---------------------------------------------------------------------------
+ * Names / formatting
+ * ---------------------------------------------------------------------------*/
 
-/**
- * @brief Verify the HEC of a header for a given CLK1-6 and UAP, requiring the
- *        header to have decoded with zero 1/3-FEC bit errors.
- *
- * This is the strict variant of bredr_hec_ok_for_clk6 used by recovery: it
- * returns 0 unless the header was 100% correct (no FEC correction applied), so
- * recovery is never driven by a possibly-corrupted header.
- *
- * @param frame  Captured frame with a valid `header_raw` field.
- * @param uap    8-bit Upper Address Part.
- * @param clk6   CLK1-6 whitening key (0–63).
- * @return       1 if the HEC matched on an error-free decode, 0 otherwise.
- */
-int bredr_hec_ok_for_clk6_clean(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6);
-const char *bredr_packet_type_name(uint8_t type_code);
 const char *bredr_payload_family_name(bredr_payload_family_t family);
 const char *bredr_decode_limit_desc(bredr_decode_limit_t limit);
 const char *bredr_llid_name(uint8_t llid);
-int bredr_decode_frame(const bredr_frame_t *frame,
-                       uint8_t uap,
-                       uint8_t clk1_6,
+
+/** "0xUULLLLLL", or "0x??LLLLLL" while the UAP is unknown. Inquiry LAPs
+ * always show the DCI, their well-known UAP. */
+void bredr_format_bdaddr(char *buf, size_t len, uint32_t lap, uint8_t uap,
+                         bool uap_valid);
+
+/* ---------------------------------------------------------------------------
+ * Frame decode
+ * ---------------------------------------------------------------------------*/
+
+/**
+ * @brief Decode a captured frame given its piconet's UAP and CLK1-6.
+ *
+ * @p out is always filled; status/limit describe how far decoding got.
+ *
+ * @return 0 when the header decoded and passed its HEC (payload progress is
+ *         in out->status), -1 otherwise (no header, HEC failure, or
+ *         invalid arguments).
+ */
+int bredr_decode_frame(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6,
                        bredr_packet_t *out);
 
 #ifdef __cplusplus

@@ -28,19 +28,11 @@
 
 #include <liquid/liquid.h>
 
-#include "../ble/ble_test_stream.h"
+#include "ble_test_stream.h"
 #include "session.h"
 #include "wav.h"
-
-static int g_failures = 0;
-
-#define CHECK(cond, fmt, ...)                                                 \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d " fmt "\n", __FILE__, __LINE__, __VA_ARGS__);  \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 #define FS_HZ 80000000u
 #define LO_HZ 2441000000ull
@@ -105,6 +97,11 @@ static size_t modulate_packet(const ble_test_stream_t *bits,
     return n;
 }
 
+static float complex buffer_sample(size_t i, void *ctx)
+{
+    return ((const float complex *)ctx)[i];
+}
+
 static int write_capture(const char *path)
 {
     const size_t total = (size_t)TOTAL_SLOTS * SLOT_SAMPLES;
@@ -149,26 +146,17 @@ static int write_capture(const char *path)
         float re = 0.0f, im = 0.0f;
         for (int k = 0; k < 4; k++)
         {
-            lcg = lcg * 1664525u + 1013904223u;
-            re += (float)(lcg >> 8) / 8388608.0f - 1.0f;
-            lcg = lcg * 1664525u + 1013904223u;
-            im += (float)(lcg >> 8) / 8388608.0f - 1.0f;
+            re += (float)test_lcg_next(&lcg) / 8388608.0f - 1.0f;
+            im += (float)test_lcg_next(&lcg) / 8388608.0f - 1.0f;
         }
         buf[i] += 0.005f * (re + im * I);
     }
 
-    wav_writer_t w;
-    if (wav_write_open(path, FS_HZ, WAV_SAMP_S16, LO_HZ, &w) != 0)
-        return -1;
-    for (size_t pos = 0u; pos < total; pos += 8192u)
-    {
-        size_t n = total - pos > 8192u ? 8192u : total - pos;
-        if (wav_write_frames(&w, &buf[pos], n) != 0)
-            return -1;
-    }
+    int rc = test_write_wav_fixture(path, FS_HZ, LO_HZ, total,
+                                    buffer_sample, buf);
     free(buf);
     free(pkt);
-    return wav_write_close(&w);
+    return rc;
 }
 
 /* ---- session callback ---------------------------------------------------- */
@@ -310,8 +298,7 @@ static void run_scenario(const char *path, const char *tag, int ble_only)
 int main(void)
 {
     char path[256];
-    snprintf(path, sizeof(path), "/tmp/test_e2e_ble_wideband_%d.wav",
-             (int)getpid());
+    test_tmp_path(path, sizeof(path), "test_e2e_ble_wideband");
     if (write_capture(path) != 0)
     {
         printf("FAIL could not synthesise capture\n");
@@ -324,11 +311,5 @@ int main(void)
     else
         unlink(path);
 
-    if (g_failures)
-    {
-        printf("test_e2e_ble_wideband: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_e2e_ble_wideband: ok\n");
-    return 0;
+    return test_finish("test_e2e_ble_wideband");
 }

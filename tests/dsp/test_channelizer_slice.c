@@ -18,23 +18,11 @@
 #include <string.h>
 
 #include "channelizer_slice.h"
-
-static int g_failures = 0;
-
-#define CHECK_TRUE(name, cond)                                                \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %-52s condition false\n", name);                     \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 static uint32_t g_rng = 12345u;
-static uint32_t rnd(void)
-{
-    g_rng = g_rng * 1664525u + 1013904223u;
-    return g_rng >> 8;
-}
+static uint32_t rnd(void) { return test_lcg_next(&g_rng); }
 
 static float complex *make_stream(size_t n)
 {
@@ -254,11 +242,5 @@ int main(void)
 
     test_history_headroom();
 
-    if (g_failures)
-    {
-        printf("%d check(s) failed\n", g_failures);
-        return 1;
-    }
-    printf("all channelizer_slice tests passed\n");
-    return 0;
+    return test_finish("test_channelizer_slice");
 }

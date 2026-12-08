@@ -15,18 +15,7 @@
 #include <string.h>
 
 #include "bredr_codec.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                                              \
-    do                                                                                                \
-    {                                                                                                 \
-        if (!(cond))                                                                                  \
-        {                                                                                             \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
-            g_failures++;                                                                             \
-        }                                                                                             \
-    } while (0)
+#include "test_assert.h"
 
 static void pack_air_bits(const char *bits, uint8_t *out, size_t out_bytes)
 {
@@ -87,12 +76,5 @@ int main(void)
     check_codeword(0x100u, 0, "000000001011111");
     check_codeword(0x200u, 0, "000000000110101");
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_fec_2_3: %d assertion(s) failed\n", g_failures);
-        return 1;
-    }
-
-    puts("test_fec_2_3: 10/10 BT spec (15,10) Hamming codewords decoded");
-    return 0;
+    return test_finish("test_fec_2_3");
 }

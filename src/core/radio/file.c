@@ -1,4 +1,7 @@
 #include "file.h"
+#include "radio_backend.h"
+#include "flag_util.h"
+#include "time_util.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -38,14 +41,6 @@ typedef struct
     uint64_t samples_sent;
 } file_radio_t;
 
-/* Monotonic nanoseconds for replay pacing. */
-static uint64_t file_now_ns(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 /* Sleep until (absolute) @p deadline_ns, in chunks that honor @p stop so
  * Ctrl+C stays responsive. stop is a pointer to the radio's stop flag. */
 static void file_sleep_until(uint64_t deadline_ns,
@@ -53,13 +48,13 @@ static void file_sleep_until(uint64_t deadline_ns,
 {
     for (;;)
     {
-        uint64_t now = file_now_ns();
+        uint64_t now = mono_ns();
         uint64_t remain;
         struct timespec ts;
 
         if (now >= deadline_ns)
             return;
-        if (atomic_load_explicit(stop, memory_order_acquire) != 0u)
+        if (flag_is_set(stop))
             return;
         remain = deadline_ns - now;
         if (remain > 50000000ull)
@@ -68,6 +63,36 @@ static void file_sleep_until(uint64_t deadline_ns,
         ts.tv_nsec = (long)(remain % 1000000000ull);
         nanosleep(&ts, NULL);
     }
+}
+
+_Static_assert(FILE_RADIO_READ_FRAMES <= SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES,
+               "one file read must fit one RF-chunk block");
+
+static void file_convert_copy(float complex *dst, const void *src,
+                              unsigned int first, unsigned int n)
+{
+    memcpy(dst, (const float complex *)src + first, n * sizeof(*dst));
+}
+
+/* Exhaustive replay: wait for room instead of dropping (this thread is the
+ * sole producer, so wait-then-push is race-free and always delivers).
+ * Returns -1 when stop was requested. */
+static int file_push_blocking(file_radio_t *radio, const float complex *samples,
+                              unsigned int n)
+{
+    sample_block_t *block = sample_dispatcher_acquire_blocking(
+        radio->dispatcher, &radio->stop_requested);
+    if (!block)
+        return -1;
+    block->num_samples = n;
+    block->block_base_sample = radio->samples_sent;
+    radio->samples_sent += n;
+    memcpy(block->samples, samples, n * sizeof(*samples));
+    atomic_thread_fence(memory_order_release);
+    sample_dispatcher_push_blocking(radio->dispatcher, block,
+                                    &radio->stop_requested);
+    sample_block_release(block);
+    return flag_is_set(&radio->stop_requested) ? -1 : 0;
 }
 
 static void *file_radio_reader_thread(void *arg)
@@ -88,7 +113,7 @@ static void *file_radio_reader_thread(void *arg)
     radio->header_valid = 1;
 
     int exhaustive =
-        atomic_load_explicit(&radio->exhaustive, memory_order_acquire) != 0u;
+        flag_is_set(&radio->exhaustive);
 
     scratch = (float complex *)malloc(sizeof(*scratch) * FILE_RADIO_READ_FRAMES);
     if (!scratch)
@@ -113,92 +138,42 @@ static void *file_radio_reader_thread(void *arg)
 
     for (;;)
     {
-        size_t want, got, off;
-        if (atomic_load_explicit(&radio->stop_requested,
-                                 memory_order_acquire) != 0u)
+        if (flag_is_set(&radio->stop_requested))
             break;
 
-        want = FILE_RADIO_READ_FRAMES;
-        got = want;
+        size_t got = FILE_RADIO_READ_FRAMES;
         if (wav_read_frames(fp, &radio->info, scratch, &got) != 0)
             break;
         if (got == 0u)
             break; /* EOF: single pass, then finish */
 
-        /* Fan out in dispatcher-sized blocks, exactly like hackrf_rx_cb. */
-        off = 0u;
-        while (off < got)
+        /* Each read is exactly one RF-chunk block (like the live
+         * backends' pushes). */
+        if (exhaustive)
         {
-            size_t n = got - off;
-            sample_block_t *block;
-            if (n > SAMPLE_BLOCK_SAMPLE_CAPACITY)
-                n = SAMPLE_BLOCK_SAMPLE_CAPACITY;
-
-            if (exhaustive)
-            {
-                /* Backpressure instead of drops via the shared blocking
-                 * helpers (this thread is the sole producer, so the
-                 * wait-then-push is race-free and always delivers). */
-                block = sample_dispatcher_acquire_blocking(
-                    radio->dispatcher, &radio->stop_requested);
-                if (!block)
-                    break; /* stop requested */
-            }
-            else
-            {
-                /* Realtime: reproduce live arrival timing. The deadline for
-                 * this block is anchored to the first push, so per-block
-                 * jitter never accumulates into drift. */
-                if (pace_origin_ns == 0u)
-                    pace_origin_ns = file_now_ns();
-                if (pace_rate_hz > 0u && radio->samples_sent > 0u)
-                    file_sleep_until(pace_origin_ns +
-                                         radio->samples_sent * 1000000000ull /
-                                             pace_rate_hz,
-                                     &radio->stop_requested);
-                if (atomic_load_explicit(&radio->stop_requested,
-                                         memory_order_acquire) != 0u)
-                    break;
-
-                block = sample_dispatcher_acquire_block(radio->dispatcher);
-                if (!block)
-                {
-                    sample_dispatcher_note_drop(radio->dispatcher,
-                                                radio->debug_enabled);
-                    /* Drop this slice but keep the stream timelines advancing
-                     * on both axes: the file position (off) and the radio
-                     * sample clock (samples_sent, which drives all downstream
-                     * rx_clk_1600/CLKN timestamps). Advancing only the file
-                     * position compresses the radio timeline, making the
-                     * receiver slot clock run slow and breaking BR/EDR
-                     * UAP/clock tracking under load. */
-                    radio->samples_sent += (uint64_t)n;
-                    off += n;
-                    continue;
-                }
-            }
-
-            block->num_samples = (unsigned int)n;
-            block->block_base_sample = radio->samples_sent;
-            radio->samples_sent += (uint64_t)n;
-            memcpy(block->samples, scratch + off, n * sizeof(float complex));
-
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            if (exhaustive)
-            {
-                sample_dispatcher_push_blocking(radio->dispatcher, block,
-                                                &radio->stop_requested);
-                sample_block_release(block);
-                if (atomic_load_explicit(&radio->stop_requested,
-                                         memory_order_acquire) != 0u)
-                    break;
-            }
-            else
-            {
-                sample_dispatcher_push_block(radio->dispatcher, block);
-                sample_block_release(block);
-            }
-            off += n;
+            if (file_push_blocking(radio, scratch, (unsigned int)got) != 0)
+                break; /* stop requested */
+        }
+        else
+        {
+            /* Realtime: reproduce live arrival timing. The deadline for
+             * this block is anchored to the first push, so per-block
+             * jitter never accumulates into drift. */
+            if (pace_origin_ns == 0u)
+                pace_origin_ns = mono_ns();
+            if (pace_rate_hz > 0u && radio->samples_sent > 0u)
+                file_sleep_until(pace_origin_ns +
+                                     radio->samples_sent * TIME_NS_PER_SEC /
+                                         pace_rate_hz,
+                                 &radio->stop_requested);
+            if (flag_is_set(&radio->stop_requested))
+                break;
+            /* A dropped block still advances the radio sample clock: a
+             * compressed timeline makes the receiver slot clock run slow
+             * and breaks BR/EDR UAP/clock tracking under load. */
+            radio_push_live(radio->dispatcher, &radio->samples_sent, scratch,
+                            (unsigned int)got, file_convert_copy, NULL,
+                            radio->debug_enabled);
         }
     }
 
@@ -328,8 +303,7 @@ int file_radio_is_finished(void *device)
     file_radio_t *radio = (file_radio_t *)device;
     if (!radio)
         return 1;
-    return atomic_load_explicit(&radio->finished,
-                                memory_order_acquire) != 0u;
+    return flag_is_set(&radio->finished);
 }
 
 void file_radio_set_exhaustive(void *device, int exhaustive)
@@ -339,29 +313,6 @@ void file_radio_set_exhaustive(void *device, int exhaustive)
         return;
     atomic_store_explicit(&radio->exhaustive, exhaustive ? 1u : 0u,
                           memory_order_release);
-}
-
-uint32_t file_radio_get_file_sample_rate(void *device)
-{
-    file_radio_t *radio = (file_radio_t *)device;
-    if (!radio || !radio->header_valid)
-        return 0u;
-    return radio->info.sample_rate_hz;
-}
-
-uint64_t file_radio_get_file_center_hz(void *device)
-{
-    file_radio_t *radio = (file_radio_t *)device;
-    uint64_t lo = 0u;
-    uint32_t rate = 0u;
-    if (!radio)
-        return 0u;
-    if (radio->header_valid && radio->info.center_freq_hz != 0u)
-        return radio->info.center_freq_hz;
-    /* Fall back to the self-describing filename tokens. */
-    wav_parse_recording_filename(radio->path, &lo, &rate);
-    (void)rate;
-    return lo;
 }
 
 int file_radio_check_compatible(const char *path, uint32_t expected_rate_hz,
@@ -409,3 +360,19 @@ int file_radio_check_compatible(const char *path, uint32_t expected_rate_hz,
     }
     return RADIO_SUCCESS;
 }
+
+/* Replay of an existing capture is not bound by ADC limits; a missing
+ * capture fails open() with -1 like any other bad path. */
+const radio_backend_ops_t file_backend_ops = {
+    .name            = "file",
+    .live            = false,
+    .max_rate_hz     = RADIO_MAX_SAMPLE_RATE_HZ,
+    .not_found       = RADIO_DEVICE_NOT_FOUND,
+    .open            = file_radio_open,
+    .configure       = file_radio_configure,
+    .start_rx        = file_radio_start_rx,
+    .stop_rx         = file_radio_stop_rx,
+    .close           = file_radio_close,
+    .is_finished     = file_radio_is_finished,
+    .set_replay_mode = file_radio_set_exhaustive,
+};

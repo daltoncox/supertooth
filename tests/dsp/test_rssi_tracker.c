@@ -9,16 +9,7 @@
 #include <string.h>
 
 #include "rssi_tracker.h"
-
-static int g_failures = 0;
-
-#define CHECK(cond, fmt, ...)                                                 \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d " fmt "\n", __FILE__, __LINE__, __VA_ARGS__);  \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
 
 /** Build a metadata frame at a given receive time (seconds) with an RSSI. */
 static rx_metadata_t make_frame(uint32_t source_id, double t_sec, float rssi)
@@ -45,7 +36,7 @@ static void test_single(void)
     rssi_tracker_t t;
     rssi_tracker_init(&t);
     rx_metadata_t f = make_frame(0u, 0.0, -42.0f);
-    rssi_tracker_add(&t, &f);
+    rssi_tracker_add_frame(&t, &f);
 
     float avg = 0.0f;
     CHECK(rssi_tracker_average(&t, &avg), "single sample not valid %d", 0);
@@ -60,8 +51,8 @@ static void test_window_cutoff(void)
     /* Two frames 1.5 s apart: only the newer one is in the 1 s window. */
     rx_metadata_t old = make_frame(0u, 0.0, -10.0f);
     rx_metadata_t recent = make_frame(0u, 1.5, -50.0f);
-    rssi_tracker_add(&t, &old);
-    rssi_tracker_add(&t, &recent);
+    rssi_tracker_add_frame(&t, &old);
+    rssi_tracker_add_frame(&t, &recent);
 
     float avg = 0.0f;
     CHECK(rssi_tracker_average(&t, &avg), "window avg not valid %d", 0);
@@ -77,9 +68,9 @@ static void test_window_average(void)
     rx_metadata_t a = make_frame(0u, 0.0, -20.0f);
     rx_metadata_t b = make_frame(0u, 0.1, -40.0f);
     rx_metadata_t c = make_frame(0u, 0.2, -30.0f);
-    rssi_tracker_add(&t, &a);
-    rssi_tracker_add(&t, &b);
-    rssi_tracker_add(&t, &c);
+    rssi_tracker_add_frame(&t, &a);
+    rssi_tracker_add_frame(&t, &b);
+    rssi_tracker_add_frame(&t, &c);
 
     float avg = 0.0f;
     CHECK(rssi_tracker_average(&t, &avg), "window avg not valid %d", 0);
@@ -95,9 +86,9 @@ static void test_source_id_filter(void)
     rx_metadata_t s1a = make_frame(1u, 0.0, -10.0f);
     rx_metadata_t s2  = make_frame(2u, 0.0, -90.0f);
     rx_metadata_t s1b = make_frame(1u, 0.1, -20.0f);
-    rssi_tracker_add(&t, &s1a);
-    rssi_tracker_add(&t, &s2);
-    rssi_tracker_add(&t, &s1b);
+    rssi_tracker_add_frame(&t, &s1a);
+    rssi_tracker_add_frame(&t, &s2);
+    rssi_tracker_add_frame(&t, &s1b);
 
     float avg = 0.0f;
     CHECK(rssi_tracker_average(&t, &avg), "source avg not valid %d", 0);
@@ -115,7 +106,7 @@ static void test_ring_wrap(void)
         double t_sec = (double)i / 1000.0;   /* 1 ms apart, all in window */
         float rssi = (float)(i % 2 == 0 ? -40.0 : -20.0);
         rx_metadata_t f = make_frame(0u, t_sec, rssi);
-        rssi_tracker_add(&t, &f);
+        rssi_tracker_add_frame(&t, &f);
     }
 
     float avg = 0.0f;
@@ -133,9 +124,5 @@ int main(void)
     test_source_id_filter();
     test_ring_wrap();
 
-    if (g_failures == 0)
-        printf("test_rssi_tracker: all checks passed\n");
-    else
-        printf("test_rssi_tracker: %d failure(s)\n", g_failures);
-    return g_failures;
+    return test_finish("test_rssi_tracker");
 }

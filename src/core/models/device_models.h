@@ -9,8 +9,7 @@
  *
  *   - Devices    : a single observed radio entity (an LE advertiser, or a
  *                  BR/EDR connection member — central or a specific
- *                  peripheral slot). Standalone devices with no connection
- *                  (e.g. chipset inquiry hits) carry connection_id == 0.
+ *                  peripheral slot).
  *   - Connections: a network / link relationship (a BR/EDR connection
  *                  identified by LAP, or an LE connection identified by
  *                  access address).
@@ -90,22 +89,24 @@ typedef enum {
     int            rssi_valid;    /**< 0 => no signal yet (GUI sentinel) */ \
     uint64_t       first_seen_ms; /**< epoch ms, 0 = unknown */ \
     uint64_t       last_seen_ms;  /**< epoch ms, 0 = unknown */ \
-    unsigned long  total_packets; /**< packets attributed to this entity */ \
-    unsigned int   packet_rate    /**< core-computed packets/sec window */
+    unsigned long  total_packets  /**< packets attributed to this entity */
 
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
  * ---------------------------------------------------------------------------*/
 
+/** bredr_device_snapshot_t.lt_addr of a piconet's central. */
+#define BREDR_DEVICE_LT_CENTRAL 255u
+
 typedef struct {
     ENTITY_COMMON_FIELDS;
 
-    uint8_t  lt_addr;       /**< 255 = central; 0..7 = peripheral slot */
+    uint8_t  lt_addr;       /**< BREDR_DEVICE_LT_CENTRAL, or 0..7 = peripheral */
     uint32_t lap;           /**< 24-bit Lower Address Part */
     uint8_t  uap;           /**< last recovered UAP (sticky on tracking loss) */
     int      uap_valid;
 
-    uint64_t connection_id; /**< owning connection (0 = standalone) */
+    uint64_t connection_id; /**< owning connection */
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
