@@ -143,8 +143,8 @@ add_library(supertooth_core STATIC
     dsp/rssi_measurements.h
     dsp/channelizer_bank.c
     dsp/channelizer_bank.h
-    dsp/ddc_stage.c
-    dsp/ddc_stage.h
+    dsp/channelizer_slice.c
+    dsp/channelizer_slice.h
     models/receive_event_models.h
     models/phy.h
     models/rssi_tracker.c

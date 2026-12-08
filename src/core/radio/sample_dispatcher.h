@@ -18,10 +18,10 @@
 #define SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES 65536u
 #define SAMPLE_READER_QUEUE_CAPACITY 8u
 /* Worst-case fan-out: 79 BR/EDR channel workers + 40 BLE channel workers
- * sharing partitioned output dispatchers in a full-span session, plus up to
- * 4 DDC readers broadcasting on the RF dispatcher. Headroom above the
- * maximum so a future channel never fails init silently. */
-#define SAMPLE_DISPATCHER_READER_CAPACITY 64u
+ * all reading the channelizer's single output dispatcher in a full-span
+ * session (the RF dispatcher has just the channelizer feeder). Headroom
+ * above the maximum so a future channel never fails init silently. */
+#define SAMPLE_DISPATCHER_READER_CAPACITY 128u
 #define SAMPLE_DISPATCHER_BLOCK_CAPACITY 64u
 
 typedef struct sample_block
@@ -68,6 +68,11 @@ typedef struct
 } sample_dispatcher_t;
 
 void sample_block_release(sample_block_t *block);
+
+/** Take an additional reference on @p block (balanced by one
+ *  sample_block_release). Lets a consumer keep a block alive past the
+ *  reader's next() call, e.g. while a worker thread still reads it. */
+void sample_block_retain(sample_block_t *block);
 
 int sample_dispatcher_init(sample_dispatcher_t *dispatcher);
 void sample_dispatcher_destroy(sample_dispatcher_t *dispatcher);

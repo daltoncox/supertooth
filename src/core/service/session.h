@@ -59,6 +59,12 @@ typedef struct {
      * reasons), 0 = realtime wall-clock pacing (default). Ignored for live
      * radios. */
     int file_exhaustive;
+
+    /* PFB slice workers for the shared channelizer (see
+     * service/channelizer_service.h). Zero-initialized (0) picks a count from
+     * the sample rate and core count; nonzero forces that many (clamped to
+     * CHANNELIZER_SERVICE_MAX_WORKERS). */
+    unsigned int pfb_workers;
 } session_config_t;
 
 typedef struct {
@@ -74,30 +80,27 @@ typedef struct {
  *  (not the live dispatcher counters) after a run: session_run() resets the
  *  live counters on teardown, and the snapshot is taken just before that.
  *  The single shared channelizer service has three stages:
- *    - rf  : radio dispatcher (radio -> K DDC lanes).
- *    - sub : K intermediate dispatchers (DDC lane -> PFB lane).
- *    - out : K partitioned output dispatchers (PFB lane -> channel workers).
- *  For each stage, two sub-reasons are tracked:
- *    - *_pool_exhausted : a producer could not allocate a block from the pool
- *      (e.g. the radio could not allocate an RF block, or a DDC/PFB lane
- *      could not allocate its output block).
- *    - *_consumer_full   : a reader's queue was full, i.e. a consumer reading
- *      from this stage was not keeping up (a DDC lane for the RF stage, the
- *      PFB lane for the sub stage, or a channel worker for the out stage).
- *  Per-lane arrays pinpoint which lane stalled; aggregates are the sum over
- *  lanes. lane_count is K at snapshot time (0 when the service never ran). */
+ *    - rf   : radio dispatcher (radio -> channelizer feeder).
+ *    - work : the slice queue between the feeder and the PFB workers.
+ *    - out  : the output dispatcher (PFB workers -> channel workers).
+ *  Sub-reasons:
+ *    - rf_pool_exhausted / out_pool_exhausted : a producer could not allocate
+ *      a block from the pool (the radio for rf, the PFB workers for out).
+ *    - rf_consumer_full / out_consumer_full : a reader's queue was full, i.e.
+ *      a consumer was not keeping up (the channelizer feeder for rf, a
+ *      channel worker for out).
+ *    - work_dropped : the feeder had no free slice slot, i.e. every PFB
+ *      worker was busy and the queue behind them was full (add workers or
+ *      cores). Counted per slice (one RF block yields one slice).
+ *  worker_count is the number of PFB workers at snapshot time (0 when the
+ *  service never ran). */
 typedef struct {
     unsigned long rf_pool_exhausted;
     unsigned long rf_consumer_full;
-    unsigned long sub_pool_exhausted;
-    unsigned long sub_consumer_full;
+    unsigned long work_dropped;
     unsigned long out_pool_exhausted;
     unsigned long out_consumer_full;
-    unsigned int lane_count;
-    unsigned long sub_pool_exhausted_lane[CHANNELIZER_SERVICE_MAX_LANES];
-    unsigned long sub_consumer_full_lane[CHANNELIZER_SERVICE_MAX_LANES];
-    unsigned long out_pool_exhausted_lane[CHANNELIZER_SERVICE_MAX_LANES];
-    unsigned long out_consumer_full_lane[CHANNELIZER_SERVICE_MAX_LANES];
+    unsigned int worker_count;
 } session_drop_breakdown_t;
 
 typedef struct session {
@@ -124,9 +127,10 @@ typedef struct session {
     sample_dispatcher_t *dispatcher;
 
     /**
-     * Channelization service (DDC + PFB lanes, owned dispatchers, worker
-     * threads). Single instance for every mode: 1 MHz grid for BR/EDR and
-     * hybrid sessions (BLE fans out over the same lanes), 2 MHz grid for
+     * Channelization service (one time-sliced PFB, owned output dispatcher,
+     * feeder/worker/committer threads). Single instance for every mode:
+     * 1 MHz grid for BR/EDR and hybrid sessions (BLE fans out over the same
+     * bins), 2 MHz grid for
      * BLE-only sessions (power saver, transparent 1 MHz fallback).
      */
     channelizer_service_t chan_svc;

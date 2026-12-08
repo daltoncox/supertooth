@@ -23,6 +23,11 @@ void sample_block_release(sample_block_t *block)
     __atomic_sub_fetch(&block->refcount, 1u, __ATOMIC_ACQ_REL);
 }
 
+void sample_block_retain(sample_block_t *block)
+{
+    sample_block_acquire(block);
+}
+
 static int sample_block_is_free(const sample_block_t *block)
 {
     if (!block)

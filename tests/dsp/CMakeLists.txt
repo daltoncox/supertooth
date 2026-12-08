@@ -24,12 +24,12 @@ target_link_libraries(test_rssi_tracker
 
 add_test(NAME test_rssi_tracker COMMAND test_rssi_tracker)
 
-add_executable(test_ddc_stage
-    test_ddc_stage.c
+add_executable(test_channelizer_slice
+    test_channelizer_slice.c
 )
 
-target_link_libraries(test_ddc_stage
+target_link_libraries(test_channelizer_slice
     supertooth_core
 )
 
-add_test(NAME test_ddc_stage COMMAND test_ddc_stage)
+add_test(NAME test_channelizer_slice COMMAND test_channelizer_slice)

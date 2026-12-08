@@ -388,6 +388,25 @@ void app_print_exhaustive_usage_line(void)
             "--exhaustive");
 }
 
+void app_print_pfb_threads_usage_line(void)
+{
+    fprintf(stderr, "  %-30s PFB channelizer worker threads (default: auto from sample rate)\n",
+            "--pfb-threads <n>");
+}
+
+int app_parse_pfb_threads(const char *arg, unsigned int *out)
+{
+    char *end = NULL;
+    if (!arg || !out)
+        return -1;
+    unsigned long v = strtoul(arg, &end, 10);
+    if (end == arg || *end != '\0' || v < 1ul ||
+        v > (unsigned long)CHANNELIZER_SERVICE_MAX_WORKERS)
+        return -1;
+    *out = (unsigned int)v;
+    return 0;
+}
+
 void app_print_gain_usage_line(void)
 {
     radio_print_gain_usage();
@@ -458,40 +477,25 @@ void app_print_drop_breakdown(const session_drop_breakdown_t *b)
     if (!b)
         return;
 
-    /* Each stage reports two sub-reasons:
-     *   pool_exhausted : a producer could not allocate a block.
-     *   consumer_full  : a reader's queue was full (a consumer fell behind). */
+    /* Each stage reports where the pipeline fell behind:
+     *   pool exhausted : a producer could not allocate a block.
+     *   consumer full  : a reader's queue was full (a consumer fell behind).
+     *   work dropped   : every PFB worker was busy and the slice queue full. */
     unsigned long total = b->rf_pool_exhausted + b->rf_consumer_full +
-        b->sub_pool_exhausted + b->sub_consumer_full +
-        b->out_pool_exhausted + b->out_consumer_full;
-    printf("  Dropped blocks by stage (total %lu, %u lane%s):\n",
-           total, b->lane_count, b->lane_count == 1u ? "" : "s");
-    printf("    rf (radio -> DDC lanes):\n");
+        b->work_dropped + b->out_pool_exhausted + b->out_consumer_full;
+    printf("  Dropped blocks by stage (total %lu, %u PFB worker%s):\n",
+           total, b->worker_count, b->worker_count == 1u ? "" : "s");
+    printf("    rf (radio -> channelizer feeder):\n");
     printf("        pool exhausted : %lu   (radio could not allocate an RF block)\n",
            b->rf_pool_exhausted);
-    printf("        consumer full  : %lu   (a DDC lane fell behind reading RF)\n",
+    printf("        consumer full  : %lu   (the channelizer feeder fell behind reading RF)\n",
            b->rf_consumer_full);
-    printf("    sub (DDC lane -> PFB lane, intermediate):\n");
-    printf("        pool exhausted : %lu   (a DDC lane could not allocate a sub block)\n",
-           b->sub_pool_exhausted);
-    printf("        consumer full  : %lu   (a PFB lane fell behind reading its sub lane)\n",
-           b->sub_consumer_full);
-    printf("    out (PFB lane -> channel workers):\n");
-    printf("        pool exhausted : %lu   (a PFB lane could not allocate a frame block)\n",
+    printf("    work (feeder -> PFB workers, slice queue):\n");
+    printf("        slices dropped : %lu   (all PFB workers busy; more workers or cores needed)\n",
+           b->work_dropped);
+    printf("    out (PFB workers -> channel workers):\n");
+    printf("        pool exhausted : %lu   (PFB workers could not allocate a frame block)\n",
            b->out_pool_exhausted);
     printf("        consumer full  : %lu   (a channel worker fell behind)\n",
            b->out_consumer_full);
-    if (b->lane_count > 1u)
-    {
-        unsigned int n = b->lane_count;
-        if (n > CHANNELIZER_SERVICE_MAX_LANES)
-            n = CHANNELIZER_SERVICE_MAX_LANES;
-        printf("    per-lane (sub pool / sub full / out pool / out full):\n");
-        for (unsigned int k = 0u; k < n; k++)
-            printf("        lane %u : %lu / %lu / %lu / %lu\n", k,
-                   b->sub_pool_exhausted_lane[k],
-                   b->sub_consumer_full_lane[k],
-                   b->out_pool_exhausted_lane[k],
-                   b->out_consumer_full_lane[k]);
-    }
 }

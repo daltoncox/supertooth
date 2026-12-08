@@ -78,8 +78,8 @@ int channelizer_bank_init(channelizer_bank_t *q,
     q->M2             = M / 2u;
     q->sample_rate_hz = sample_rate_hz;
     q->grid_hz        = grid_hz;
-    /* The caller premixes (see ddc_stage_t): lo_eff is already on the grid
-     * the bins are centred on, so the bank itself never mixes. */
+    /* The caller premixes (see channelizer_slice_t): lo_eff is already on
+     * the grid the bins are centred on, so the bank itself never mixes. */
     q->lo_eff_hz      = lo_eff_hz;
 
     q->pfb = firpfbch2_crcf_create_kaiser(LIQUID_ANALYZER, M, m, as);

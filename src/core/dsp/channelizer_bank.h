@@ -5,8 +5,9 @@
  * This is the DSP half of channelization: a pure `firpfbch2_crcf` analysis
  * filterbank with no threads, no dispatchers, and no service state, so DSP
  * tests drive it directly. The threading half lives in
- * service/channelizer_service.h, whose workers feed blocks through one
- * bank per lane and publish frame-major output; sessions own one service.
+ * service/channelizer_service.h, whose workers feed time slices through
+ * dsp/channelizer_slice.h (one bank per worker) and publish frame-major
+ * output; sessions own one service.
  *
  * Replaces the per-channel `nco_crcf` + `firdecim_crcf` chain with a single
  * `firpfbch2_crcf` analysis filterbank shared by every channel in the capture
@@ -20,9 +21,8 @@
  *                 every bin emerges at exactly 2.000 Msps, which is what
  *                 `cpfskdem(k=2)` already expects.  No trailing resampler.
  *  - Alignment:   the input must already sit on the channel raster: the
- *                 caller (a `ddc_stage_t` premix, including its decim == 1
- *                 premix-only mode) rotates the stream by the LO grid
- *                 residual, so the channel grid lands on bin centres.  The
+ *                 caller (`channelizer_slice_t`) rotates the stream by the
+ *                 LO grid residual, so the channel grid lands on bin centres.  The
  *                 bank itself does no mixing.
  *  - Nyquist bin: because the bank is 2x oversampled, bin M/2 is an ordinary
  *                 complex bin whose +/-grid window wraps circularly.  It is

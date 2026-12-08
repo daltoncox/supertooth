@@ -35,6 +35,10 @@ set(_supertooth_test_targets
     test_exhaustive_replay
     test_rssi_window
     test_rssi_tracker
+    test_channelizer_slice
+    test_channelizer_service
+    test_channelizer_pipeline
+    test_e2e_ble_wideband
 )
 
 # NOTE: tests/repro_liquid_qdetector_overrun.c is intentionally NOT wired into

@@ -188,9 +188,9 @@ static void test_processor_counts(void)
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
         CHECK_U64("hybrid bredr-ref bredr count", bredr_n, 20u);
         CHECK_U64("hybrid bredr-ref ble count", ble_n, 10u);
-        /* Shared topology: single-lane 1 MHz service, one RF reader total,
-         * BLE workers stride the 1 MHz lanes directly. */
-        CHECK_U64("hybrid shared K==1", s.chan_svc.K, 1u);
+        /* Shared topology: one 20-bin 1 MHz bank, one RF reader total,
+         * BLE workers stride the 1 MHz bins directly. */
+        CHECK_U64("hybrid shared M==20", s.chan_svc.M, 20u);
         CHECK_U64("hybrid shared grid 1MHz",
                   s.chan_svc.grid_actual_hz, 1000000u);
         CHECK_U64("hybrid shared single rf reader",
@@ -287,11 +287,12 @@ static void test_processor_counts(void)
               session_tune(NULL, SESSION_REF_BLE, 0u, 2u), -1);
 }
 
-static void test_wideband_lanes(void)
+static void test_wideband_windows(void)
 {
-    /* Lane-split allowlist: even C<=20, else K=ceil(C/20) lanes with
-     * C%K==0 and even C/K<=20, plus 79 ("all": full 0..78 band at 80 Msps,
-     * LO 2441 MHz). 80 as a count is still rejected (band holds 79). */
+    /* Offered-width allowlist (UI policy, unchanged from the lane era): even
+     * C<=20, else C%K==0 with even C/K<=20 for K=ceil(C/20), plus 79
+     * ("all": full 0..78 band at 80 Msps, LO 2441 MHz). 80 as a count is
+     * still rejected (band holds 79). */
     static const unsigned int valid[] = {
         2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u, 18u, 20u,
         24u, 28u, 32u, 36u, 40u, 42u, 48u, 54u, 60u, 64u, 72u,
@@ -312,7 +313,7 @@ static void test_wideband_lanes(void)
     CHECK_U64("bredr C=80 rejected",
               channelizer_service_valid_bredr_count(80u), 0u);
 
-    /* 40ch hybrid on file replay: K=2, M_lane=20, 40 BR/EDR + 20 BLE. */
+    /* 40ch hybrid on file replay: one M=40 bank, 40 BR/EDR + 20 BLE. */
     {
         session_t s;
         memset(&s, 0, sizeof(s));
@@ -321,21 +322,21 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("wideband 40ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("wideband 40ch K", s.chan_svc.K, 2u);
-        CHECK_U64("wideband 40ch M_lane", s.chan_svc.M_lane, 20u);
+        CHECK_U64("wideband 40ch M", s.chan_svc.M, 40u);
+        CHECK_U64("wideband 40ch workers >= 1", s.chan_svc.workers >= 1u, 1u);
         CHECK_U64("wideband 40ch bredr count", bredr_n, 40u);
         CHECK_U64("wideband 40ch ble count", ble_n, 20u);
-        CHECK_U64("wideband 40ch rf readers", s.dispatcher->reader_count, 2u);
+        CHECK_U64("wideband 40ch rf readers", s.dispatcher->reader_count, 1u);
         for (size_t i = 0u; i < bredr_n; i++)
         {
-            if (s.bredr_channels[i].reader.view_M != 20u ||
+            if (s.bredr_channels[i].reader.view_M != 40u ||
                 s.bredr_channels[i].reader.view_decimation != 20u)
             {
                 printf("FAIL wideband 40ch bredr[%zu] M/decim\n", i);
                 g_failures++;
                 break;
             }
-            if (s.bredr_channels[i].reader.view_bin >= 20u)
+            if (s.bredr_channels[i].reader.view_bin >= 40u)
             {
                 printf("FAIL wideband 40ch bredr[%zu] bin range\n", i);
                 g_failures++;
@@ -345,7 +346,7 @@ static void test_wideband_lanes(void)
         session_destroy(&s);
     }
 
-    /* 72ch hybrid on file replay: K=4, M_lane=18. */
+    /* 72ch hybrid on file replay: one M=72 bank. */
     {
         session_t s;
         memset(&s, 0, sizeof(s));
@@ -354,13 +355,12 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("wideband 72ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("wideband 72ch K", s.chan_svc.K, 4u);
-        CHECK_U64("wideband 72ch M_lane", s.chan_svc.M_lane, 18u);
+        CHECK_U64("wideband 72ch M", s.chan_svc.M, 72u);
         CHECK_U64("wideband 72ch bredr count", bredr_n, 72u);
         session_destroy(&s);
     }
 
-    /* "all" hybrid on file replay: 80 Msps, K=4, M_lane=20, LO 2441 MHz
+    /* "all" hybrid on file replay: 80 Msps, one M=80 bank, LO 2441 MHz
      * (whole MHz: no half-channel premix), 79 BR/EDR + 40 BLE. */
     {
         session_t s;
@@ -372,18 +372,16 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("all 79ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("all 79ch K", s.chan_svc.K, 4u);
-        CHECK_U64("all 79ch M_lane", s.chan_svc.M_lane, 20u);
+        CHECK_U64("all 79ch M", s.chan_svc.M, 80u);
+        CHECK_U64("all 79ch rf readers", s.dispatcher->reader_count, 1u);
         CHECK_U64("all 79ch grid", s.chan_svc.grid_actual_hz, 1000000u);
         CHECK_U64("all 79ch bredr count", bredr_n, 79u);
         CHECK_U64("all 79ch ble count", ble_n, 40u);
         CHECK_U64("all 79ch lo_eff == lo", s.chan_svc.lo_eff_hz,
                   s.lo_frequency_hz);
-        for (unsigned int k = 0u; k < s.chan_svc.K; k++)
-            CHECK_U64("all 79ch ddc shift whole-MHz",
-                      (uint64_t)((s.chan_svc.ddc[k].shift_hz % 1000000) +
-                                 1000000),
-                      1000000u);
+        for (unsigned int k = 0u; k < s.chan_svc.workers; k++)
+            CHECK_U64("all 79ch no premix",
+                      s.chan_svc.slice_dsp[k].shift_hz, 0u);
         session_destroy(&s);
     }
 
@@ -488,7 +486,7 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("ble wideband 40ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("ble wideband 40ch K", s.chan_svc.K, 4u);
+        CHECK_U64("ble wideband 40ch M", s.chan_svc.M, 40u);
         CHECK_U64("ble wideband 40ch grid 2MHz",
                   s.chan_svc.grid_actual_hz, 2000000u);
         CHECK_U64("ble wideband 40ch count", ble_n, 40u);
@@ -747,7 +745,7 @@ int main(void)
 {
     test_tune_layout();
     test_processor_counts();
-    test_wideband_lanes();
+    test_wideband_windows();
     test_validate_layout();
     test_rf_mapping();
 

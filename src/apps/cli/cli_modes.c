@@ -902,6 +902,7 @@ static void ble_print_usage(const char *argv0)
     app_print_gain_usage_line();
     app_print_debug_usage_line();
     app_print_exhaustive_usage_line();
+    app_print_pfb_threads_usage_line();
     fprintf(stderr, "\nLE Options:\n");
     app_print_enforce_crc_usage_line();
     app_print_other_usage_lines();
@@ -920,6 +921,7 @@ int ble_main(int argc, char *argv[])
         {"debug", no_argument, NULL, APP_OPT_DEBUG},
         {"enforce-crc", required_argument, NULL, APP_OPT_ENFORCE_CRC},
         {"exhaustive", no_argument, NULL, APP_OPT_EXHAUSTIVE},
+        {"pfb-threads", required_argument, NULL, APP_OPT_PFB_THREADS},
         {"help", no_argument, NULL, 'h'},
         {0, 0, 0, 0}
     };
@@ -927,6 +929,7 @@ int ble_main(int argc, char *argv[])
     int list_devices = 0;
     const char *device_spec = NULL;
     int exhaustive = 0;
+    unsigned int pfb_threads = 0u;
     app_device_spec_t spec_parsed = { .type = RADIO_DEVICE_HACKRF, .id = NULL };
     int device_selected = 0;
     const char *gain_raw = NULL;
@@ -1000,6 +1003,15 @@ int ble_main(int argc, char *argv[])
             break;
         case APP_OPT_EXHAUSTIVE:
             exhaustive = 1;
+            break;
+        case APP_OPT_PFB_THREADS:
+            if (app_parse_pfb_threads(optarg, &pfb_threads) != 0)
+            {
+                fprintf(stderr, "Invalid --pfb-threads value: %s (expected 1-%u)\n",
+                        optarg, (unsigned)CHANNELIZER_SERVICE_MAX_WORKERS);
+                ble_print_usage(argv[0]);
+                return EXIT_FAILURE;
+            }
             break;
         case APP_OPT_ENFORCE_CRC:
             if (parse_enforce_crc_value(optarg, &g_enforce_crc) != 0)
@@ -1155,6 +1167,7 @@ int ble_main(int argc, char *argv[])
     config.debug = g_debug;
     config.gain = gain_spec;
     config.file_exhaustive = exhaustive;
+    config.pfb_workers = pfb_threads;
 
     if (session_init(&ble_session, &config) != 0)
     {
@@ -1300,6 +1313,7 @@ static void bredr_print_usage(const char *argv0)
     app_print_gain_usage_line();
     app_print_debug_usage_line();
     app_print_exhaustive_usage_line();
+    app_print_pfb_threads_usage_line();
     fprintf(stderr, "\nBREDR Options:\n");
     fprintf(stderr, "  %-30s Only track/report this LAP (e.g. 0x1FC475)\n", "-l, --lap LAP");
     app_print_ac_errors_usage_line();
@@ -1334,6 +1348,7 @@ int bredr_main(int argc, char *argv[])
         {"gain",           required_argument, NULL, 'g'},
         {"ac-errors",      required_argument, NULL, APP_OPT_AC_ERRORS},
         {"exhaustive",     no_argument,       NULL, APP_OPT_EXHAUSTIVE},
+        {"pfb-threads", required_argument, NULL, APP_OPT_PFB_THREADS},
         {"version",        no_argument,       NULL, 'V'},
         {"debug",          no_argument,       NULL, APP_OPT_DEBUG},
         {"help",           no_argument,       NULL, 'h'},
@@ -1343,6 +1358,7 @@ int bredr_main(int argc, char *argv[])
     int list_devices = 0;
     const char *device_spec = NULL;
     int exhaustive = 0;
+    unsigned int pfb_threads = 0u;
     app_device_spec_t spec_parsed = { .type = RADIO_DEVICE_HACKRF, .id = NULL };
     int device_selected = 0;
     const char *gain_raw = NULL;
@@ -1422,6 +1438,15 @@ int bredr_main(int argc, char *argv[])
                 break;
             case APP_OPT_EXHAUSTIVE:
                 exhaustive = 1;
+                break;
+            case APP_OPT_PFB_THREADS:
+                if (app_parse_pfb_threads(optarg, &pfb_threads) != 0)
+                {
+                    fprintf(stderr, "Invalid --pfb-threads value: %s (expected 1-%u)\n",
+                            optarg, (unsigned)CHANNELIZER_SERVICE_MAX_WORKERS);
+                    bredr_print_usage(argv[0]);
+                    return EXIT_FAILURE;
+                }
                 break;
             case APP_OPT_AC_ERRORS:
                 if (parse_ac_errors_value(optarg, &g_ac_errors) != 0)
@@ -1512,6 +1537,7 @@ int bredr_main(int argc, char *argv[])
     config.debug = g_debug;
     config.gain = gain_spec;
     config.file_exhaustive = exhaustive;
+    config.pfb_workers = pfb_threads;
     g_session = (session_t *)calloc(1, sizeof(*g_session));
     if (!g_session)
         return EXIT_FAILURE;
@@ -1617,6 +1643,7 @@ static void hybrid_print_usage(const char *argv0)
     app_print_gain_usage_line();
     app_print_debug_usage_line();
     app_print_exhaustive_usage_line();
+    app_print_pfb_threads_usage_line();
     fprintf(stderr, "\nBREDR Options:\n");
     app_print_ac_errors_usage_line();
     fprintf(stderr, "\nLE Options:\n");
@@ -1654,6 +1681,7 @@ int hybrid_main(int argc, char *argv[])
         {"gain", required_argument, NULL, 'g'},
         {"ac-errors", required_argument, NULL, APP_OPT_AC_ERRORS},
         {"exhaustive", no_argument, NULL, APP_OPT_EXHAUSTIVE},
+        {"pfb-threads", required_argument, NULL, APP_OPT_PFB_THREADS},
         {"version", no_argument, NULL, 'V'},
         {"debug", no_argument, NULL, APP_OPT_DEBUG},
         {"enforce-crc", required_argument, NULL, APP_OPT_ENFORCE_CRC},
@@ -1664,6 +1692,7 @@ int hybrid_main(int argc, char *argv[])
     int list_devices = 0;
     const char *device_spec = NULL;
     int exhaustive = 0;
+    unsigned int pfb_threads = 0u;
     app_device_spec_t spec_parsed = { .type = RADIO_DEVICE_HACKRF, .id = NULL };
     int device_selected = 0;
     const char *gain_raw = NULL;
@@ -1738,6 +1767,15 @@ int hybrid_main(int argc, char *argv[])
             break;
         case APP_OPT_EXHAUSTIVE:
             exhaustive = 1;
+            break;
+        case APP_OPT_PFB_THREADS:
+            if (app_parse_pfb_threads(optarg, &pfb_threads) != 0)
+            {
+                fprintf(stderr, "Invalid --pfb-threads value: %s (expected 1-%u)\n",
+                        optarg, (unsigned)CHANNELIZER_SERVICE_MAX_WORKERS);
+                hybrid_print_usage(argv[0]);
+                return EXIT_FAILURE;
+            }
             break;
         case APP_OPT_ENFORCE_CRC:
             if (parse_enforce_crc_value(optarg, &g_enforce_crc) != 0)
@@ -1838,6 +1876,7 @@ int hybrid_main(int argc, char *argv[])
     config.debug = g_debug;
     config.gain = gain_spec;
     config.file_exhaustive = exhaustive;
+    config.pfb_workers = pfb_threads;
     g_session = (session_t *)calloc(1, sizeof(*g_session));
     if (!g_session)
         return EXIT_FAILURE;

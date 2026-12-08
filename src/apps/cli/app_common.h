@@ -30,6 +30,7 @@ enum
     APP_OPT_AC_ERRORS,
     APP_OPT_EXHAUSTIVE,
     APP_OPT_GAIN,
+    APP_OPT_PFB_THREADS,
 };
 
 /* Parsed "<type>:<id>" device spec, e.g. "hackrf:b25062dc22113a0b".
@@ -110,6 +111,15 @@ void app_print_device_usage_line(void);
  */
 void app_print_exhaustive_usage_line(void);
 
+/** Usage line for --pfb-threads. */
+void app_print_pfb_threads_usage_line(void);
+
+/**
+ * Parse a --pfb-threads value (1..CHANNELIZER_SERVICE_MAX_WORKERS).
+ * @return 0 on success (@p out written), -1 on a bad value.
+ */
+int app_parse_pfb_threads(const char *arg, unsigned int *out);
+
 /**
  * Print the `-V/--version` usage line for `print_usage` blocks.
  */
@@ -171,10 +181,10 @@ int app_resolve_gain_spec(const char *argv0, radio_device_type_t type,
 
 /**
  * Print a per-stage breakdown of dropped blocks from a session summary
- * (see session_dropped_blocks_breakdown). Each stage (rf / sub / out)
+ * (see session_dropped_blocks_breakdown). Each stage (rf / work / out)
  * reports producer-side (pool exhausted) vs consumer-side (reader queue
- * full) drops, plus per-lane detail when K > 1, so the user can see WHERE
- * in the pipeline blocks were lost.
+ * full) drops, plus dropped slices at the PFB work queue, so the user can
+ * see WHERE in the pipeline blocks were lost.
  */
 void app_print_drop_breakdown(const session_drop_breakdown_t *b);
 

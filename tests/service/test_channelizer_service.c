@@ -1,12 +1,13 @@
-/* Channelizer-service lane tests (no RF hardware required).
+/* Channelizer-service planning + init tests (no RF hardware required).
  *
  * Verifies the static planner plus service init without starting threads:
- *  - plan() yields the documented K/M_lane for every supported count and
- *    rejects the gaps (22, 26, 30, 44, ...);
- *  - snap() floors to the nearest supported count;
- *  - init() builds partitioned output dispatchers with sane descriptors
- *    (bin range, decimation, dispatcher ownership) for K=1 and K=4;
+ *  - plan() maps (rate, grid) to the bin count and rejects unusable rates;
+ *  - the UI-offered window widths (valid/snap) are unchanged;
+ *  - worker-count selection;
+ *  - init() builds one output dispatcher with sane descriptors (bin range,
+ *    decimation, uniqueness) for narrowband and the 80 Msps "all" window;
  *  - the 2 MHz -> 1 MHz fallback triggers on odd bin counts.
+ * The threaded data path is covered by test_channelizer_pipeline.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,63 +37,60 @@ static int g_failures = 0;
 
 static void test_plan(void)
 {
-    unsigned int K = 0u, M = 0u;
+    unsigned int M = 0u;
 
+    /* The planner is rate/grid -> bin count; any whole-MHz rate up to the
+     * radio ceiling with an even bin count works (no lane splits). */
     CHECK_U64("plan 20M/1M", channelizer_service_plan(20000000u, 1000000u,
-                                                      &K, &M),
-              0);
-    CHECK_U64("plan 20M K", K, 1u);
+                                                      &M), 0);
     CHECK_U64("plan 20M M", M, 20u);
-
-    CHECK_U64("plan 40M/1M", channelizer_service_plan(40000000u, 1000000u,
-                                                      &K, &M),
-              0);
-    CHECK_U64("plan 40M K", K, 2u);
-    CHECK_U64("plan 40M M", M, 20u);
-
+    CHECK_U64("plan 80M/1M", channelizer_service_plan(80000000u, 1000000u,
+                                                      &M), 0);
+    CHECK_U64("plan 80M M", M, 80u);
     CHECK_U64("plan 72M/1M", channelizer_service_plan(72000000u, 1000000u,
-                                                      &K, &M),
-              0);
-    CHECK_U64("plan 72M K", K, 4u);
-    CHECK_U64("plan 72M M", M, 18u);
+                                                      &M), 0);
+    CHECK_U64("plan 72M M", M, 72u);
+    CHECK_U64("plan 22M/1M", channelizer_service_plan(22000000u, 1000000u,
+                                                      &M), 0);
+    CHECK_U64("plan 22M M", M, 22u);
+    CHECK_U64("plan 80M/2M", channelizer_service_plan(80000000u, 2000000u,
+                                                      &M), 0);
+    CHECK_U64("plan 80M/2M M", M, 40u);
 
-    CHECK_U64("plan 42M/1M", channelizer_service_plan(42000000u, 1000000u,
-                                                      &K, &M),
-              0);
-    CHECK_U64("plan 42M K", K, 3u);
-    CHECK_U64("plan 42M M", M, 14u);
-
-    CHECK_U64("plan 22M rejected",
-              channelizer_service_plan(22000000u, 1000000u, NULL, NULL),
-              -1);
-    CHECK_U64("plan 26M rejected",
-              channelizer_service_plan(26000000u, 1000000u, NULL, NULL),
-              -1);
-    CHECK_U64("plan 78M rejected",
-              channelizer_service_plan(78000000u, 1000000u, NULL, NULL),
-              -1);
+    CHECK_U64("plan 21M odd rejected",
+              channelizer_service_plan(21000000u, 1000000u, NULL),
+              (uint64_t)-1);
+    CHECK_U64("plan 82M above ceiling rejected",
+              channelizer_service_plan(82000000u, 1000000u, NULL),
+              (uint64_t)-1);
     CHECK_U64("plan 100M rejected",
-              channelizer_service_plan(100000000u, 1000000u, NULL, NULL),
-              -1);
-
-    /* 2 MHz grid: 20 Msps -> M=10 even. */
-    CHECK_U64("plan 20M/2M", channelizer_service_plan(20000000u, 2000000u,
-                                                      &K, &M),
-              0);
-    CHECK_U64("plan 20M/2M M", M, 10u);
+              channelizer_service_plan(100000000u, 1000000u, NULL),
+              (uint64_t)-1);
+    CHECK_U64("plan fractional MHz rejected",
+              channelizer_service_plan(20500000u, 1000000u, NULL),
+              (uint64_t)-1);
+    CHECK_U64("plan bad grid rejected",
+              channelizer_service_plan(20000000u, 500000u, NULL),
+              (uint64_t)-1);
     /* 10 Msps at 2 MHz -> M=5 odd -> rejected (service falls back). */
     CHECK_U64("plan 10M/2M rejected",
-              channelizer_service_plan(10000000u, 2000000u, NULL, NULL),
-              -1);
+              channelizer_service_plan(10000000u, 2000000u, NULL),
+              (uint64_t)-1);
     CHECK_TRUE("10M/2M valid via fallback",
                channelizer_service_valid_sample_rate(10000000u, 2000000u));
 
+    /* The UI-offered window widths are unchanged: gaps stay gaps. */
+    CHECK_U64("valid 22 (gap)", channelizer_service_valid_bredr_count(22u), 0u);
+    CHECK_U64("valid 72", channelizer_service_valid_bredr_count(72u), 1u);
+    CHECK_U64("valid 40", channelizer_service_valid_bredr_count(40u), 1u);
+    CHECK_U64("rate 22M not offered",
+              channelizer_service_valid_sample_rate(22000000u, 1000000u), 0u);
     CHECK_U64("snap 22 -> 20", channelizer_service_snap_bredr_count(22u),
               20u);
     CHECK_U64("snap 78 -> 72", channelizer_service_snap_bredr_count(78u),
               72u);
     /* 79 ("all") is the full-band sentinel at 80 Msps: requests >= 79 snap
-     * to it rather than flooring to the even lane-split table. */
+     * to it rather than flooring to the even table. */
     CHECK_U64("valid 79 (all)", channelizer_service_valid_bredr_count(79u),
               1u);
     CHECK_U64("snap 79 -> 79", channelizer_service_snap_bredr_count(79u),
@@ -101,6 +99,24 @@ static void test_plan(void)
               79u);
     CHECK_U64("snap 20 -> 20", channelizer_service_snap_bredr_count(20u),
               20u);
+}
+
+static void test_worker_count(void)
+{
+    /* Explicit request wins (clamped to the maximum). */
+    CHECK_U64("workers explicit 3",
+              channelizer_service_worker_count_for(80000000u, 3u), 3u);
+    CHECK_U64("workers clamp max",
+              channelizer_service_worker_count_for(
+                  80000000u, CHANNELIZER_SERVICE_MAX_WORKERS + 5u),
+              CHANNELIZER_SERVICE_MAX_WORKERS);
+    /* Auto: never zero, never above the maximum, scales with rate. */
+    unsigned int lo = channelizer_service_worker_count_for(4000000u, 0u);
+    unsigned int hi = channelizer_service_worker_count_for(80000000u, 0u);
+    CHECK_U64("workers auto low rate", lo, 1u);
+    CHECK_TRUE("workers auto high rate in range",
+               hi >= 1u && hi <= CHANNELIZER_SERVICE_MAX_WORKERS);
+    CHECK_TRUE("workers auto monotonic", hi >= lo);
 }
 
 static sample_dispatcher_t *make_rf(void)
@@ -143,9 +159,9 @@ static void check_readers(channelizer_service_t *s, const char *tag)
             g_failures++;
             break;
         }
-        if (r.view_bin >= r.view_M || r.view_M != s->M_lane ||
+        if (r.view_bin >= r.view_M || r.view_M != s->M ||
             r.view_stride != 1u ||
-            r.view_decimation != s->D * s->M2_lane ||
+            r.view_decimation != s->M2 ||
             r.view_center_hz != center ||
             r.view_rate_hz != CHANNELIZER_BANK_OUTPUT_RATE_HZ)
         {
@@ -156,8 +172,11 @@ static void check_readers(channelizer_service_t *s, const char *tag)
         }
         sample_reader_destroy(&r);
     }
-    /* Lane outputs exist for the partitioned dispatchers. */
-    CHECK_TRUE(tag, channelizer_service_dispatcher_at(s, s->K) != NULL);
+    /* One owned output dispatcher, shared by every channel reader. */
+    CHECK_U64(tag, channelizer_service_dispatcher_count(s), 1u);
+    CHECK_TRUE(tag, channelizer_service_dispatcher_at(s, 0u) ==
+                        channelizer_service_out(s));
+    CHECK_TRUE(tag, channelizer_service_out(s) != NULL);
 }
 
 static void test_init_narrowband(void)
@@ -176,18 +195,18 @@ static void test_init_narrowband(void)
     cfg.grid_hz        = 1000000u;
     CHECK_TRUE("narrowband init",
                channelizer_service_init(&s, rf, &cfg) == 0);
-    CHECK_U64("narrowband K", s.K, 1u);
-    CHECK_U64("narrowband D", s.D, 1u);
+    CHECK_U64("narrowband M", s.M, 20u);
+    CHECK_U64("narrowband M2", s.M2, 10u);
+    CHECK_TRUE("narrowband workers", s.workers >= 1u);
     CHECK_U64("narrowband dispatchers",
-              channelizer_service_dispatcher_count(&s), 2u);
+              channelizer_service_dispatcher_count(&s), 1u);
     CHECK_U64("narrowband bredr", s.bredr_count, 20u);
     CHECK_U64("narrowband ble", s.ble_count, 10u);
-    /* Premix-only first stage: decim 1, shift is the grid residual, no FIR. */
-    CHECK_U64("narrowband ddc decim", s.ddc[0].decim, 1u);
-    CHECK_U64("narrowband ddc rate", s.ddc[0].sample_rate_out, 20000000u);
-    CHECK_TRUE("narrowband ddc no fir", s.ddc[0].decim_fir == NULL);
-    CHECK_U64("narrowband ddc shift",
-              (uint64_t)(s.ddc[0].shift_hz + 1000000),
+    /* LO on a half-MHz boundary: the bank is centred on the aligned LO and
+     * the slice workers carry the residual premix. */
+    CHECK_U64("narrowband lo_eff", s.lo_eff_hz, 2412000000u);
+    CHECK_U64("narrowband premix shift",
+              (uint64_t)(s.slice_dsp[0].shift_hz + 1000000),
               (uint64_t)((int32_t)2412000000u - (int32_t)2411500000u +
                          1000000));
     CHECK_U64("narrowband rf readers", rf->reader_count, 1u);
@@ -215,20 +234,28 @@ static void test_init_wideband(void)
     cfg.grid_hz = 1000000u;
     CHECK_TRUE("wideband init",
                channelizer_service_init(&s, rf, &cfg) == 0);
-    CHECK_U64("wideband K", s.K, 4u);
-    CHECK_U64("wideband M_lane", s.M_lane, 20u);
-    CHECK_U64("wideband D", s.D, 4u);
+    CHECK_U64("wideband M", s.M, 80u);
+    CHECK_U64("wideband M2", s.M2, 40u);
     CHECK_U64("wideband dispatchers",
-              channelizer_service_dispatcher_count(&s), 8u);
+              channelizer_service_dispatcher_count(&s), 1u);
     CHECK_U64("wideband bredr (all 79)", s.bredr_count, 79u);
     CHECK_U64("wideband ble (all 40)", s.ble_count, 40u);
-    /* No half-channel mix: LO already grid-aligned, every DDC shift is a
-     * whole-MHz lane offset. */
+    /* LO already grid-aligned: no premix on any worker. */
     CHECK_U64("wideband lo_eff == lo", s.lo_eff_hz, 2441000000u);
-    for (unsigned int k = 0u; k < s.K; k++)
-        CHECK_U64("wideband ddc shift whole-MHz",
-                  (uint64_t)((s.ddc[k].shift_hz % 1000000) + 1000000),
-                  1000000u);
+    for (unsigned int k = 0u; k < s.workers; k++)
+        CHECK_U64("wideband no premix", s.slice_dsp[k].shift_hz, 0u);
+    /* Every channel maps to a distinct bin of the single bank. */
+    {
+        unsigned char seen[80] = {0};
+        for (size_t i = 0u; i < s.bredr_count; i++)
+        {
+            CHECK_TRUE("wideband bin range", s.bredr_desc[i].bin < 80u);
+            CHECK_TRUE("wideband bin unique", !seen[s.bredr_desc[i].bin]);
+            seen[s.bredr_desc[i].bin] = 1u;
+            CHECK_U64("wideband bredr decim", s.bredr_desc[i].input_decimation,
+                      40u);
+        }
+    }
     check_readers(&s, "wideband");
     channelizer_service_destroy(&s);
     sample_dispatcher_destroy(rf);
@@ -260,15 +287,16 @@ static void test_init_fallback(void)
 int main(void)
 {
     test_plan();
+    test_worker_count();
     test_init_narrowband();
     test_init_wideband();
     test_init_fallback();
 
     if (g_failures)
     {
-        printf("test_channelizer_service_lanes: %d FAILURES\n", g_failures);
+        printf("test_channelizer_service: %d FAILURES\n", g_failures);
         return 1;
     }
-    printf("test_channelizer_service_lanes: OK\n");
+    printf("test_channelizer_service: OK\n");
     return 0;
 }

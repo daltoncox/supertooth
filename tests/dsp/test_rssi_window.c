@@ -23,7 +23,7 @@
 #include <stdlib.h>
 
 #include "channelizer_bank.h"
-#include "ddc_stage.h"
+#include "channelizer_slice.h"
 #include "rssi_measurements.h"
 
 static int g_failures = 0;
@@ -155,6 +155,30 @@ static double bin_power(channelizer_bank_t *q, const float complex *in,
     return cnt ? acc / (double)cnt : 0.0;
 }
 
+/* Same measurement through the production slice path (premix + bank). */
+static double slice_bin_power(channelizer_slice_t *q, const float complex *in,
+                              size_t n, unsigned int bin)
+{
+    unsigned int frames = (unsigned int)(n / q->bank.M2);
+    float complex *out = malloc((size_t)frames * q->bank.M *
+                                sizeof(float complex));
+    if (!out)
+        return 0.0;
+
+    channelizer_slice_execute(q, NULL, 0u, in, n, 0ull, 0u, frames, out);
+
+    double acc = 0.0;
+    unsigned int cnt = 0u;
+    for (unsigned int f = 64u; f < frames; f++) /* skip the filter transient */
+    {
+        float complex v = out[(size_t)f * q->bank.M + bin];
+        acc += crealf(v) * crealf(v) + cimagf(v) * cimagf(v);
+        cnt++;
+    }
+    free(out);
+    return cnt ? acc / (double)cnt : 0.0;
+}
+
 static void test_bank_gain_uniformity(void)
 {
     const size_t n = 40000u;
@@ -167,48 +191,31 @@ static void test_bank_gain_uniformity(void)
     }
 
     /* Production BR/EDR tuning: 20 channels, LO on a half-MHz boundary so
-     * the premix stage is active. Mirrors the service chain: DDC (premix,
-     * decim == 1) feeds an NCO-free bank centred on the aligned LO. */
+     * the grid-residual premix is active. Mirrors the service: the slice
+     * processor premixes onto the raster and runs the NCO-free bank. */
     uint32_t lo_hz = 2411500000u;
-    uint32_t lo_eff_hz = channelizer_bank_grid_align(
-        lo_hz, CHANNELIZER_BANK_GRID_BR_EDR_HZ);
-    ddc_stage_t premix;
-    CHECK(ddc_stage_init(&premix, 20000000u, lo_hz, lo_eff_hz, 1u,
-                         CHANNELIZER_BANK_DEFAULT_M,
-                         CHANNELIZER_BANK_DEFAULT_AS) == 0,
-          "premix init failed%s", "");
-    channelizer_bank_t q;
-    CHECK(channelizer_bank_init(&q, 20000000u, lo_eff_hz,
-                                CHANNELIZER_BANK_GRID_BR_EDR_HZ,
-                                CHANNELIZER_BANK_DEFAULT_M,
-                                CHANNELIZER_BANK_DEFAULT_AS) == 0,
-          "channelizer_bank_init failed%s", "");
-
-    float complex *rot = malloc(n * sizeof(float complex));
-    if (!rot)
-    {
-        printf("FAIL out of memory\n");
-        g_failures++;
-        free(in);
-        return;
-    }
+    channelizer_slice_t q;
+    CHECK(channelizer_slice_init(&q, 20000000u, lo_hz,
+                                 CHANNELIZER_BANK_GRID_BR_EDR_HZ,
+                                 CHANNELIZER_BANK_DEFAULT_M,
+                                 CHANNELIZER_BANK_DEFAULT_AS) == 0,
+          "channelizer_slice_init failed%s", "");
+    CHECK(q.shift_hz != 0, "premix inactive (shift %d)", (int)q.shift_hz);
 
     double lo = 1e300, hi = -1e300;
     unsigned int mapped = 0u;
     for (unsigned int c = 0u; c < 79u; c++)
     {
         uint32_t center = 2402000000u + c * 1000000u;
-        int bin = channelizer_bank_bin_for_center(q.M, q.lo_eff_hz, center,
+        int bin = channelizer_bank_bin_for_center(q.bank.M, q.bank.lo_eff_hz,
+                                                  center,
                                                   CHANNELIZER_BANK_GRID_BR_EDR_HZ);
         if (bin < 0)
             continue;
 
         make_tone(in, n, (double)center - (double)lo_hz, 20000000.0);
-        ddc_stage_reset(&premix);
-        unsigned int n_out = 0u;
-        ddc_stage_execute(&premix, in, n, 0ull, rot, &n_out, NULL);
-        double db = 10.0 * log10(bin_power(&q, rot, n_out,
-                                           (unsigned int)bin) + 1e-300);
+        double db = 10.0 * log10(slice_bin_power(&q, in, n,
+                                                 (unsigned int)bin) + 1e-300);
         if (db < lo) lo = db;
         if (db > hi) hi = db;
         mapped++;
@@ -216,9 +223,53 @@ static void test_bank_gain_uniformity(void)
     CHECK(mapped == 20u, "mapped %u channels, expected 20", mapped);
     CHECK(hi - lo < 0.25, "per-bin gain spread %.4f dB (expected < 0.25)",
           hi - lo);
-    free(rot);
-    ddc_stage_destroy(&premix);
-    channelizer_bank_destroy(&q);
+    double ref_db = lo;
+    channelizer_slice_destroy(&q);
+
+    /* Wideband "all" window: one M=80 bank at 80 Msps replaces the old four
+     * 20-bin lanes. Every one of the 79 BR/EDR channels must read the same
+     * level, and that level must match the 20-channel window so RSSI stays
+     * comparable across window widths. */
+    {
+        const size_t nw = 80000u;
+        float complex *win = malloc(nw * sizeof(float complex));
+        channelizer_slice_t w;
+        CHECK(win != NULL, "out of memory%s", "");
+        CHECK(win && channelizer_slice_init(&w, 80000000u, 2441000000u,
+                                            CHANNELIZER_BANK_GRID_BR_EDR_HZ,
+                                            CHANNELIZER_BANK_DEFAULT_M,
+                                            CHANNELIZER_BANK_DEFAULT_AS) == 0,
+              "wideband slice init failed%s", "");
+        if (win)
+        {
+            double wlo = 1e300, whi = -1e300;
+            unsigned int wmapped = 0u;
+            for (unsigned int c = 0u; c < 79u; c++)
+            {
+                uint32_t center = 2402000000u + c * 1000000u;
+                int bin = channelizer_bank_bin_for_center(
+                    w.bank.M, w.bank.lo_eff_hz, center,
+                    CHANNELIZER_BANK_GRID_BR_EDR_HZ);
+                if (bin < 0)
+                    continue;
+                make_tone(win, nw, (double)center - 2441000000.0, 80000000.0);
+                double db = 10.0 * log10(slice_bin_power(
+                    &w, win, nw, (unsigned int)bin) + 1e-300);
+                if (db < wlo) wlo = db;
+                if (db > whi) whi = db;
+                wmapped++;
+            }
+            CHECK(wmapped == 79u, "wideband mapped %u channels, expected 79",
+                  wmapped);
+            CHECK(whi - wlo < 0.25,
+                  "wideband per-bin gain spread %.4f dB (expected < 0.25)",
+                  whi - wlo);
+            CHECK(fabs(wlo - ref_db) < 0.25,
+                  "wideband level %.4f dB vs 20-ch %.4f dB", wlo, ref_db);
+            channelizer_slice_destroy(&w);
+        }
+        free(win);
+    }
 
     /* The bank normalises to unity for any bin count, so the fixed dBr offset
      * in CHANNELIZER_BANK_RSSI_CAL_DB keeps RSSI span-independent. */

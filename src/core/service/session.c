@@ -40,7 +40,7 @@ static void free_dispatcher(sample_dispatcher_t **dispatcher)
 
 /* A missing dispatcher is idle by definition. Service dispatchers are
  * never NULL once the service is up, but the helper keeps drain checks
- * total (e.g. pre-init service with K == 0). */
+ * total (e.g. a pre-init service). */
 static int dispatcher_idle_or_absent(const sample_dispatcher_t *dispatcher)
 {
     return !dispatcher || sample_dispatcher_all_free(dispatcher);
@@ -49,7 +49,7 @@ static int dispatcher_idle_or_absent(const sample_dispatcher_t *dispatcher)
 /* Every service-owned dispatcher is idle (quiescence probe for drain). */
 static int service_idle_or_absent(const channelizer_service_t *svc)
 {
-    if (!svc || svc->K == 0u)
+    if (!svc || svc->M == 0u)
         return 1;
     size_t n = channelizer_service_dispatcher_count(svc);
     for (size_t i = 0u; i < n; i++)
@@ -362,7 +362,7 @@ static int session_create_channels(session_t *session)
      * per BLE channel, stride 2); the service transparently falls back to
      * 1 MHz when 2 MHz would yield an odd bin count. Hybrid and BR/EDR
      * sessions share a single 1 MHz service (BLE fans out over the same
-     * lanes with stride 1). */
+     * bins with stride 1). */
     int ble_only = session->ble_enabled && !session->bredr_enabled;
     uint32_t grid = ble_only ? CHANNELIZER_BANK_GRID_BLE_HZ
                              : CHANNELIZER_BANK_GRID_BR_EDR_HZ;
@@ -373,6 +373,7 @@ static int session_create_channels(session_t *session)
     svc_cfg.lo_hz          = session->lo_frequency_hz;
     svc_cfg.grid_hz        = grid;
     svc_cfg.debug          = debug;
+    svc_cfg.workers        = session->config.pfb_workers;
     svc_cfg.exhaustive     = session->config.file_exhaustive;
     svc_cfg.shutdown       = &session->shutdown_requested;
 
@@ -472,10 +473,11 @@ static int session_create_channels(session_t *session)
     if (debug)
     {
         fprintf(stderr,
-                "[session] lo=%u Hz rate=%u Hz K=%u grid=%u : "
+                "[session] lo=%u Hz rate=%u Hz M=%u workers=%u grid=%u : "
                 "%zu BLE + %zu BR/EDR processors\n",
                 session->lo_frequency_hz, session->sample_rate_hz,
-                session->chan_svc.K, session->chan_svc.grid_actual_hz,
+                session->chan_svc.M, session->chan_svc.workers,
+                session->chan_svc.grid_actual_hz,
                 session->ble_channel_count, session->bredr_channel_count);
     }
     return 0;
@@ -746,64 +748,30 @@ static void dispatcher_accumulate(const sample_dispatcher_t *d,
         *consumer_full += d->readers[i]->dropped_blocks;
 }
 
-/* Add one service dispatcher's drops to a running total. Covers every owned
- * dispatcher: K intermediate (DDC -> PFB) + K partitioned output
- * (PFB -> channel workers). */
+/* Add the service's drops to a running total: the output dispatcher
+ * (PFB workers -> channel workers) plus slices the work queue refused. */
 static void service_accumulate_total(const channelizer_service_t *svc,
                                      unsigned long *total)
 {
-    unsigned int k, n;
     if (!svc || !total)
         return;
-    n = channelizer_service_lane_count(svc);
-    for (k = 0u; k < n; k++)
-    {
-        sample_dispatcher_t *sub = channelizer_service_sub_at(svc, k);
-        sample_dispatcher_t *out = channelizer_service_out_at(svc, k);
-        if (sub)
-            *total += sample_dispatcher_total_dropped(sub);
-        if (out)
-            *total += sample_dispatcher_total_dropped(out);
-    }
+    sample_dispatcher_t *out = channelizer_service_out(svc);
+    if (out)
+        *total += sample_dispatcher_total_dropped(out);
+    *total += channelizer_service_work_dropped(svc);
 }
 
-/* Fill the sub/out stages of a drop breakdown, with per-lane detail.
- * Aggregates are the sum over lanes; lane_count records K so the printout
- * can label per-lane rows. Assumes @p out is zeroed. */
+/* Fill the work/out stages of a drop breakdown. Assumes @p out is zeroed. */
 static void service_accumulate_breakdown(const channelizer_service_t *svc,
                                          session_drop_breakdown_t *out)
 {
-    unsigned int k, n;
     if (!svc || !out)
         return;
-    n = channelizer_service_lane_count(svc);
-    if (n > CHANNELIZER_SERVICE_MAX_LANES)
-        n = CHANNELIZER_SERVICE_MAX_LANES;
-    out->lane_count = n;
-    for (k = 0u; k < n; k++)
-    {
-        sample_dispatcher_t *sub = channelizer_service_sub_at(svc, k);
-        sample_dispatcher_t *lane_out = channelizer_service_out_at(svc, k);
-        unsigned long before_ex, before_full;
-        if (sub)
-        {
-            before_ex = out->sub_pool_exhausted;
-            before_full = out->sub_consumer_full;
-            dispatcher_accumulate(sub, &out->sub_pool_exhausted,
-                                  &out->sub_consumer_full);
-            out->sub_pool_exhausted_lane[k] = out->sub_pool_exhausted - before_ex;
-            out->sub_consumer_full_lane[k] = out->sub_consumer_full - before_full;
-        }
-        if (lane_out)
-        {
-            before_ex = out->out_pool_exhausted;
-            before_full = out->out_consumer_full;
-            dispatcher_accumulate(lane_out, &out->out_pool_exhausted,
-                                  &out->out_consumer_full);
-            out->out_pool_exhausted_lane[k] = out->out_pool_exhausted - before_ex;
-            out->out_consumer_full_lane[k] = out->out_consumer_full - before_full;
-        }
-    }
+    out->worker_count = channelizer_service_worker_count(svc);
+    out->work_dropped = channelizer_service_work_dropped(svc);
+    dispatcher_accumulate(channelizer_service_out(svc),
+                          &out->out_pool_exhausted,
+                          &out->out_consumer_full);
 }
 
 int session_destroy(session_t *session)

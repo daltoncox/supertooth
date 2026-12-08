@@ -34,12 +34,35 @@ target_link_libraries(test_exhaustive_replay
 
 add_test(NAME test_exhaustive_replay COMMAND test_exhaustive_replay)
 
-add_executable(test_channelizer_service_lanes
-    test_channelizer_service_lanes.c
+add_executable(test_channelizer_service
+    test_channelizer_service.c
 )
 
-target_link_libraries(test_channelizer_service_lanes
+target_link_libraries(test_channelizer_service
     supertooth_core
 )
 
-add_test(NAME test_channelizer_service_lanes COMMAND test_channelizer_service_lanes)
+add_test(NAME test_channelizer_service COMMAND test_channelizer_service)
+
+add_executable(test_channelizer_pipeline
+    test_channelizer_pipeline.c
+)
+
+target_link_libraries(test_channelizer_pipeline
+    supertooth_core
+    pthread
+)
+
+add_test(NAME test_channelizer_pipeline COMMAND test_channelizer_pipeline)
+
+add_executable(test_e2e_ble_wideband
+    test_e2e_ble_wideband.c
+)
+
+target_link_libraries(test_e2e_ble_wideband
+    supertooth_core
+    pthread
+)
+
+target_compile_definitions(test_e2e_ble_wideband PRIVATE E2E_HAVE_PFB_WORKERS)
+add_test(NAME test_e2e_ble_wideband COMMAND test_e2e_ble_wideband)
