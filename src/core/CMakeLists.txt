@@ -145,6 +145,8 @@ add_library(supertooth_core STATIC
     dsp/channelizer_bank.h
     dsp/channelizer_slice.c
     dsp/channelizer_slice.h
+    dsp/gfsk_demod.c
+    dsp/gfsk_demod.h
     models/receive_event_models.h
     models/phy.h
     models/rssi_tracker.c
@@ -175,6 +177,29 @@ add_library(supertooth_core STATIC
 target_link_libraries(supertooth_core
     Threads::Threads
 )
+
+# The demod's phase-step loop only vectorizes once the compiler may assume
+# finite, non-trapping float math (it only feeds a sign decision, so this is
+# safe). Kept to this one file; no reassociation (-ffast-math) anywhere.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(dsp/gfsk_demod.c PROPERTIES COMPILE_OPTIONS
+        "-fno-math-errno;-ffinite-math-only;-fno-signed-zeros;-fno-trapping-math")
+endif()
+
+# x86 ISA floor check (see cpu_check.c and SUPERTOOTH_X86_LEVEL). The CPU
+# feature builtin only understands the generic x86-64-vN levels, so a custom
+# -march value builds without the check. The -u forces the constructor's
+# object out of the static library into every executable.
+if(SUPERTOOTH_X86_MARCH MATCHES "^x86-64-v[234]$")
+    target_sources(supertooth_core PRIVATE cpu_check.c)
+    set_source_files_properties(cpu_check.c PROPERTIES COMPILE_DEFINITIONS
+        "SUPERTOOTH_X86_LEVEL_STR=\"${SUPERTOOTH_X86_MARCH}\"")
+    if(APPLE)
+        target_link_libraries(supertooth_core "-Wl,-u,_supertooth_cpu_check_linked")
+    else()
+        target_link_libraries(supertooth_core "-Wl,-u,supertooth_cpu_check_linked")
+    endif()
+endif()
 
 if(ENABLE_HACKRF)
     target_sources(supertooth_core PRIVATE

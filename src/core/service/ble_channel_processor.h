@@ -4,7 +4,7 @@
 #include <pthread.h>
 #include <stdint.h>
 
-#include <liquid/liquid.h>
+#include "gfsk_demod.h"
 
 #include "ble_bitstream_decoder.h"
 #include "channelizer_service.h"
@@ -31,7 +31,7 @@ typedef struct {
 
     sample_reader_t reader;
 
-    cpfskdem demodulator;
+    gfsk_demod_t demodulator;
     unsigned int samples_per_symbol;
     unsigned int input_decimation; /**< cached from reader.view_decimation */
     float rssi_cal_db;             /**< cached from reader.view_rssi_cal_db */
@@ -64,8 +64,6 @@ int ble_channel_processor_init(ble_channel_processor_t *proc,
                                uint16_t rf_index);
 
 void ble_channel_processor_destroy(ble_channel_processor_t *proc);
-
-void *ble_channel_worker(void *arg);
 
 /* Demodulate one gathered stream (as returned by sample_reader_next):
  * @p samples holds @p count contiguous 2 Msps samples, @p base_radio is

@@ -153,6 +153,14 @@ typedef struct session {
 
     pthread_t *worker_threads;
     size_t     worker_count;
+
+    /** Channel processors are run by a small pool of group threads (one per
+     *  online CPU, at most one per channel) instead of one thread each:
+     *  every reader sees the same block sequence, so a group thread walks
+     *  its channels in turn and rarely sleeps, instead of ~119 threads all
+     *  being woken per output block. */
+    struct session_chan_group *chan_groups;
+    size_t                     chan_group_count;
     int        workers_running;
 
     /* Written by session_request_stop() (often from another thread) and read by

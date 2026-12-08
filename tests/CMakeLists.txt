@@ -30,6 +30,7 @@ set(_supertooth_test_targets
     test_wav_io
     test_file_device
     test_dispatcher_backpressure
+    test_reader_view
     test_channel_layout
     test_collector_blocking
     test_exhaustive_replay

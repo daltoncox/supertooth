@@ -17,6 +17,21 @@ option(ENABLE_BLADERF "Enable bladeRF radio backend" OFF)
 option(SUPERTOOTH_PORTABLE "Portable binary: vendored liquid-dsp without AVX512/AMX codegen (keeps AVX2 and below). CI release enables this." OFF)
 option(SUPERTOOTH_USE_SYSTEM_LIQUID "Link system liquid-dsp instead of the FetchContent-vendored static build" OFF)
 
+# x86-64 ISA baseline. x86 builds require AVX2 (x86-64-v3: AVX2, FMA, BMI2):
+# compiling everything for it measured 11-15% less CPU than generic x86-64,
+# while AVX-512 (x86-64-v4) measured no further gain, so there is no runtime
+# ISA dispatch. src/core/cpu_check.c exits with a clear message on CPUs below
+# the level. Set to "" for a generic x86-64 build. Non-x86 targets (arm64,
+# Apple Silicon) are unaffected: NEON is their architectural baseline.
+set(SUPERTOOTH_X86_LEVEL "x86-64-v3" CACHE STRING
+    "x86-64 -march level for all code (empty = compiler default)")
+set(SUPERTOOTH_X86_MARCH "")  # the level actually applied, if any
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+   SUPERTOOTH_X86_LEVEL AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-march=${SUPERTOOTH_X86_LEVEL})
+    set(SUPERTOOTH_X86_MARCH "${SUPERTOOTH_X86_LEVEL}")
+endif()
+
 enable_testing()
 
 # Non-portable (default/dev) builds tune for the build machine. Checked per

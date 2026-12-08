@@ -177,8 +177,8 @@ int sample_reader_configure_view(sample_reader_t *reader,
                                  uint32_t center_hz,
                                  float rssi_cal_db)
 {
-    float complex *scratch;
-    size_t cap;
+    float complex *scratch = NULL;
+    size_t cap = 0u;
 
     if (!reader || M == 0u || stride == 0u || bin >= M ||
         decimation == 0u || rate_hz == 0u)
@@ -186,10 +186,13 @@ int sample_reader_configure_view(sample_reader_t *reader,
     if (reader->view_stride != 0u || reader->view_scratch != NULL)
         return -1; /* single configuration per reader lifetime */
 
-    cap = SAMPLE_BLOCK_SAMPLE_CAPACITY / (size_t)M / (size_t)stride + 16u;
-    scratch = (float complex *)malloc(cap * sizeof(*scratch));
-    if (!scratch)
-        return -1;
+    if (stride > 1u)
+    {
+        cap = SAMPLE_BLOCK_SAMPLE_CAPACITY / (size_t)M / (size_t)stride + 16u;
+        scratch = (float complex *)malloc(cap * sizeof(*scratch));
+        if (!scratch)
+            return -1;
+    }
 
     reader->view_bin        = bin;
     reader->view_M          = M;
@@ -201,6 +204,14 @@ int sample_reader_configure_view(sample_reader_t *reader,
     reader->view_scratch    = scratch;
     reader->view_cap        = cap;
     return 0;
+}
+
+void sample_reader_release_held(sample_reader_t *reader)
+{
+    if (!reader)
+        return;
+    sample_block_release(reader->view_held);
+    reader->view_held = NULL;
 }
 
 int sample_reader_next(sample_reader_t *reader,
@@ -231,12 +242,20 @@ int sample_reader_next(sample_reader_t *reader,
         return 0;
     }
 
+    /* Channel-major block: this channel's frames are one contiguous row. */
     frames = block->num_samples / reader->view_M;
+    const float complex *row =
+        &block->samples[(size_t)reader->view_bin * frames];
+    if (reader->view_stride == 1u)
+    {
+        *out_samples = row;
+        *out_count   = frames;
+        return 0;
+    }
     for (unsigned int k = 0u;
          k < frames && out < reader->view_cap;
          k += reader->view_stride)
-        reader->view_scratch[out++] =
-            block->samples[reader->view_bin + (size_t)k * reader->view_M];
+        reader->view_scratch[out++] = row[k];
     *out_samples = reader->view_scratch;
     *out_count   = out;
     return 0;

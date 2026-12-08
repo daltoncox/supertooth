@@ -18,11 +18,12 @@
  *     work queue         bounded; live mode drops when full, exhaustive
  *        |               (file replay) blocks the feeder
  *     N worker threads   each: reset bank, prime from history, run the
- *        |               slice's frames into an output block
+ *        |               slice's frames, transpose them channel-major
+ *        |               into an output block
  *     committer thread   pushes finished output blocks in slice order
  *        |
- *     out dispatcher     frame-major blocks out[frame*M + bin]; one
- *                        configured reader per channel (unchanged)
+ *     out dispatcher     channel-major blocks out[bin*frames + frame];
+ *                        one configured reader per channel
  *
  * The committer is the single producer on the output dispatcher, so the
  * dispatcher's single-producer assumptions hold. The grid-residual premix
@@ -152,6 +153,11 @@ struct channelizer_service
     sample_reader_t      rf_reader;
 
     channelizer_slice_t  slice_dsp[CHANNELIZER_SERVICE_MAX_WORKERS];
+    /* Per-worker frame-major staging block: the slice runs into it and the
+     * worker then transposes it channel-major into the output block, once,
+     * so every channel reader gets a contiguous run instead of striding
+     * the whole block (which, across ~119 readers, was cache-bound). */
+    float complex       *xpose[CHANNELIZER_SERVICE_MAX_WORKERS];
 
     /* Feeder state (feeder thread only). */
     float complex *tail;       /**< last tail_cap samples of the segment */

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ble_codec.h"
 #include "ble_channel_processor.h"
@@ -497,6 +498,52 @@ static int spawn_worker(session_t *session, size_t *started,
     return 0;
 }
 
+/* One channel-worker pool thread: owns channels g, g+G, g+2G, ... of the
+ * combined [BR/EDR..., BLE...] list (strided so both protocols spread
+ * evenly across the pool). */
+struct session_chan_group {
+    session_t *session;
+    size_t     first;
+    size_t     step;
+};
+
+static void *session_channel_group_worker(void *arg)
+{
+    struct session_chan_group *g = (struct session_chan_group *)arg;
+    session_t *s = g->session;
+    const _Atomic unsigned int *shutdown = &s->shutdown_requested;
+    const size_t nb = s->bredr_channel_count;
+    const size_t total = nb + s->ble_channel_count;
+
+    for (;;)
+    {
+        for (size_t i = g->first; i < total; i += g->step)
+        {
+            const float complex *samples;
+            unsigned int count;
+            uint64_t base;
+            if (i < nb)
+            {
+                bredr_channel_processor_t *p = &s->bredr_channels[i];
+                if (sample_reader_next(&p->reader, shutdown,
+                                       &samples, &count, &base) != 0)
+                    return NULL;
+                bredr_channel_processor_process_stream(p, samples, count, base);
+                sample_reader_release_held(&p->reader);
+            }
+            else
+            {
+                ble_channel_processor_t *p = &s->ble_channels[i - nb];
+                if (sample_reader_next(&p->reader, shutdown,
+                                       &samples, &count, &base) != 0)
+                    return NULL;
+                ble_channel_processor_process_stream(p, samples, count, base);
+                sample_reader_release_held(&p->reader);
+            }
+        }
+    }
+}
+
 /* Drains the BLE collector queue and runs the tracker + presentation callback
  * for each event. Single consumer, so the BLE tracker has exactly one writer
  * and never contends with BR/EDR or with the per-channel workers. */
@@ -575,25 +622,36 @@ int session_run(session_t *session)
         return -1;
     }
 
-    size_t total = session->ble_channel_count + session->bredr_channel_count +
+    const size_t channels =
+        session->ble_channel_count + session->bredr_channel_count;
+    long cores = sysconf(_SC_NPROCESSORS_ONLN);
+    size_t groups = cores >= 1 ? (size_t)cores : 1u;
+    if (groups > channels)
+        groups = channels;
+
+    size_t total = groups +
                     (session->ble_enabled ? 1u : 0u) +
                     (session->bredr_enabled ? 1u : 0u);
     session->worker_threads = calloc(total, sizeof(pthread_t));
-    if (!session->worker_threads)
+    session->chan_groups = groups
+        ? calloc(groups, sizeof(*session->chan_groups)) : NULL;
+    if (!session->worker_threads || (groups && !session->chan_groups))
     {
         session_destroy(session);
         return -1;
     }
+    session->chan_group_count = groups;
 
     size_t started = 0u;
-    for (size_t w = 0u; w < session->ble_channel_count; w++)
-        if (spawn_worker(session, &started,
-                         ble_channel_worker, &session->ble_channels[w]) != 0)
+    for (size_t g = 0u; g < groups; g++)
+    {
+        session->chan_groups[g].session = session;
+        session->chan_groups[g].first   = g;
+        session->chan_groups[g].step    = groups;
+        if (spawn_worker(session, &started, session_channel_group_worker,
+                         &session->chan_groups[g]) != 0)
             break;
-    for (size_t w = 0u; w < session->bredr_channel_count; w++)
-        if (spawn_worker(session, &started,
-                         bredr_channel_worker, &session->bredr_channels[w]) != 0)
-            break;
+    }
 
     /* The service owns its DDC + PFB threads (started here, joined in
      * session_destroy via channelizer_service_stop). Without them the
@@ -814,6 +872,9 @@ int session_destroy(session_t *session)
         free(session->worker_threads);
         session->worker_threads = NULL;
     }
+    free(session->chan_groups);
+    session->chan_groups      = NULL;
+    session->chan_group_count = 0u;
 
     if (session->device)
     {

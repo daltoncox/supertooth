@@ -20,11 +20,6 @@
  * Candidate buffer bit helpers (LSB-first air order)
  * ---------------------------------------------------------------------------*/
 
-static uint8_t ble_get_bit(const uint8_t *buf, unsigned int i)
-{
-    return (uint8_t)((buf[i / 8u] >> (i % 8u)) & 1u);
-}
-
 static void ble_set_bit(uint8_t *buf, unsigned int i, uint8_t b)
 {
     if (b)
@@ -33,32 +28,51 @@ static void ble_set_bit(uint8_t *buf, unsigned int i, uint8_t b)
         buf[i / 8u] &= (uint8_t)~(1u << (i % 8u));
 }
 
-/* Extract the 8-bit value at bit offset @p from (LSB-first air order). */
+/* Extract the 8-bit value at bit offset @p from (LSB-first air order).
+ * Byte-wise: the bits live in at most two adjacent bytes. */
 static uint8_t ble_window8(const uint8_t *buf, unsigned int from)
 {
-    uint8_t w = 0u;
-    for (unsigned int j = 0; j < BLE_PREAMBLE_BITS; j++)
-        w |= (uint8_t)(ble_get_bit(buf, from + j) << j);
-    return w;
+    unsigned int q = from / 8u, r = from % 8u;
+    if (r == 0u)
+        return buf[q];
+    return (uint8_t)((buf[q] >> r) | (buf[q + 1u] << (8u - r)));
 }
 
-/* Discard the first @p k bits of the candidate buffer. */
+/* Discard the first @p k bits of the candidate buffer. Byte-wise shift;
+ * keeps the invariant that every bit at or past cand_bits is zero. */
 static void ble_shift_bits(ble_bitstream_decoder_t *proc, unsigned int k)
 {
     if (k == 0u)
         return;
+    const unsigned int old_bytes = (proc->cand_bits + 7u) / 8u;
     if (k >= proc->cand_bits)
     {
+        memset(proc->cand, 0, old_bytes);
         proc->cand_bits = 0u;
-        memset(proc->cand, 0, sizeof(proc->cand));
         return;
     }
 
-    unsigned int remaining = proc->cand_bits - k;
-    for (unsigned int i = 0; i < remaining; i++)
-        ble_set_bit(proc->cand, i, ble_get_bit(proc->cand, i + k));
-    for (unsigned int i = remaining; i < proc->cand_bits; i++)
-        ble_set_bit(proc->cand, i, 0u);
+    const unsigned int remaining = proc->cand_bits - k;
+    const unsigned int new_bytes = (remaining + 7u) / 8u;
+    const unsigned int q = k / 8u, r = k % 8u;
+    uint8_t *c = proc->cand;
+
+    if (r == 0u)
+        memmove(c, &c[q], new_bytes);
+    else
+        for (unsigned int j = 0u; j < new_bytes; j++)
+        {
+            /* Source bytes past old_bytes are zero by the invariant (and
+             * inside the array: q + j + 1 <= old_bytes). */
+            uint8_t hi = (q + j + 1u < old_bytes) ? c[q + j + 1u] : 0u;
+            c[j] = (uint8_t)((c[q + j] >> r) | (hi << (8u - r)));
+        }
+
+    /* Clear the tail: partial last byte above `remaining`, then the rest. */
+    if (remaining % 8u)
+        c[new_bytes - 1u] &= (uint8_t)((1u << (remaining % 8u)) - 1u);
+    if (old_bytes > new_bytes)
+        memset(&c[new_bytes], 0, old_bytes - new_bytes);
     proc->cand_bits = remaining;
 }
 
@@ -392,6 +406,38 @@ ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *proc, uint8
         return BLE_ERROR;
 
     uint8_t b = bit ? 1u : 0u;
+
+    /* Fast path for the (overwhelmingly common) idle search: fewer than 8
+     * bits are buffered, all in cand[0]. Same result as the generic
+     * append + ble_drain() below, without the per-bit buffer shuffling. */
+    if (proc->state == BLE_DEC_SEARCH && proc->cand_bits < BLE_PREAMBLE_BITS)
+    {
+        ble_status_t r = BLE_SEARCHING;
+        unsigned int n = proc->cand_bits;
+        if (n < BLE_PREAMBLE_BITS - 1u)
+        {
+            proc->cand[0] |= (uint8_t)(b << n);
+            proc->cand_bits = n + 1u;
+        }
+        else
+        {
+            uint8_t w = (uint8_t)(proc->cand[0] | (b << 7u));
+            if (w == BLE_PREAMBLE_PATTERN_1 || w == BLE_PREAMBLE_PATTERN_2)
+            {
+                proc->cand[0] = w;
+                proc->cand_bits = BLE_PREAMBLE_BITS;
+                proc->detected_preamble = w;
+                proc->state = BLE_DEC_COLLECT_AA;
+                r = BLE_COLLECTING;
+            }
+            else
+            {
+                proc->cand[0] = (uint8_t)(w >> 1u);
+                proc->cand_bits = BLE_PREAMBLE_BITS - 1u;
+            }
+        }
+        return proc->pending_count > 0 ? BLE_VALID_PACKET : r;
+    }
 
     if (proc->cand_bits >= BLE_CANDIDATE_MAX_BITS)
     {

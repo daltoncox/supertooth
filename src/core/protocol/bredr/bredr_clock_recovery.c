@@ -135,12 +135,14 @@ static uint8_t decode_uap_for_clock(const bredr_frame_t *frame,
 
     if (hdr_out)
     {
-        hdr_out->lt_addr = (uint8_t)(unwhitened[0] | (unwhitened[1] << 1) |
-                                     (unwhitened[2] << 2));
+        /* `unwhitened` is bit-packed (18 header bits in 3 bytes), so the
+         * fields must be read as packed bits; indexing it one bit per byte
+         * read garbage past byte 2 (uninitialised stack). */
+        hdr_out->lt_addr = (uint8_t)bredr_read_packed_field(unwhitened, 0u, 3u);
         hdr_out->type = *type_out;
-        hdr_out->flow = unwhitened[7];
-        hdr_out->arqn = unwhitened[8];
-        hdr_out->seqn = unwhitened[9];
+        hdr_out->flow = (uint8_t)bredr_read_packed_field(unwhitened, 7u, 1u);
+        hdr_out->arqn = (uint8_t)bredr_read_packed_field(unwhitened, 8u, 1u);
+        hdr_out->seqn = (uint8_t)bredr_read_packed_field(unwhitened, 9u, 1u);
         hdr_out->hec = hec;
     }
 

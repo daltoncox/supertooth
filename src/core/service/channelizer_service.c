@@ -298,6 +298,10 @@ int channelizer_service_init(channelizer_service_t *s,
                                    cfg->lo_hz, grid, m, as) != 0)
             goto fail;
         n_dsp++;
+        s->xpose[k] = (float complex *)malloc(
+            SAMPLE_BLOCK_SAMPLE_CAPACITY * sizeof(float complex));
+        if (!s->xpose[k])
+            goto fail;
     }
     s->dsps_live = 1;
 
@@ -337,6 +341,8 @@ fail:
         sample_reader_destroy(&s->rf_reader);
     for (unsigned int k = 0u; k < n_dsp; k++)
         channelizer_slice_destroy(&s->slice_dsp[k]);
+    for (unsigned int k = 0u; k < CHANNELIZER_SERVICE_MAX_WORKERS; k++)
+        free(s->xpose[k]);
     for (unsigned int j = 0u; j < CHANNELIZER_SERVICE_MAX_SLICES; j++)
         free(s->jobs[j].hist);
     free(s->tail);
@@ -548,6 +554,26 @@ static sample_block_t *svc_acquire_out(channelizer_service_t *s)
     return b;
 }
 
+/* Frame-major src[f*M + b] -> channel-major dst[b*F + f], in tiles of
+ * SVC_XPOSE_TILE frames so each tile of the source stays in L1. */
+#define SVC_XPOSE_TILE 16u
+static void svc_transpose(const float complex *restrict src,
+                          float complex *restrict dst,
+                          unsigned int F, unsigned int M)
+{
+    for (unsigned int f0 = 0u; f0 < F; f0 += SVC_XPOSE_TILE)
+    {
+        const unsigned int f1 =
+            f0 + SVC_XPOSE_TILE < F ? f0 + SVC_XPOSE_TILE : F;
+        for (unsigned int b = 0u; b < M; b++)
+        {
+            float complex *d = &dst[(size_t)b * F];
+            for (unsigned int f = f0; f < f1; f++)
+                d[f] = src[(size_t)f * M + b];
+        }
+    }
+}
+
 static void *svc_worker(void *arg)
 {
     channelizer_service_t *s;
@@ -583,7 +609,8 @@ static void *svc_worker(void *arg)
             channelizer_slice_execute(dsp, job->hist, job->hist_n, job->in,
                                       job->n, job->hist_base,
                                       job->prime_frames, job->emit_frames,
-                                      ob->samples);
+                                      s->xpose[w]);
+            svc_transpose(s->xpose[w], ob->samples, job->emit_frames, M);
             ob->num_samples       = (unsigned int)((size_t)job->emit_frames * M);
             /* RF index of the first emitted frame's first input sample. */
             ob->block_base_sample = job->out_base;
@@ -866,6 +893,11 @@ void channelizer_service_destroy(channelizer_service_t *s)
         for (unsigned int k = 0u; k < s->workers; k++)
             channelizer_slice_destroy(&s->slice_dsp[k]);
         s->dsps_live = 0;
+    }
+    for (unsigned int k = 0u; k < CHANNELIZER_SERVICE_MAX_WORKERS; k++)
+    {
+        free(s->xpose[k]);
+        s->xpose[k] = NULL;
     }
     for (unsigned int j = 0u; j < CHANNELIZER_SERVICE_MAX_SLICES; j++)
         free(s->jobs[j].hist);

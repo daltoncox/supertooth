@@ -6,6 +6,11 @@
 
 #include "ble_codec.h"
 #include "session.h"
+
+/* The demodulator is fixed at 2 samples per symbol (the channelizer's
+ * 2 Msps output for 1 Msym/s). */
+_Static_assert(BLE_SESSION_SAMPLES_PER_SYMBOL == GFSK_DEMOD_SAMPLES_PER_SYMBOL,
+               "channel stream rate must match the GFSK demodulator");
 #include "rssi_measurements.h"
 
 int ble_channel_processor_init(ble_channel_processor_t *proc,
@@ -27,13 +32,7 @@ int ble_channel_processor_init(ble_channel_processor_t *proc,
     proc->input_decimation = proc->reader.view_decimation;
     proc->rssi_cal_db      = proc->reader.view_rssi_cal_db;
 
-    proc->demodulator = cpfskdem_create(1u, 0.5f, proc->samples_per_symbol,
-                                        3u, 0.5f, LIQUID_CPFSK_GMSK);
-    if (!proc->demodulator)
-    {
-        ble_channel_processor_destroy(proc);
-        return -1;
-    }
+    gfsk_demod_init(&proc->demodulator);
 
     uint8_t le_ch = ble_rf_to_le_channel(rf_channel_index);
     ble_bitstream_decoder_init(&proc->decoder, le_ch);
@@ -53,8 +52,6 @@ int ble_channel_processor_init(ble_channel_processor_t *proc,
 void ble_channel_processor_destroy(ble_channel_processor_t *proc)
 {
     if (!proc) return;
-    if (proc->demodulator) cpfskdem_destroy(proc->demodulator);
-    proc->demodulator = NULL;
     sample_reader_destroy(&proc->reader);
     memset(proc, 0, sizeof(*proc));
 }
@@ -144,51 +141,36 @@ int ble_channel_processor_process_stream(ble_channel_processor_t *proc,
     unsigned long block_start_decim_sample = proc->block_start_decim_sample;
 
     unsigned int num_bits = decim_out / proc->samples_per_symbol;
-    for (unsigned int s = 0u; s < num_bits; s++)
+    /* Demodulate a chunk at a time (bit scratch on the stack), then walk
+     * its bits through the decoder. */
+    uint8_t bits[GFSK_DEMOD_CHUNK_SYMBOLS];
+    for (unsigned int s0 = 0u; s0 < num_bits; s0 += GFSK_DEMOD_CHUNK_SYMBOLS)
     {
-        unsigned int sample_index = s * proc->samples_per_symbol;
-        /* Liquid's demodulate omits const (it only reads); our stream is const. */
-        uint32_t raw_sym_val = cpfskdem_demodulate(proc->demodulator,
-                                    (float complex *)&samples[sample_index]);
-        uint8_t bit = (uint8_t)(raw_sym_val & 0x1u);
+        unsigned int n = num_bits - s0;
+        if (n > GFSK_DEMOD_CHUNK_SYMBOLS)
+            n = GFSK_DEMOD_CHUNK_SYMBOLS;
+        gfsk_demod_execute(&proc->demodulator,
+                           &samples[s0 * proc->samples_per_symbol], n, bits);
 
-        ble_status_t status = ble_bitstream_decoder_push_bit(&proc->decoder, bit);
-
-        if (proc->prev_state == BLE_SEARCHING && status != BLE_SEARCHING)
-            proc->pkt_start_decim_sample = (long)(block_start_decim_sample + sample_index);
-
-        proc->prev_state = status;
-
-        if (status == BLE_VALID_PACKET)
+        for (unsigned int j = 0u; j < n; j++)
         {
-            proc->valid_packets++;
-            emit_frame(proc, block_start_decim_sample, sample_index,
-                       decim_out, base_radio, samples);
+            unsigned int sample_index = (s0 + j) * proc->samples_per_symbol;
+            uint8_t bit = bits[j];
+
+            ble_status_t status = ble_bitstream_decoder_push_bit(&proc->decoder, bit);
+
+            if (proc->prev_state == BLE_SEARCHING && status != BLE_SEARCHING)
+                proc->pkt_start_decim_sample = (long)(block_start_decim_sample + sample_index);
+
+            proc->prev_state = status;
+
+            if (status == BLE_VALID_PACKET)
+            {
+                proc->valid_packets++;
+                emit_frame(proc, block_start_decim_sample, sample_index,
+                           decim_out, base_radio, samples);
+            }
         }
     }
     return 0;
-}
-
-void *ble_channel_worker(void *arg)
-{
-    ble_channel_processor_t *proc = (ble_channel_processor_t *)arg;
-    if (!proc || !proc->session) return NULL;
-
-    const _Atomic unsigned int *shutdown = &proc->session->shutdown_requested;
-
-    for (;;)
-    {
-        const float complex *samples;
-        unsigned int count;
-        uint64_t base;
-
-        /* The reader's single call pops, gathers and holds the block. */
-        if (sample_reader_next(&proc->reader, shutdown,
-                               &samples, &count, &base) != 0)
-            break;
-
-        ble_channel_processor_process_stream(proc, samples, count, base);
-    }
-
-    return NULL;
 }
