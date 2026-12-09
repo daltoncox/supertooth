@@ -300,7 +300,10 @@ static int acquire_uap_and_clock(bredr_link_t *link, const bredr_event_t *event,
  * drift_candidate and applied only when the next packet misses the base
  * offset with the SAME delta; a conflicting delta clears the suspicion. A
  * packet matching nothing decays tracking_state (losing the clock at 0).
- * Returns 1 if the HEC validated on any tried offset. */
+ * Returns 1 only if the packet validated on the tracked clock: a base hit, or
+ * the hit that confirms a drift (clock_offset now matches it). A parked or
+ * conflicting +-1/+-2 hit returns 0: the tracked clock does not decode it,
+ * so it must not be attributed to a role or LT_ADDR. */
 static int recover_clock_drift(bredr_link_t *link, const bredr_frame_t *frame,
                                uint32_t rx_clk_1600)
 {
@@ -327,12 +330,12 @@ static int recover_clock_drift(bredr_link_t *link, const bredr_frame_t *frame,
     if (delta != 0 && link->drift_candidate == 0)
     {
         link->drift_candidate = delta; /* first sighting: hold steady */
-        return 1;
+        return 0;
     }
     if (delta != 0 && link->drift_candidate != delta)
     {
         link->drift_candidate = 0; /* conflicting evidence */
-        return 1;
+        return 0;
     }
 
     /* Base hit, or the same drift confirmed by a second packet. */

@@ -101,6 +101,10 @@ typedef struct
 
     unsigned long total_packets;
     unsigned long central_pkts;
+    /** Roles heard on unambiguous slots (bit LT_ADDR for peripherals,
+     * BREDR_LINK_MEMBER_CENTRAL for the central); resolves the aliased
+     * CLK1-6 slots (see bredr_clk6_alias()). */
+    uint16_t members_seen;
     unsigned long peripheral_pkts[BREDR_LT_ADDR_COUNT]; /**< by LT_ADDR */
     /** Per-second packet rates (by rx_clk_1600 second) for the same three
      * counters. */
@@ -112,6 +116,9 @@ typedef struct
     uint32_t first_seen;
     uint32_t last_seen;
 } bredr_link_t;
+
+/** members_seen bit for the central (bits 0-7 are LT_ADDRs). */
+#define BREDR_LINK_MEMBER_CENTRAL (1u << 8)
 
 /** Initialise a link for @p lap. Inquiry LAPs get the DCI as a known UAP. */
 void bredr_link_init(bredr_link_t *link, uint32_t lap);

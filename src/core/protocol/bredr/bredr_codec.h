@@ -224,6 +224,17 @@ uint8_t bredr_header_uap(const bredr_decoded_header_t *hdr);
  * @return false when the header is missing, needs more than
  *         @p max_fec_errors FEC corrections, or the HEC does not match.
  */
+/**
+ * @brief The CLK1-6 value whose whitening aliases @p clk6's, or -1.
+ *
+ * The HEC generator (x+1)(x^7+x^4+1) contains the whitening polynomial, so
+ * for CLK1-6 pairs 63/0 and 31/32 every header that passes the HEC under one
+ * also passes under the other (decoding to a different header, in a slot of
+ * the opposite parity). A packet in such a slot cannot be placed from its
+ * header alone.
+ */
+int bredr_clk6_alias(uint8_t clk6);
+
 bool bredr_header_hec_ok(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6,
                          int max_fec_errors);
 

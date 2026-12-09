@@ -231,6 +231,72 @@ static void test_dm_crc_confirms(void)
     }
 }
 
+/* --- role attribution at aliased CLK1-6 slots ---------------------------- */
+
+#define ATTR_UAP 0x47u
+
+/* Feed a header-only packet sent in slot @p true_clk6 but stamped at
+ * receiver slot @p rx (the link maps rx 1000 to CLK1-6 0). */
+static void attr_feed(bredr_link_t *link, uint8_t lt, uint8_t type,
+                      uint8_t true_clk6, uint32_t rx)
+{
+    bredr_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.meta.radio_sample_rate_hz = 1600u; /* one sample per slot */
+    ev.meta.radio_start_sample_index = rx;
+    ev.meta.rssi_dbr = -40.0f;
+    ev.frame.has_header = 1u;
+    ev.frame.header_raw = test_encode_header(lt, type, 1u, 0u, 1u, ATTR_UAP, true_clk6);
+    bredr_link_add_packet(link, &ev);
+}
+
+static bredr_link_t *attr_link(void)
+{
+    bredr_link_t *link = malloc(sizeof(*link));
+    TEST_ASSERT(link != NULL);
+    if (link)
+    {
+        bredr_link_init(link, SYN_LAP);
+        bredr_link_set_uap(link, ATTR_UAP, 0u, 1000u);
+    }
+    return link;
+}
+
+static void test_alias_attribution(void)
+{
+    bredr_link_t *link = attr_link();
+    if (!link)
+        return;
+    attr_feed(link, 1u, BREDR_PT_POLL, 2u, 1002u); /* central, unambiguous */
+    attr_feed(link, 1u, BREDR_PT_DH1, 3u, 1003u);  /* LT_ADDR 1 */
+    TEST_ASSERT(link->central_pkts == 1u && link->peripheral_pkts[1] == 1u);
+
+    /* Central POLL in aliased slot 0 (also reads as LT_ADDR 7 in slot 63):
+     * the known central wins. */
+    attr_feed(link, 1u, BREDR_PT_POLL, 0u, 1064u);
+    TEST_ASSERT(link->central_pkts == 2u);
+    TEST_ASSERT(link->peripheral_pkts[7] == 0u);
+
+    /* The same POLL stamped a slot early validates at slot 63 as an
+     * "LT_ADDR 7 NULL" ghost; it is credited to the central instead. */
+    attr_feed(link, 1u, BREDR_PT_POLL, 0u, 1127u);
+    TEST_ASSERT(link->central_pkts == 3u);
+    TEST_ASSERT(link->peripheral_pkts[7] == 0u);
+    free(link);
+
+    /* With no role heard yet, an aliased-slot packet is not attributed. */
+    link = attr_link();
+    if (!link)
+        return;
+    attr_feed(link, 1u, BREDR_PT_POLL, 0u, 1000u);
+    unsigned long roles = link->central_pkts;
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+        roles += link->peripheral_pkts[lt];
+    TEST_ASSERT(roles == 0u);
+    TEST_ASSERT(link->total_packets == 1u);
+    free(link);
+}
+
 int main(void)
 {
     size_t n = sizeof(golden_cases) / sizeof(golden_cases[0]);
@@ -239,6 +305,7 @@ int main(void)
             run_case(&golden_cases[i]);
     test_unverifiable_frames_are_neutral();
     test_dm_crc_confirms();
+    test_alias_attribution();
 
     return test_finish("test_recovery");
 }

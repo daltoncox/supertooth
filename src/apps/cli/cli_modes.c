@@ -95,7 +95,11 @@ typedef struct
  * -------------------------------------------------------------------------*/
 
 static cli_opts_t g_opts;
-static unsigned long g_packet_count = 0ul;
+/* Packets accepted for display (same filters in every view; the devices
+ * view counts them without printing). Collector threads of both protocols
+ * bump it; printing views do so under the output lock so numbers follow
+ * print order. */
+static _Atomic unsigned long g_packet_count = 0ul;
 
 static const char *const PACKET_RULE =
     "--------------------------------------------------\n";
@@ -116,22 +120,26 @@ static void print_rx_info(unsigned long packet_no, const rx_metadata_t *meta,
     printf("RSSI         : %.2f dBr\n\n", meta->rssi_dbr);
 }
 
-/* In the devices view the live table thread owns stdout. The summary and
- * full views print one record per packet under the output lock. */
+/* In the devices view the live table thread owns stdout, so packets are
+ * only counted. The summary and full views print one record per packet
+ * under the output lock. */
 static void handle_ble_packet(const ble_event_t *event, void *user)
 {
     ble_packet_t pkt;
     int decoded;
     (void)user;
 
-    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
-        return;
     decoded = ble_decode_frame(&event->frame, event->meta.channel_index, &pkt);
     if (g_opts.enforce_crc && (decoded != 0 || !ble_verify_crc(&pkt)))
         return;
+    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+    {
+        atomic_fetch_add(&g_packet_count, 1ul);
+        return;
+    }
 
     app_output_lock();
-    unsigned long packet_no = ++g_packet_count;
+    unsigned long packet_no = atomic_fetch_add(&g_packet_count, 1ul) + 1ul;
     if (g_opts.view == APP_OUTPUT_MODE_SUMMARY)
     {
         app_summary_view_print_ble(packet_no, event);
@@ -156,10 +164,13 @@ static void handle_bredr_packet(const bredr_event_t *event,
     (void)user;
 
     if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+    {
+        atomic_fetch_add(&g_packet_count, 1ul);
         return;
+    }
 
     app_output_lock();
-    unsigned long packet_no = ++g_packet_count;
+    unsigned long packet_no = atomic_fetch_add(&g_packet_count, 1ul) + 1ul;
     if (g_opts.view == APP_OUTPUT_MODE_SUMMARY)
     {
         app_summary_view_print_bredr(packet_no, event, connection);
@@ -512,7 +523,7 @@ static void print_session_summary(const cli_mode_t *mode,
         print_lap_filter("  LAP filter     : ");
     if (mode_decodes_le(mode))
         printf("  Enforce CRC    : %s\n", on_off(g_opts.enforce_crc));
-    printf("  Total packets  : %lu\n", g_packet_count);
+    printf("  Total packets  : %lu\n", atomic_load(&g_packet_count));
     printf("  Debug mode     : %s\n", enabled_disabled(g_opts.debug));
     if (g_opts.debug)
         print_debug_summary(session, mode_decodes_le(mode),

@@ -102,6 +102,17 @@ uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
     return (uint8_t)((rx_clk_1600 + link->clock_offset) & 0x3Fu);
 }
 
+/* members_seen bit of the sender of @p frame read in slot @p clk6: the
+ * central in even slots, the peripheral named by LT_ADDR in odd ones. */
+static unsigned int member_at(const bredr_frame_t *frame, uint8_t clk6)
+{
+    if ((clk6 & 1u) == 0u)
+        return BREDR_LINK_MEMBER_CENTRAL;
+    bredr_decoded_header_t hdr;
+    bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr);
+    return 1u << (hdr.lt_addr & 0x07u);
+}
+
 int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
 {
     if (!link || !event)
@@ -133,7 +144,27 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
         return 1;
 
     uint8_t clk6 = bredr_link_central_clk_1_6(link, rx_clk_1600);
-    if ((clk6 & 1u) == 0u)
+    unsigned int member = member_at(frame, clk6);
+    int alias = bredr_clk6_alias(clk6);
+    if (alias < 0)
+    {
+        link->members_seen |= (uint16_t)member;
+    }
+    else
+    {
+        /* Aliased slot: the packet is equally valid one slot over. Keep the
+         * reading that names a role already heard on an unambiguous slot;
+         * if both or neither do, do not attribute it. */
+        unsigned int other = member_at(frame, (uint8_t)alias);
+        bool here = (link->members_seen & member) != 0u;
+        bool there = (link->members_seen & other) != 0u;
+        if (here == there)
+            return 1;
+        if (there)
+            member = other;
+    }
+
+    if (member == BREDR_LINK_MEMBER_CENTRAL)
     {
         rssi_tracker_add_frame(&link->central_rssi_track, meta);
         link->central_pkts++;
@@ -141,11 +172,12 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     }
     else
     {
-        bredr_decoded_header_t hdr;
-        bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr);
-        rssi_tracker_add_frame(&link->peripheral_rssi_track[hdr.lt_addr], meta);
-        link->peripheral_pkts[hdr.lt_addr]++;
-        packet_rate_add(&link->peripheral_rate[hdr.lt_addr],
+        unsigned int lt = 0u;
+        while (!(member & (1u << lt)))
+            lt++;
+        rssi_tracker_add_frame(&link->peripheral_rssi_track[lt], meta);
+        link->peripheral_pkts[lt]++;
+        packet_rate_add(&link->peripheral_rate[lt],
                         rx_clk_1600 / BREDR_SLOT_CLOCK_HZ);
     }
     return 1;

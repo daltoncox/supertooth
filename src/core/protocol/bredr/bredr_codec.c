@@ -278,6 +278,18 @@ uint8_t bredr_header_uap(const bredr_decoded_header_t *hdr)
     return bredr_decode_uap_from_hec(data, hdr->hec);
 }
 
+int bredr_clk6_alias(uint8_t clk6)
+{
+    switch (clk6 & 0x3Fu)
+    {
+    case 0u:  return 63;
+    case 63u: return 0;
+    case 31u: return 32;
+    case 32u: return 31;
+    default:  return -1;
+    }
+}
+
 bool bredr_header_hec_ok(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6,
                          int max_fec_errors)
 {

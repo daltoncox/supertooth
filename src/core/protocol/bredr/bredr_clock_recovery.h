@@ -39,8 +39,10 @@ void bredr_recovery_reset(bredr_link_t *link);
  * UAP and clock offset are known this function only tracks clock drift,
  * correcting the tracked clock_offset when the two clocks have drifted.
  *
- * @return non-zero if the clock is locked for this packet (acquired, or the
- *         HEC validated while tracking).
+ * @return non-zero if the clock is locked for this packet: acquired, or
+ *         while tracking the HEC validated on the tracked clock (including
+ *         the packet that confirms a drift). An unconfirmed +-1/+-2 slot hit
+ *         returns 0, so callers can attribute roles/LT_ADDR safely.
  */
 int bredr_recovery_process(bredr_link_t *link,
                            const bredr_event_t *event);

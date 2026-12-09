@@ -214,37 +214,9 @@ def gen_class_of_device(out, data):
         '    return "Unknown";',
         "}",
         "",
-        "const char *bt_cod_minor_device_name(unsigned int major, unsigned int minor)",
-        "{",
-        "    switch (major) {",
     ]
-    for m in majors:
-        # Minor names are matched against the raw 6-bit minor field; the
-        # subsplit layouts (LAN, Peripheral) are not decoded.
-        minors = m.get("minor") or m.get("subminor")
-        bits = m.get("minor_bits")
-        if not minors and not bits:
-            continue
-        out.append(f"    case {m['major']}: /* {' '.join(str(m['name']).split())} */")
-        if minors:
-            out.append("        switch (minor) {")
-            for v in sorted(minors, key=lambda v: v["value"]):
-                out.append(f"        case {v['value']}: return {c_str(v['name'])};")
-            out.append("        default: break;")
-            out.append("        }")
-        if bits:
-            out.append(f"        /* minor_bits variant ({m['name'].split(' (')[0]}): individual capability bits */")
-            out.append("        switch (minor) {")
-            for v in sorted(bits, key=lambda v: v["value"]):
-                out.append(f"        case {v['value']}: return {c_str(v['name'])};")
-            out.append("        default: break;")
-            out.append("        }")
-        out.append('        return "Unknown";')
+    gen_cod_minor(out, majors)
     out += [
-        '    default: return "Unknown";',
-        "    }",
-        "}",
-        "",
         "void bt_cod_format(uint32_t cod, char *out, size_t cap)",
         "{",
         "    if (!out || cap == 0u)",
@@ -253,7 +225,8 @@ def gen_class_of_device(out, data):
         "    unsigned int major = (cod >> 8u) & 0x1Fu;",
         "    unsigned int minor = (cod >> 2u) & 0x3Fu;",
         "    const char *maj = bt_cod_major_device_name(major);",
-        "    const char *min = bt_cod_minor_device_name(major, minor);",
+        "    char min[128];",
+        "    bt_cod_minor_format(major, minor, min, sizeof(min));",
         "    char services[160];",
         "    services[0] = '\\0';",
         "    size_t pos = 0u;",
@@ -277,6 +250,89 @@ def gen_class_of_device(out, data):
         "",
     ]
 
+
+
+def gen_cod_minor(out, majors):
+    """Minor device class. Majors with a `subsplit` pack two fields into the
+    6-bit minor: the top `subsplit` bits are the minor (or, for `minor_bits`,
+    capability flags named by CoD bit position) and the rest the subminor.
+    Parts are joined with ", "; "Uncategorized" parts are omitted, and a
+    value with no remaining part reads "Uncategorized"."""
+    def table(fn, entries):
+        out.append(f"static const char *{fn}(unsigned int v)")
+        out.append("{")
+        out.append("    switch (v) {")
+        for v in sorted(entries, key=lambda v: v["value"]):
+            out.append(f"    case {v['value']}: return {c_str(v['name'])};")
+        out.append("    default: return (const char *)0;")
+        out.append("    }")
+        out.append("}")
+        out.append("")
+
+    for m in majors:
+        if m.get("minor"):
+            table(f"cod_minor_{m['major']}", m["minor"])
+        if m.get("subminor"):
+            table(f"cod_subminor_{m['major']}", m["subminor"])
+    out += [
+        "/* Append one minor-class part; NULL (unassigned value) reads \"Unknown\",",
+        " * \"Uncategorized...\" parts are omitted. */",
+        "static void cod_part(char *out, size_t cap, size_t *pos, const char *s)",
+        "{",
+        "    if (!s)",
+        '        s = "Unknown";',
+        '    else if (strncmp(s, "Uncategorized", 13) == 0)',
+        "        return;",
+        "    if (*pos >= cap)",
+        "        return;",
+        '    int w = snprintf(out + *pos, cap - *pos, "%s%s", *pos ? ", " : "", s);',
+        "    if (w > 0)",
+        "        *pos += (size_t)w;",
+        "}",
+        "",
+        "void bt_cod_minor_format(unsigned int major, unsigned int minor, char *out, size_t cap)",
+        "{",
+        "    if (!out || cap == 0u)",
+        "        return;",
+        "    out[0] = '\\0';",
+        "    minor &= 0x3Fu;",
+        "    const char *name = (const char *)0;",
+        "    size_t pos = 0u;",
+        "    switch (major) {",
+    ]
+    for m in majors:
+        label = " ".join(str(m["name"]).split())
+        split = m.get("subsplit")
+        if split is None:
+            if not m.get("minor"):
+                continue
+            out.append(f"    case {m['major']}: /* {label} */")
+            out.append(f"        name = cod_minor_{m['major']}(minor);")
+            out.append("        break;")
+            continue
+        low = 6 - int(split)
+        mask = (1 << low) - 1
+        out.append(f"    case {m['major']}: /* {label}: subsplit {split} */")
+        if m.get("minor_bits"):
+            for v in sorted(m["minor_bits"], key=lambda v: v["value"]):
+                bit = int(v["value"]) - 2  # CoD bit -> minor-field bit
+                out.append(f"        if (minor & 0x{1 << bit:02X}u)")
+                out.append(f"            cod_part(out, cap, &pos, {c_str(v['name'])});")
+        else:
+            out.append(f"        cod_part(out, cap, &pos, cod_minor_{m['major']}(minor >> {low}));")
+        if m.get("subminor"):
+            out.append(f"        cod_part(out, cap, &pos, cod_subminor_{m['major']}(minor & 0x{mask:X}u));")
+        out.append("        if (pos == 0u)")
+        out.append('            snprintf(out, cap, "Uncategorized");')
+        out.append("        return;")
+    out += [
+        "    default:",
+        "        break;",
+        "    }",
+        '    snprintf(out, cap, "%s", name ? name : "Unknown");',
+        "}",
+        "",
+    ]
 
 def gen_uuid128(out):
     out += [

@@ -204,6 +204,32 @@ static void test_cod(void)
     TEST_ASSERT(strstr(cod, "Headphones") != NULL || strstr(cod, "Headset") != NULL);
 }
 
+static void check_cod(uint32_t cod, const char *want)
+{
+    char out[DEVICE_COD_MAX + 32];
+    bt_cod_format(cod, out, sizeof(out));
+    CHECK(strcmp(out, want) == 0, "CoD 0x%06X: got \"%s\", want \"%s\"",
+          (unsigned)cod, out, want);
+}
+
+/* Subsplit minor classes (LAN, Peripheral, Imaging) per the SIG layout. */
+static void test_cod_subsplit(void)
+{
+    check_cod(0x002548u, "Peripheral (mouse, joystick, keyboard, ...) / Keyboard, Gamepad (services: Limited Discoverable Mode)");
+    check_cod(0x000540u, "Peripheral (mouse, joystick, keyboard, ...) / Keyboard");
+    check_cod(0x000580u, "Peripheral (mouse, joystick, keyboard, ...) / Pointing Device");
+    check_cod(0x000508u, "Peripheral (mouse, joystick, keyboard, ...) / Gamepad");
+    check_cod(0x000500u, "Peripheral (mouse, joystick, keyboard, ...) / Uncategorized");
+    check_cod(0x00057Cu, "Peripheral (mouse, joystick, keyboard, ...) / Keyboard, Unknown");
+    check_cod(0x000360u, "LAN/Network Access Point / 33% to 50% utilized");
+    check_cod(0x000300u, "LAN/Network Access Point / Fully available");
+    check_cod(0x000690u, "Imaging (printer, scanner, camera, display, ...) / Display, Printer");
+    check_cod(0x000680u, "Imaging (printer, scanner, camera, display, ...) / Printer");
+    check_cod(0x000600u, "Imaging (printer, scanner, camera, display, ...) / Uncategorized");
+    /* Non-subsplit majors are unchanged. */
+    check_cod(0x00010Cu, "Computer (desktop, notebook, PDA, organizer, ...) / Laptop");
+}
+
 static void test_assigned_numbers(void)
 {
     TEST_ASSERT(strcmp(bt_assigned_company_name(0x004C), "Apple, Inc.") == 0);
@@ -221,6 +247,7 @@ static void test_assigned_numbers(void)
 int main(void)
 {
     test_flags_tx_power();
+    test_cod_subsplit();
     test_service_lists_and_merge();
     test_uuid128_base_alias();
     test_uuid128_custom();

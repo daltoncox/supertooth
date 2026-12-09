@@ -24,6 +24,36 @@ static void build_acl_frame(bredr_frame_t *f, uint8_t type, const uint8_t *user,
     test_build_acl_frame(f, type, 3u, UAP, CLK6, user, len, 0u);
 }
 
+/* Whitening/HEC aliasing: for CLK1-6 pairs 63/0 and 31/32 every header
+ * valid under one is valid under the other; no other adjacent pair. */
+static void test_clk6_alias(void)
+{
+    for (unsigned int c = 0; c < 64u; c++)
+    {
+        int alias = bredr_clk6_alias((uint8_t)c);
+        unsigned int both_next = 0u;
+        for (unsigned int d = 0; d < 1024u; d += 13u)
+        {
+            bredr_frame_t f;
+            memset(&f, 0, sizeof(f));
+            f.has_header = 1u;
+            f.header_raw = test_encode_header(d & 7u, (d >> 3) & 15u, (d >> 7) & 1u,
+                                              (d >> 8) & 1u, (d >> 9) & 1u, UAP,
+                                              (uint8_t)c);
+            if (alias >= 0)
+                CHECK(bredr_header_hec_ok(&f, UAP, (uint8_t)alias, BREDR_HEADER_FEC_STRICT),
+                      "clk6 %u header %u aliases", c, d);
+            both_next += bredr_header_hec_ok(&f, UAP, (uint8_t)((c + 1u) & 63u),
+                                             BREDR_HEADER_FEC_STRICT);
+        }
+        if (c != 31u && c != 63u)
+            CHECK(both_next < 10u, "clk6 %u/%u unexpectedly alias", c, (c + 1u) & 63u);
+    }
+    TEST_ASSERT(bredr_clk6_alias(0u) == 63 && bredr_clk6_alias(63u) == 0);
+    TEST_ASSERT(bredr_clk6_alias(31u) == 32 && bredr_clk6_alias(32u) == 31);
+    TEST_ASSERT(bredr_clk6_alias(1u) == -1 && bredr_clk6_alias(30u) == -1);
+}
+
 static void test_type_table(void)
 {
     static const struct {
@@ -244,6 +274,7 @@ static void test_bt_bits(void)
 
 int main(void)
 {
+    test_clk6_alias();
     test_type_table();
     test_header();
     test_whitening_and_fec_counts();
