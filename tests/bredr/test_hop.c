@@ -58,6 +58,7 @@ static void piconet_init(piconet_t *pc, uint8_t uap, uint32_t base, int n_used,
 static bredr_hop_obs_t piconet_next(piconet_t *pc)
 {
     bredr_hop_obs_t o;
+    o.slots = 1u; /* every simulated packet is single-slot */
     if (pc->central_p && pc->p == pc->central_p + 1u)
     {
         o.p = pc->p;
@@ -171,7 +172,7 @@ static void test_tracked_lock(void)
               "seed %u: lock lost or moved", seed);
 
         uint8_t map[BREDR_HOP_CHANNELS];
-        int used = bredr_link_afh_map(link, map);
+        int used = bredr_link_afh_map(link, NULL, map);
         int wrong = 0;
         for (int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
             wrong += (map[ch] == BREDR_AFH_USED && !pc.used[ch]) ||
@@ -179,6 +180,19 @@ static void test_tracked_lock(void)
         CHECK(wrong == 0, "seed %u: %d AFH channels contradict the used set", seed, wrong);
         CHECK(used >= pc.n_used - 2, "seed %u: %d of %d used channels found", seed,
               used, pc.n_used);
+
+        /* A receiver covering channels 0-39 reports nothing about 40-78. */
+        uint8_t visible[BREDR_HOP_CHANNELS] = {0};
+        memset(visible, 1, 40);
+        int used_vis = bredr_link_afh_map(link, visible, map), expect = 0;
+        int leaked = 0;
+        for (int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
+        {
+            leaked += ch >= 40 && map[ch] != BREDR_AFH_UNKNOWN;
+            expect += ch < 40 && map[ch] == BREDR_AFH_USED;
+        }
+        CHECK(leaked == 0, "seed %u: %d unseen channels not unknown", seed, leaked);
+        CHECK(used_vis == expect, "seed %u: used count %d, want %d", seed, used_vis, expect);
     }
     free(link);
 }
@@ -268,12 +282,31 @@ static void test_uap_tie_break(void)
     free(link);
 }
 
+/* Which slot's channel a packet used (same-channel rule, packet lengths). */
+static void test_reference_slot(void)
+{
+    CHECK(bredr_hop_type_slots(0x3u) == 1u && bredr_hop_type_slots(0xBu) == 3u &&
+              bredr_hop_type_slots(0xFu) == 5u && bredr_hop_type_slots(0xDu) == 3u,
+          "type slot counts");
+    CHECK(bredr_hop_ref_slot(100u, 1, 90u, 1u) == 100u, "central uses its own slot");
+    CHECK(bredr_hop_ref_slot(101u, 1, 100u, 1u) == 100u, "reply to a 1-slot central");
+    CHECK(bredr_hop_ref_slot(103u, 1, 100u, 3u) == 100u, "reply to a 3-slot central");
+    CHECK(bredr_hop_ref_slot(105u, 1, 100u, 5u) == 100u, "reply to a 5-slot central");
+    /* A 1-slot central 3 slots back: the reply answers an unheard central
+     * in slot 102. */
+    CHECK(bredr_hop_ref_slot(103u, 1, 100u, 1u) == 102u, "unheard central in between");
+    CHECK(bredr_hop_ref_slot(105u, 1, 100u, 3u) == 104u, "reply after a 3-slot gap");
+    CHECK(bredr_hop_ref_slot(103u, 0, 0u, 0u) == 102u, "no central heard");
+    CHECK(bredr_hop_ref_slot(103u, 1, 100u, 0u) == 100u, "unknown length: within 5");
+}
+
 int main(void)
 {
     scratch = malloc(sizeof(uint32_t) * BREDR_HOP_SCRATCH);
     TEST_ASSERT(scratch != NULL);
     if (!scratch)
         return test_finish("test_hop");
+    test_reference_slot();
     test_solver_finds_clock();
     test_tracked_lock();
     test_lock_loss();

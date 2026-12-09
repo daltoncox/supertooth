@@ -85,7 +85,37 @@ typedef struct
 {
     uint32_t p;
     uint8_t ch;
+    /** Slots the packet occupies (1, 3 or 5; 0 = unknown). */
+    uint8_t slots;
 } bredr_hop_obs_t;
+
+/** Slots occupied by a packet of header TYPE @p type: DM3/DH3/EV4/EV5 (and
+ *  their EDR codes) take 3, DM5/DH5 take 5, everything else 1. */
+static inline uint8_t bredr_hop_type_slots(uint8_t type)
+{
+    switch (type & 0x0Fu)
+    {
+    case 0xAu: case 0xBu: case 0xCu: case 0xDu: return 3u;
+    case 0xEu: case 0xFu: return 5u;
+    default: return 1u;
+    }
+}
+
+/** Slot whose hop channel a packet in slot @p p used. A central packet
+ *  (even p) uses its own slot. A peripheral reply uses its central's
+ *  channel (same-channel rule) when that central packet ended right
+ *  before it (@p central_slots long; 0 = unknown length, accept up to a
+ *  5-slot gap); otherwise the unheard central was in slot p - 1. */
+static inline uint32_t bredr_hop_ref_slot(uint32_t p, int have_central,
+                                          uint32_t central_p, uint8_t central_slots)
+{
+    if (!(p & 1u))
+        return p;
+    uint32_t gap = p - central_p;
+    if (have_central && (central_slots ? gap == central_slots : gap <= 5u))
+        return central_p;
+    return p - 1u;
+}
 
 void bredr_hop_addr(bredr_hop_addr_t *a, uint32_t lap, uint8_t uap);
 

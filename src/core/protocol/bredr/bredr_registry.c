@@ -51,6 +51,7 @@ void bredr_registry_init(bredr_registry_t *r, const bredr_registry_config_t *cfg
     if (r->cfg.promote_threshold == 0u)
         r->cfg.promote_threshold = 1u;
     r->next_id = 1u;
+    memset(r->visible, 1, sizeof(r->visible));
     registry_pending_init(&r->pending, BREDR_REGISTRY_PENDING_CAP);
     pthread_mutex_init(&r->lock, NULL);
 }
@@ -151,6 +152,19 @@ static void hop_dispatch(bredr_registry_t *r, bredr_connection_t *c)
     r->hop_queue[(r->hop_head + r->hop_count) % BREDR_REGISTRY_HOP_QUEUE] = job;
     r->hop_count++;
     pthread_cond_signal(&r->hop_cond);
+}
+
+void bredr_registry_set_visible_channels(bredr_registry_t *r,
+                                         const uint16_t *channels, size_t n)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    memset(r->visible, 0, sizeof(r->visible));
+    for (size_t i = 0; channels && i < n; i++)
+        if (channels[i] < BREDR_HOP_CHANNELS)
+            r->visible[channels[i]] = 1u;
+    UNLOCK(r);
 }
 
 void bredr_registry_set_hop_solver(bredr_registry_t *r, bredr_hop_solver_t solver)
@@ -305,7 +319,7 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
         s->hop_state = p->hop_state;
         s->clk27_valid = bredr_link_clk27(p, &s->clk27_1);
         s->uap_from_hop = p->hop_uap_solved;
-        s->afh_used = bredr_link_afh_map(p, s->afh_map);
+        s->afh_used = bredr_link_afh_map(p, r->visible, s->afh_map);
         for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
             s->afh_unused += s->afh_map[ch] == BREDR_AFH_UNUSED;
     }

@@ -87,29 +87,31 @@ static void set_hyps(bredr_link_t *link, int tracked, const uint8_t *uap,
         link->hop_state = BREDR_HOP_SEARCHING;
 }
 
-static void add_obs(bredr_link_t *link, uint32_t p, uint8_t ch)
+static void add_obs(bredr_link_t *link, uint32_t p, uint8_t ch, uint8_t slots)
 {
     if (link->hop_nobs < BREDR_HOP_WINDOW)
     {
         link->hop_obs[link->hop_nobs].p = p;
         link->hop_obs[link->hop_nobs].ch = ch;
+        link->hop_obs[link->hop_nobs].slots = slots;
         link->hop_nobs++;
     }
 }
 
-/* Slot whose channel the packet in slot @p p used (see reference_slots() in
- * bredr_hop.c), tracking the newest central packet. */
-static uint32_t reference_slot(bredr_link_t *link, uint32_t p)
+/* Slot whose channel the packet in slot @p p (@p slots long) used, tracking
+ * the newest central packet (see bredr_hop_ref_slot()). */
+static uint32_t reference_slot(bredr_link_t *link, uint32_t p, uint8_t slots)
 {
+    uint32_t ref = bredr_hop_ref_slot(p, link->hop_last_central_valid,
+                                      link->hop_last_central_p,
+                                      link->hop_last_central_slots);
     if (!(p & 1u))
     {
         link->hop_last_central_p = p;
+        link->hop_last_central_slots = slots;
         link->hop_last_central_valid = 1;
-        return p;
     }
-    if (link->hop_last_central_valid && p - link->hop_last_central_p <= 5u)
-        return link->hop_last_central_p;
-    return p - 1u;
+    return ref;
 }
 
 /* AFH evidence from one packet heard on @p ch whose basic channel is @p b. */
@@ -122,9 +124,10 @@ static void afh_note(bredr_link_t *link, int b, int ch, uint32_t slot)
 }
 
 /* Locked clock: check the packet against its predicted basic channel. */
-static void verify_locked(bredr_link_t *link, uint32_t p, int ch, uint32_t slot)
+static void verify_locked(bredr_link_t *link, uint32_t p, int ch, uint8_t slots,
+                          uint32_t slot)
 {
-    uint32_t ref = reference_slot(link, p);
+    uint32_t ref = reference_slot(link, p, slots);
     int b = bredr_hop_basic(&link->hop_addr, link->hop_base + ref);
     afh_note(link, b, ch, slot);
 
@@ -173,14 +176,22 @@ void bredr_link_hop_observe(bredr_link_t *link, const bredr_event_t *event,
         if (!lock_ok)
             return;
         uint32_t p = slot + (uint32_t)link->clock_offset_total;
+        /* The packet validated on the tracked clock, so its header (and
+         * with it the packet length) decodes with that clock's CLK1-6. */
+        bredr_decoded_header_t hdr;
+        uint8_t slots = bredr_header_decode(&event->frame,
+                                            bredr_link_central_clk_1_6(link, slot),
+                                            BREDR_HEADER_FEC_STRICT, &hdr) < 0
+                            ? 0u
+                            : bredr_hop_type_slots(hdr.type);
         uint8_t uap = link->uap, off = 0u;
         set_hyps(link, 1, &uap, &off, 1);
         if (link->hop_state == BREDR_HOP_LOCKED)
             /* clock_offset_total keeps p continuous across drift and
              * re-acquisition, so a lock survives a tracking loss; if the
              * new clock is not the same one, verification drops it. */
-            verify_locked(link, p, ch, slot);
-        add_obs(link, p, ch); /* search window, or a re-check while locked */
+            verify_locked(link, p, ch, slots, slot);
+        add_obs(link, p, ch, slots); /* search window, or a re-check while locked */
         return;
     }
 
@@ -196,7 +207,7 @@ void bredr_link_hop_observe(bredr_link_t *link, const bredr_event_t *event,
     if (n < 2)
         return;
     set_hyps(link, 0, uap, off, n);
-    add_obs(link, slot, ch);
+    add_obs(link, slot, ch, 0u); /* length unknown: TYPE is whitened per candidate */
 }
 
 int bredr_link_hop_take_job(bredr_link_t *link, bredr_hop_job_t *job)
@@ -242,18 +253,18 @@ static void lock_clock(bredr_link_t *link, uint8_t uap, uint32_t base,
     link->hop_last_central_valid = 0;
 
     uint32_t last_central = 0u;
+    uint8_t last_slots = 0u;
     int have_central = 0;
     for (int i = 0; i < job->n; i++)
     {
         uint32_t p = job->obs[i].p + off;
-        uint32_t ref = p;
+        uint32_t ref = bredr_hop_ref_slot(p, have_central, last_central, last_slots);
         if (!(p & 1u))
         {
             last_central = p;
+            last_slots = job->obs[i].slots;
             have_central = 1;
         }
-        else
-            ref = (have_central && p - last_central <= 5u) ? last_central : p - 1u;
         int b = bredr_hop_basic(&link->hop_addr, base + ref);
         afh_note(link, b, job->obs[i].ch, link->last_slot);
     }
@@ -404,13 +415,15 @@ int bredr_link_clk27(const bredr_link_t *link, uint32_t *clk27_1)
     return 1;
 }
 
-int bredr_link_afh_map(const bredr_link_t *link, uint8_t map[BREDR_HOP_CHANNELS])
+int bredr_link_afh_map(const bredr_link_t *link,
+                       const uint8_t visible[BREDR_HOP_CHANNELS],
+                       uint8_t map[BREDR_HOP_CHANNELS])
 {
     int used = 0;
     for (int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
     {
         uint8_t st = BREDR_AFH_UNKNOWN;
-        if (link)
+        if (link && (!visible || visible[ch]))
         {
             uint32_t now = link->last_slot;
             uint32_t u = link->afh_used_at[ch], x = link->afh_unused_at[ch];

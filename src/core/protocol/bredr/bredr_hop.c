@@ -95,19 +95,18 @@ int bredr_hop_basic(const bredr_hop_addr_t *a, uint32_t clk27_1)
 static void reference_slots(const bredr_hop_obs_t *obs, int n, uint32_t *ref)
 {
     uint32_t last_central = 0u;
+    uint8_t last_slots = 0u;
     int have_central = 0;
     for (int i = 0; i < n; i++)
     {
         uint32_t p = obs[i].p;
+        ref[i] = bredr_hop_ref_slot(p, have_central, last_central, last_slots);
         if (!(p & 1u))
         {
-            ref[i] = p;
             last_central = p;
+            last_slots = obs[i].slots;
             have_central = 1;
         }
-        else
-            ref[i] = (have_central && p - last_central <= 5u) ? last_central
-                                                              : p - 1u;
     }
 }
 
@@ -271,6 +270,7 @@ void bredr_hop_run_job(bredr_hop_job_t *job, uint32_t *scratch)
         {
             shifted[i].p = job->obs[i].p + job->off[h];
             shifted[i].ch = job->obs[i].ch;
+            shifted[i].slots = job->obs[i].slots;
         }
         if (bredr_hop_solve(&a, shifted, job->n, scratch, &job->fit[h]) < 0)
             job->fit[h].hits = -1;

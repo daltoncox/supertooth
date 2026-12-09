@@ -92,6 +92,9 @@ typedef struct bredr_registry {
     pthread_cond_t hop_cond;
     int hop_thread_started;
     int hop_stop;
+    /** RF channels the receiver covers (AFH map: the rest stay unknown);
+     *  all of them until bredr_registry_set_visible_channels(). */
+    uint8_t visible[BREDR_HOP_CHANNELS];
     unsigned long hop_jobs;     /**< windows solved */
     double hop_solve_ms;        /**< CPU time spent solving them */
 } bredr_registry_t;
@@ -118,6 +121,11 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
 /** Change where hop windows are solved (e.g. BREDR_HOP_SOLVER_OFF to
  *  disable full-clock solving); call before submitting packets. */
 void bredr_registry_set_hop_solver(bredr_registry_t *r, bredr_hop_solver_t solver);
+
+/** Mark the RF channels the receiver decodes (@p channels, @p n entries);
+ *  AFH maps report every other channel as unknown. */
+void bredr_registry_set_visible_channels(bredr_registry_t *r,
+                                         const uint16_t *channels, size_t n);
 
 /** Windows solved so far and the time spent (ms). */
 void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,

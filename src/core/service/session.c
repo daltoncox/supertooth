@@ -434,6 +434,13 @@ static int session_create_channels(session_t *session)
         }
         if (session->bredr_channel_count == 0u)
             return -1;
+
+        /* AFH maps only report channels these processors can hear. */
+        uint16_t seen[BREDR_SESSION_MAX_CHANNELS];
+        for (size_t i = 0u; i < session->bredr_channel_count; i++)
+            seen[i] = session->bredr_channels[i].rf_channel_index;
+        bredr_registry_set_visible_channels(&session->bredr_registry, seen,
+                                            session->bredr_channel_count);
     }
 
     /* BLE processors from configured readers (shared 1 MHz lanes in

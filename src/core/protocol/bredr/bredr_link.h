@@ -177,6 +177,7 @@ typedef struct
      * re-solves that did not find the locked clock among the near-best. */
     int hop_recheck_skip, hop_recheck_bad;
     uint32_t hop_last_central_p;
+    uint8_t hop_last_central_slots; /**< its length (0 = unknown) */
     int hop_last_central_valid;
     /** AFH evidence: link slot of the newest reading that the channel is
      * used / unused (0 = none). */
@@ -257,8 +258,11 @@ void bredr_link_hop_apply(bredr_link_t *link, const bredr_hop_job_t *job);
 int bredr_link_clk27(const bredr_link_t *link, uint32_t *clk27_1);
 
 /** AFH map as of the newest packet (BREDR_AFH_* per channel); returns the
- * number of channels known to be used. */
+ * number of channels known to be used. Channels the receiver does not cover
+ * (@p visible[ch] == 0) are always BREDR_AFH_UNKNOWN: they cannot be heard,
+ * so nothing is reported about them. @p visible NULL = all channels. */
 int bredr_link_afh_map(const bredr_link_t *link,
+                       const uint8_t visible[BREDR_HOP_CHANNELS],
                        uint8_t map[BREDR_HOP_CHANNELS]);
 
 /** Receiver slot clock (1600 Hz) at the start of @p event. */
