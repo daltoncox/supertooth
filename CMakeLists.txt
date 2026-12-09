@@ -46,22 +46,6 @@ endif()
 
 enable_testing()
 
-# Non-portable (default/dev) builds tune for the build machine. Checked per
-# language; MSVC and older compilers simply fail the check and skip it.
-if(NOT SUPERTOOTH_PORTABLE)
-    include(CheckCCompilerFlag)
-    include(CheckCXXCompilerFlag)
-    check_c_compiler_flag(-march=native SUPERTOOTH_HAVE_MARCH_NATIVE_C)
-    check_cxx_compiler_flag(-march=native SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-    mark_as_advanced(SUPERTOOTH_HAVE_MARCH_NATIVE_C SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-    if(SUPERTOOTH_HAVE_MARCH_NATIVE_C)
-        add_compile_options($<$<COMPILE_LANGUAGE:C>:-march=native>)
-    endif()
-    if(SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
-    endif()
-endif()
-
 # ---------------------------------------------------------------------------
 # liquid-dsp (statically vendored via FetchContent)
 # ---------------------------------------------------------------------------
