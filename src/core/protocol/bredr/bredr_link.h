@@ -27,6 +27,7 @@
 #include <stdint.h>
 
 #include "bredr_bitstream_decoder.h"
+#include "bredr_hop.h"
 #include "bt_bits.h"
 #include "receive_event_models.h"
 #include "rssi_tracker.h"
@@ -48,6 +49,29 @@ extern "C" {
 #define BREDR_SLOT_CLOCK_HZ 1600u
 /** Receiver native clock CLKN: 312.5 us/tick. */
 #define BREDR_CLKN_HZ 3200u
+
+/** A clock followed across solve windows. */
+typedef struct
+{
+    uint32_t base; /**< CLK27-1 = base + p */
+    int chain;     /**< consecutive windows it was near-best in */
+    long hits;     /**< its basic hits over the chain */
+    long rival;    /**< best rival hypothesis' hits over the same windows */
+} bredr_hop_track_t;
+
+#define BREDR_HOP_TRACKS BREDR_HOP_TOP
+
+/** One hop-search hypothesis: a UAP and the offset from link slots to its
+ * piconet slot count (p = link slot + off; 0 for the tracked clock, whose
+ * offset is applied when the packet is recorded), with the clocks it is
+ * following. */
+typedef struct
+{
+    uint8_t uap;
+    uint8_t off;
+    int ntrack;
+    bredr_hop_track_t track[BREDR_HOP_TRACKS];
+} bredr_hop_hyp_t;
 
 typedef struct
 {
@@ -127,6 +151,37 @@ typedef struct
     int slot_phase_valid;
     /** Link slot (bredr_link_slot()) of the newest packet. */
     uint32_t last_slot;
+
+    /* -- Hop sequence: full clock and AFH map (bredr_hop.h) ---------------- */
+
+    /** clock_offset without the mod 64: moves by the same drift deltas and
+     * re-acquisition picks the nearest equivalent, so the piconet slot
+     * count p = link slot + clock_offset_total stays continuous. */
+    int32_t clock_offset_total;
+    int hop_state;          /**< bredr_hop_state_t */
+    uint32_t hop_gen;       /**< bumped when queued windows become invalid */
+    int hop_job_pending;    /**< a window is being solved */
+    int hop_window_tracked; /**< current window: 1 tracked clock, 0 UAP candidates */
+    int hop_nobs;
+    bredr_hop_obs_t hop_obs[BREDR_HOP_WINDOW];
+    int hop_nhyp;
+    bredr_hop_hyp_t hop_hyp[BREDR_HOP_MAX_HYP];
+    /** LOCKED: CLK27-1 of piconet slot p is hop_base + p. */
+    uint32_t hop_base;
+    bredr_hop_addr_t hop_addr;
+    int hop_uap_solved; /**< the UAP was chosen by hop evidence */
+    /** LOCKED verification: packets and basic hits in the current window,
+     * and consecutive windows with (almost) no hits. */
+    int hop_ver_n, hop_ver_hits, hop_ver_bad;
+    /** LOCKED re-solve: windows skipped since the last one, and consecutive
+     * re-solves that did not find the locked clock among the near-best. */
+    int hop_recheck_skip, hop_recheck_bad;
+    uint32_t hop_last_central_p;
+    int hop_last_central_valid;
+    /** AFH evidence: link slot of the newest reading that the channel is
+     * used / unused (0 = none). */
+    uint32_t afh_used_at[BREDR_HOP_CHANNELS];
+    uint32_t afh_unused_at[BREDR_HOP_CHANNELS];
 } bredr_link_t;
 
 /** members_seen bit for the central (bits 0-7 are LT_ADDRs). */
@@ -173,6 +228,38 @@ void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
 /** Central CLK1-6 at link slot @p link_slot (see bredr_link_slot()). */
 uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
                                    uint32_t link_slot);
+
+/* ---- hop sequence (bredr_hop_link.c) ------------------------------------ */
+
+/** AFH evidence older than this (link slots, ~30 s) no longer counts. */
+#define BREDR_AFH_MAX_AGE_SLOTS 48000u
+
+/** Forget hop solving state (keeps AFH evidence). */
+void bredr_link_hop_reset(bredr_link_t *link);
+
+/**
+ * Feed the newest packet (after clock recovery has run on it) to hop
+ * analysis: verify it against a locked clock, or add it to the window being
+ * collected. @p lock_ok is bredr_recovery_process()'s result.
+ */
+void bredr_link_hop_observe(bredr_link_t *link, const bredr_event_t *event,
+                            uint32_t slot, int lock_ok);
+
+/** Hand out a full window for solving (one at a time per link). Returns 1
+ * and fills @p job when one is ready. */
+int bredr_link_hop_take_job(bredr_link_t *link, bredr_hop_job_t *job);
+
+/** Apply a solved window (stale windows are ignored). May lock the full
+ * clock, and for an unresolved UAP choose it and start clock tracking. */
+void bredr_link_hop_apply(bredr_link_t *link, const bredr_hop_job_t *job);
+
+/** CLK27-1 of the newest packet's slot; 0 if the full clock is not locked. */
+int bredr_link_clk27(const bredr_link_t *link, uint32_t *clk27_1);
+
+/** AFH map as of the newest packet (BREDR_AFH_* per channel); returns the
+ * number of channels known to be used. */
+int bredr_link_afh_map(const bredr_link_t *link,
+                       uint8_t map[BREDR_HOP_CHANNELS]);
 
 /** Receiver slot clock (1600 Hz) at the start of @p event. */
 static inline uint32_t bredr_event_rx_clk_1600(const bredr_event_t *event)

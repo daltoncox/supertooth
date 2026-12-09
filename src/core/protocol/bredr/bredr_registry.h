@@ -36,10 +36,22 @@ extern "C" {
 /** Pending-tally capacity (static: no allocation under noise). */
 #define BREDR_REGISTRY_PENDING_CAP 128u
 
+/** Where hop-sequence windows (full clock / AFH map, bredr_hop.h) are
+ * solved. */
+typedef enum {
+    BREDR_HOP_SOLVER_THREAD = 0, /**< background thread (default) */
+    BREDR_HOP_SOLVER_INLINE,     /**< inside submit (deterministic; tests) */
+    BREDR_HOP_SOLVER_OFF,
+} bredr_hop_solver_t;
+
 typedef struct {
     uint32_t idle_reset_clkn;       /**< LAP silence (CLKN ticks) before recovery resets (default 16384, 0 = never). */
     unsigned int promote_threshold; /**< first-sight frames before a LAP earns a connection (default 1). */
+    bredr_hop_solver_t hop_solver;
 } bredr_registry_config_t;
+
+/** Solve windows waiting for the hop thread (one per link at most). */
+#define BREDR_REGISTRY_HOP_QUEUE 64u
 
 typedef struct {
     bredr_link_t *link;
@@ -71,6 +83,17 @@ typedef struct bredr_registry {
     uint32_t latest_rx_clk; /**< newest rx_clk_1600 submitted: "now" for rates */
     bredr_registry_config_t cfg;
     pthread_mutex_t lock;
+
+    /* Hop solver (see bredr_hop_solver_t); guarded by lock. */
+    bredr_hop_job_t *hop_queue; /**< ring of BREDR_REGISTRY_HOP_QUEUE */
+    size_t hop_head, hop_count;
+    uint32_t *hop_scratch;      /**< inline mode */
+    pthread_t hop_thread;
+    pthread_cond_t hop_cond;
+    int hop_thread_started;
+    int hop_stop;
+    unsigned long hop_jobs;     /**< windows solved */
+    double hop_solve_ms;        /**< CPU time spent solving them */
 } bredr_registry_t;
 
 /** @p cfg NULL selects the defaults. */
@@ -91,6 +114,10 @@ void bredr_registry_free(bredr_registry_t *r);
 int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
                           bredr_connection_snapshot_t *touched_out,
                           int *is_newest_out);
+
+/** Windows solved so far and the time spent (ms). */
+void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
+                              double *ms);
 
 /** Fill out[] with at most @p max connection snapshots; returns the count. */
 size_t bredr_registry_get_connections(const bredr_registry_t *r,

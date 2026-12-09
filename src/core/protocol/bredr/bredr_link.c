@@ -89,6 +89,10 @@ void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
     link->uap = uap;
     link->uap_valid = 1;
     link->clock_offset = (int)((central_clk_1_6 - link_slot) & 0x3Fu);
+    /* Nearest unwrapped equivalent: the same piconet clock keeps the same
+     * slot count (see clock_offset_total). */
+    int step = (link->clock_offset - (int)((uint32_t)link->clock_offset_total & 0x3Fu) + 64) & 0x3F;
+    link->clock_offset_total += step >= 32 ? step - 64 : step;
     link->clk_known = 1;
     link->tracking_state = 1;
     link->drift_candidate = 0;
@@ -191,6 +195,7 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
         rssi_tracker_add_frame(&link->combined_rssi_track, meta);
 
     int lock_ok = frame->has_header ? bredr_recovery_process(link, event) : 0;
+    bredr_link_hop_observe(link, event, slot, lock_ok);
 
     /* Per-role RSSI only for packets validated on an already-active track
      * (the packet that first establishes the clock is not attributed). */

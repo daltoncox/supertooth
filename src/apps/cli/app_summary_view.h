@@ -1,6 +1,8 @@
 #ifndef APP_SUMMARY_VIEW_H
 #define APP_SUMMARY_VIEW_H
 
+#include <stdbool.h>
+
 #include "receive_event_models.h"
 #include "device_models.h"
 
@@ -9,6 +11,7 @@
  *
  * Columns are the GUI FrameListView columns minus Info:
  *   No. | Time | RSSI | Protocol | Ch | Address | Source | Destination | Type
+ * plus Clock in the bredr mode.
  *
  * - Time is seconds since capture start (radio_start_sample_index /
  *   radio_sample_rate_hz), formatted %.6f like the GUI backend rows.
@@ -18,7 +21,10 @@
  *   identical regardless of binary.
  */
 
-void app_summary_view_print_header(void);
+/** Print the column header. @p clock_column adds a Clock column (the bredr
+ *  mode): the full piconet clock (CLK27-0) of each BR/EDR packet once the
+ *  hop sequence has been solved, "solving" while it is searched, else "--". */
+void app_summary_view_print_header(bool clock_column);
 
 void app_summary_view_print_ble(unsigned long packet_no,
                                 const ble_event_t *event);

@@ -194,6 +194,33 @@ static void print_header(const bredr_packet_t *packet)
     printf("SEQN         : %u\n", h->seqn & 1u);
 }
 
+void bredr_format_afh_map(const bredr_connection_snapshot_t *conn, char *out,
+                          size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    size_t n = 0u;
+    for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS && n + 1u < cap; ch++)
+    {
+        uint8_t st = conn ? conn->afh_map[ch] : BREDR_AFH_UNKNOWN;
+        out[n++] = st == BREDR_AFH_USED ? '#' : st == BREDR_AFH_UNUSED ? '.' : '?';
+    }
+    out[n] = '\0';
+}
+
+void bredr_format_clock(const bredr_connection_snapshot_t *conn, char *out,
+                        size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    if (conn && conn->clk27_valid)
+        snprintf(out, cap, "0x%07" PRIX32, (conn->clk27_1 << 1) & 0xFFFFFFFu);
+    else if (conn && conn->hop_state == BREDR_HOP_SEARCHING)
+        snprintf(out, cap, "solving");
+    else
+        snprintf(out, cap, "--");
+}
+
 void bredr_print_packet_details(const bredr_frame_t *frame,
                                 const bredr_connection_snapshot_t *conn,
                                 const rx_metadata_t *meta)
@@ -243,5 +270,18 @@ void bredr_print_packet_details(const bredr_frame_t *frame,
             printf("CLK1-6       : %u\n", conn->central_clk_1_6);
         else
             printf("CLK1-6       : ??\n");
+        char clk[16];
+        bredr_format_clock(conn, clk, sizeof(clk));
+        printf("CLK          : %s%s\n", clk,
+               conn->uap_from_hop ? " (UAP chosen from hop sequence)" : "");
+        if (conn->clk27_valid)
+        {
+            char map[BREDR_HOP_CHANNELS + 1];
+            bredr_format_afh_map(conn, map, sizeof(map));
+            printf("AFH          : %d used, %d unused, %d unknown\n", conn->afh_used,
+                   conn->afh_unused,
+                   BREDR_HOP_CHANNELS - conn->afh_used - conn->afh_unused);
+            printf("AFH map      : %s\n", map);
+        }
     }
 }

@@ -24,6 +24,7 @@
 
 #include "app_common.h"
 #include "bredr_codec.h"
+#include "bredr_display.h"
 #include "device_list.h"
 #include "device_models.h"
 #include "session.h"
@@ -50,6 +51,8 @@ typedef struct
     uint64_t last_seen_ms;
     unsigned long total_packets;
     unsigned int  packet_rate;
+    char    clock[16];                      /* BR/EDR piconet: full clock */
+    char    afh[16];                        /* BR/EDR piconet: AFH channels */
     char    type[32];                       /* derived Type column */
     char    identifier[96];                 /* derived Identifier column */
 } dev_entity_t;
@@ -60,6 +63,7 @@ struct app_device_view
     pthread_t   thread;
     _Atomic int stop;
     int         is_tty;
+    bool        piconet_columns; /* Clock / AFH columns (bredr mode) */
     size_t      prev_lines;   /* lines the last table occupied (TTY redraw) */
 };
 
@@ -213,6 +217,12 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
         e->node.group_id = bp[i].id;
         e->node.lt_slot = DEVICE_LIST_LT_NONE;
+        if (!e->node.inquiry)
+        {
+            bredr_format_clock(&bp[i], e->clock, sizeof(e->clock));
+            if (bp[i].clk27_valid)
+                snprintf(e->afh, sizeof(e->afh), "%d/79", bp[i].afh_used);
+        }
         e->rssi_valid = bp[i].rssi_valid; e->rssi_db = bp[i].rssi_db;
         e->first_seen_ms = bp[i].first_seen_ms;
         e->last_seen_ms = bp[i].last_seen_ms;
@@ -313,13 +323,16 @@ static void pad_cell(const char *src, char *dst, size_t dstn, size_t width)
 /* Print the table; returns the number of lines emitted (for TTY redraw). */
 static size_t print_table(app_device_view_t *v, dev_entity_t *e, size_t n)
 {
-    (void)v;
     size_t lines = 0u;
 
-    printf("%-8s %-7s %-13s %-26s %-12s %-12s %-8s %-9s\n",
+    printf("%-8s %-7s %-13s %-26s %-12s %-12s %-8s %-9s",
            "RSSI", "Proto", "Type", "Identifier", "First", "Last", "Pkts", "Pkts/s");
+    if (v->piconet_columns)
+        printf(" %-10s %-6s", "Clock", "AFH");
+    printf("\n");
     lines++;
-    printf("-------- ------- ------------- -------------------------- ------------ ------------ -------- ---------\n");
+    printf("-------- ------- ------------- -------------------------- ------------ ------------ -------- ---------%s\n",
+           v->piconet_columns ? " ---------- ------" : "");
     lines++;
 
     for (size_t i = 0; i < n; i++)
@@ -329,9 +342,12 @@ static size_t print_table(app_device_view_t *v, dev_entity_t *e, size_t n)
         fmt_ts(e[i].first_seen_ms, first, sizeof(first));
         fmt_ts(e[i].last_seen_ms, last, sizeof(last));
         pad_cell(e[i].identifier, idisp, sizeof(idisp), DEV_VIEW_IDENT_WIDTH);
-        printf("%-8s %-7s %-13s %s %-12s %-12s %-8lu %-9u\n",
+        printf("%-8s %-7s %-13s %s %-12s %-12s %-8lu %-9u",
                rssi, e[i].proto, e[i].type, idisp, first, last,
                e[i].total_packets, e[i].packet_rate);
+        if (v->piconet_columns)
+            printf(" %-10s %-6s", e[i].clock, e[i].afh);
+        printf("\n");
         lines++;
     }
     if (n == 0u)
@@ -396,7 +412,7 @@ static void *dev_view_thread(void *arg)
     return NULL;
 }
 
-app_device_view_t *app_device_view_start(session_t *session)
+app_device_view_t *app_device_view_start(session_t *session, bool piconet_columns)
 {
     if (!session)
         return NULL;
@@ -406,6 +422,7 @@ app_device_view_t *app_device_view_start(session_t *session)
         return NULL;
 
     v->session = session;
+    v->piconet_columns = piconet_columns;
     atomic_store(&v->stop, 0);
     v->is_tty = isatty(fileno(stdout));
     v->prev_lines = 0u;

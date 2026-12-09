@@ -130,6 +130,13 @@ private:
         int crcInitConfirmed = 0;       // 0 while still unconfirmed
         int crcInitCandidates = 0;      // distinct CRCInit candidates accumulated
 
+        QString bredrClock;             // BR/EDR piconet full clock ("--" if unknown)
+        int bredrClockValid = 0;
+        int bredrUapFromHop = 0;        // UAP chosen from hop evidence
+        QString afhMap;                 // 79 chars: '#' used, '.' unused, '?' unknown
+        int afhUsed = 0;
+        int afhUnused = 0;
+
         // Kind, id, piconet linkage and tree flags for the shared
         // device-list rules (backend_device_*).
         backend_device_node_t node{};

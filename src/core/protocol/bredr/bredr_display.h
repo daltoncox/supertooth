@@ -42,6 +42,16 @@ void bredr_format_direction(const bredr_decoded_header_t *hdr, uint8_t clk6,
                             char *src, size_t src_len,
                             char *dst, size_t dst_len);
 
+/** AFH map as 79 characters, one per RF channel 0..78: '#' used, '.'
+ *  unused, '?' unknown (@p cap >= 80). */
+void bredr_format_afh_map(const bredr_connection_snapshot_t *conn, char *out,
+                          size_t cap);
+
+/** Full piconet clock column: "0x" + 7 hex digits of CLK27-0 (CLK0 = 0)
+ *  once locked, "solving" while the hop search runs, else "--". */
+void bredr_format_clock(const bredr_connection_snapshot_t *conn, char *out,
+                        size_t cap);
+
 /** Print the multi-line packet report used by the CLI full view. */
 void bredr_print_packet_details(const bredr_frame_t *frame,
                                 const bredr_connection_snapshot_t *conn,

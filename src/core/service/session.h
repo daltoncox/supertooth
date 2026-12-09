@@ -186,6 +186,11 @@ typedef struct session {
      * emitted is the only metric. Sole writer is the single BR/EDR
      * collector thread. */
     unsigned long bredr_frames_emitted;
+
+    /* Hop-solver totals, snapshotted in session_destroy() before the
+     * registry is freed (same pattern as the counters above). */
+    unsigned long bredr_hop_jobs;
+    double bredr_hop_ms;
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -288,6 +293,11 @@ void session_ble_frame_counts(const session_t *session,
                               unsigned long *confirmed);
 
 unsigned long session_bredr_frame_count(const session_t *session);
+
+/** Hop-sequence windows solved (full clock / AFH map) and the solver time
+ *  in ms; after teardown, the snapshot from session_destroy(). */
+void session_bredr_hop_stats(const session_t *session, unsigned long *jobs,
+                             double *ms);
 
 /* Collector overwrite-oldest drops per protocol (see
  * session_t.ble/bredr_collector_dropped). After teardown these read the

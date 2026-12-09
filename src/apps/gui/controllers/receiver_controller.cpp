@@ -348,6 +348,12 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("crcInitCandidates"), (int)e->crc_init_candidates);
         m.insert(QStringLiteral("groupId"), (qulonglong)e->group_id);
         m.insert(QStringLiteral("ltSlot"), (int)e->lt_slot);
+        m.insert(QStringLiteral("bredrClock"), QString::fromUtf8(e->bredr_clock));
+        m.insert(QStringLiteral("bredrClockValid"), e->bredr_clock_valid ? true : false);
+        m.insert(QStringLiteral("bredrUapFromHop"), e->bredr_uap_from_hop ? true : false);
+        m.insert(QStringLiteral("afhMap"), QString::fromUtf8(e->afh_map));
+        m.insert(QStringLiteral("afhUsed"), (int)e->afh_used);
+        m.insert(QStringLiteral("afhUnused"), (int)e->afh_unused);
         list.append(m);
     }
     emit devicesUpdated(list);

@@ -47,6 +47,8 @@ extern "C" {
 #define BACKEND_APPEARANCE_TEXT_LEN 48
 #define BACKEND_FLAGS_TEXT_LEN  64
 #define BACKEND_COD_TEXT_LEN    96
+#define BACKEND_CLOCK_TEXT_LEN  16
+#define BACKEND_AFH_TEXT_LEN    80 /* 79 channels + NUL */
 #define BACKEND_DETAIL_KEY_LEN  40
 #define BACKEND_DETAIL_VAL_LEN  192
 #define BACKEND_DETAIL_MAX      32
@@ -133,6 +135,15 @@ typedef struct
     int      lt_slot;               /**< BR/EDR member: 255 = central, 0..7 =
                                          LT_ADDR; -1 otherwise */
     int      inquiry;               /**< BR/EDR connection row for GIAC/LIAC */
+    /* BR/EDR piconet (connection rows): full clock and AFH channel map
+     * recovered from the hop sequence. */
+    char     bredr_clock[BACKEND_CLOCK_TEXT_LEN]; /**< "0x1234560", "solving" or "--" */
+    int      bredr_clock_valid;     /**< full clock locked */
+    int      bredr_uap_from_hop;    /**< UAP chosen from hop evidence */
+    char     afh_map[BACKEND_AFH_TEXT_LEN]; /**< per channel 0..78: '#' used,
+                                         '.' unused, '?' unknown */
+    int      afh_used;              /**< channels known used */
+    int      afh_unused;            /**< channels known unused */
 } backend_entity_t;
 
 /**

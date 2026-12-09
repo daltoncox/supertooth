@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "bredr_clock_recovery.h"
 #include "bredr_codec.h"
@@ -54,10 +55,132 @@ void bredr_registry_init(bredr_registry_t *r, const bredr_registry_config_t *cfg
     pthread_mutex_init(&r->lock, NULL);
 }
 
+static double mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* ---------------------------------------------------------------------------
+ * Hop solver
+ * ---------------------------------------------------------------------------*/
+
+static bredr_connection_t *conn_find(const bredr_registry_t *r, uint32_t lap);
+
+/* Solve windows off the ingest path; results are applied under the lock and
+ * dropped by the link if it moved on meanwhile (hop_gen). */
+static void *hop_thread_main(void *arg)
+{
+    bredr_registry_t *r = (bredr_registry_t *)arg;
+    uint32_t *scratch = (uint32_t *)malloc(sizeof(uint32_t) * BREDR_HOP_SCRATCH);
+    bredr_hop_job_t job;
+    LOCK(r);
+    while (!r->hop_stop)
+    {
+        if (r->hop_count == 0u)
+        {
+            pthread_cond_wait(&r->hop_cond, &r->lock);
+            continue;
+        }
+        job = r->hop_queue[r->hop_head];
+        r->hop_head = (r->hop_head + 1u) % BREDR_REGISTRY_HOP_QUEUE;
+        r->hop_count--;
+        UNLOCK(r);
+        double t0 = mono_ms();
+        if (scratch)
+            bredr_hop_run_job(&job, scratch);
+        double dt = mono_ms() - t0;
+        LOCK(r);
+        r->hop_jobs++;
+        r->hop_solve_ms += dt;
+        bredr_connection_t *c = conn_find(r, job.lap);
+        if (c && scratch)
+            bredr_link_hop_apply(c->link, &job);
+        else if (c)
+            c->link->hop_job_pending = 0;
+    }
+    UNLOCK(r);
+    free(scratch);
+    return NULL;
+}
+
+/* Hand @p c's next full window to the solver (caller holds the lock). */
+static void hop_dispatch(bredr_registry_t *r, bredr_connection_t *c)
+{
+    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_OFF)
+        return;
+    bredr_hop_job_t job;
+    if (!bredr_link_hop_take_job(c->link, &job))
+        return;
+
+    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_INLINE)
+    {
+        if (!r->hop_scratch)
+            r->hop_scratch = (uint32_t *)malloc(sizeof(uint32_t) * BREDR_HOP_SCRATCH);
+        if (!r->hop_scratch)
+        {
+            c->link->hop_job_pending = 0;
+            return;
+        }
+        double t0 = mono_ms();
+        bredr_hop_run_job(&job, r->hop_scratch);
+        r->hop_solve_ms += mono_ms() - t0;
+        r->hop_jobs++;
+        bredr_link_hop_apply(c->link, &job);
+        return;
+    }
+
+    if (!r->hop_queue)
+        r->hop_queue = (bredr_hop_job_t *)calloc(BREDR_REGISTRY_HOP_QUEUE,
+                                                 sizeof(bredr_hop_job_t));
+    if (r->hop_queue && !r->hop_thread_started)
+    {
+        pthread_cond_init(&r->hop_cond, NULL);
+        r->hop_thread_started =
+            pthread_create(&r->hop_thread, NULL, hop_thread_main, r) == 0;
+        if (!r->hop_thread_started)
+            pthread_cond_destroy(&r->hop_cond);
+    }
+    if (!r->hop_queue || !r->hop_thread_started ||
+        r->hop_count == BREDR_REGISTRY_HOP_QUEUE)
+    {
+        c->link->hop_job_pending = 0; /* drop this window */
+        return;
+    }
+    r->hop_queue[(r->hop_head + r->hop_count) % BREDR_REGISTRY_HOP_QUEUE] = job;
+    r->hop_count++;
+    pthread_cond_signal(&r->hop_cond);
+}
+
+void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
+                              double *ms)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    if (jobs)
+        *jobs = r->hop_jobs;
+    if (ms)
+        *ms = r->hop_solve_ms;
+    UNLOCK(r);
+}
+
 void bredr_registry_free(bredr_registry_t *r)
 {
     if (!r)
         return;
+    if (r->hop_thread_started)
+    {
+        LOCK(r);
+        r->hop_stop = 1;
+        pthread_cond_signal(&r->hop_cond);
+        UNLOCK(r);
+        pthread_join(r->hop_thread, NULL);
+        pthread_cond_destroy(&r->hop_cond);
+    }
+    free(r->hop_queue);
+    free(r->hop_scratch);
     for (size_t i = 0; i < r->conns_count; i++)
         free(r->conns[i].link);
     free(r->conns);
@@ -166,6 +289,13 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
 
+    s->hop_state = p->hop_state;
+    s->clk27_valid = bredr_link_clk27(p, &s->clk27_1);
+    s->uap_from_hop = p->hop_uap_solved;
+    s->afh_used = bredr_link_afh_map(p, s->afh_map);
+    for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
+        s->afh_unused += s->afh_map[ch] == BREDR_AFH_UNUSED;
+
     s->central_device_id = c->device_id_central;
     memcpy(s->peripheral_device_id, c->device_id_peripheral,
            sizeof(s->peripheral_device_id));
@@ -241,6 +371,7 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
     int is_newest = bredr_link_add_packet(c->link, event);
     if (is_newest_out)
         *is_newest_out = is_newest;
+    hop_dispatch(r, c);
 
     /* Materialize member rows at ingest so polling stays a pure read. */
     if (c->link->central_pkts > 0u)

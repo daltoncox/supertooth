@@ -97,6 +97,12 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.crcInitConfirmed =
         m.value(QStringLiteral("crcInitConfirmed")).toBool() ? 1 : 0;
     r.crcInitCandidates = m.value(QStringLiteral("crcInitCandidates")).toInt();
+    r.bredrClock = m.value(QStringLiteral("bredrClock")).toString();
+    r.bredrClockValid = m.value(QStringLiteral("bredrClockValid")).toBool() ? 1 : 0;
+    r.bredrUapFromHop = m.value(QStringLiteral("bredrUapFromHop")).toBool() ? 1 : 0;
+    r.afhMap = m.value(QStringLiteral("afhMap")).toString();
+    r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
+    r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
     r.node.kind = m.value(QStringLiteral("kind")).toInt();
     r.node.id = (uint64_t)r.id;
     r.node.group_id = m.value(QStringLiteral("groupId")).toULongLong();
@@ -343,6 +349,25 @@ QVariantList DeviceListModel::detailFor(int index) const
         QString::number(r.lastRate) + QStringLiteral("/s"));
     add(QStringLiteral("First seen"), formatLastSeen(r.firstSeenMs));
     add(QStringLiteral("Last seen"),  formatLastSeen(r.lastSeenMs));
+
+    if (isPiconetConnection(r))
+    {
+        add(QStringLiteral("Piconet CLK"),
+            r.bredrClock.isEmpty() ? QStringLiteral("--") : r.bredrClock);
+        if (r.bredrUapFromHop)
+            add(QStringLiteral("UAP source"), QStringLiteral("hop sequence"));
+        if (r.bredrClockValid)
+        {
+            add(QStringLiteral("AFH channels"),
+                QStringLiteral("%1 used, %2 unused, %3 unknown")
+                    .arg(r.afhUsed).arg(r.afhUnused)
+                    .arg(79 - r.afhUsed - r.afhUnused));
+            /* Rows of 20 channels so the map fits the detail pane. */
+            for (int ch = 0; ch < r.afhMap.size(); ch += 20)
+                add(QStringLiteral("AFH ch %1-%2").arg(ch).arg(qMin(ch + 19, 78)),
+                    r.afhMap.mid(ch, 20));
+        }
+    }
 
     if (r.proto == QStringLiteral("LE") && r.device == QStringLiteral("connection"))
     {

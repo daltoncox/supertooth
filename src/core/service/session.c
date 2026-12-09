@@ -855,6 +855,8 @@ int session_destroy(session_t *session)
     session->chan_svc_running = 0;
     atomic_store_explicit(&session->shutdown_requested, 0u, memory_order_release);
 
+    bredr_registry_hop_stats(&session->bredr_registry, &session->bredr_hop_jobs,
+                             &session->bredr_hop_ms);
     ble_registry_free(&session->ble_registry);
     bredr_registry_free(&session->bredr_registry);
     session->ble_collector_dropped =
@@ -908,7 +910,11 @@ static void session_process_bredr_event(session_t *session, const bredr_event_t 
         snapshot.id != 0u)
     {
         if (!packet_is_newest)
+        {
+            /* Clocks are those of the newest packet, not this one. */
             snapshot.clk_known = 0;
+            snapshot.clk27_valid = 0;
+        }
         snapshot_ptr = &snapshot;
     }
 
@@ -928,6 +934,19 @@ size_t session_get_bredr_connections(const session_t *session,
 {
     if (!session) return 0u;
     return bredr_registry_get_connections(&session->bredr_registry, out, max);
+}
+
+void session_bredr_hop_stats(const session_t *session, unsigned long *jobs,
+                             double *ms)
+{
+    if (!session) return;
+    if (session->torn_down)
+    {
+        if (jobs) *jobs = session->bredr_hop_jobs;
+        if (ms) *ms = session->bredr_hop_ms;
+        return;
+    }
+    bredr_registry_hop_stats(&session->bredr_registry, jobs, ms);
 }
 
 size_t session_get_ble_devices(const session_t *session,

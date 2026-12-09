@@ -54,6 +54,7 @@ void bredr_recovery_reset(bredr_link_t *link)
     link->drift_candidate = 0;
     link->recovery_first_pkt_time = 0u;
     link->recovery_got_first_packet = 0;
+    bredr_link_hop_reset(link);
 }
 
 /* Slot-role sanity: the central transmits in even slots (CLK1 0), the
@@ -340,6 +341,7 @@ static int recover_clock_drift(bredr_link_t *link, const bredr_frame_t *frame,
 
     /* Base hit, or the same drift confirmed by a second packet. */
     link->clock_offset = (link->clock_offset + delta + 64) % 64;
+    link->clock_offset_total += delta;
     link->drift_candidate = 0;
     if (link->tracking_state < 5)
         link->tracking_state++;

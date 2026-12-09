@@ -135,6 +135,15 @@ typedef struct {
 
     uint64_t central_device_id;     /**< linkage to member device */
     uint64_t peripheral_device_id[8]; /**< linkage to member devices */
+
+    /* Hop sequence (bredr_hop.h). */
+    int      hop_state;             /**< 0 idle, 1 searching, 2 full clock locked */
+    int      clk27_valid;           /**< nonzero once the full clock is locked */
+    uint32_t clk27_1;               /**< central CLK27-1 at the newest packet */
+    int      uap_from_hop;          /**< UAP chosen from hop evidence */
+    uint8_t  afh_map[79];           /**< per RF channel: 0 unknown, 1 used, 2 unused */
+    int      afh_used;              /**< channels known used */
+    int      afh_unused;            /**< channels known unused */
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------

@@ -502,7 +502,14 @@ static void print_debug_summary(session_t *session, bool want_ble,
         printf("  BLE frames confirmed : %lu\n", confirmed);
     }
     if (want_bredr)
+    {
+        unsigned long hop_jobs = 0;
+        double hop_ms = 0.0;
         printf("  BR/EDR frames emitted: %lu\n", session_bredr_frame_count(session));
+        session_bredr_hop_stats(session, &hop_jobs, &hop_ms);
+        printf("  BR/EDR hop windows   : %lu solved, %.0f ms CPU (%.1f ms each)\n",
+               hop_jobs, hop_ms, hop_jobs ? hop_ms / (double)hop_jobs : 0.0);
+    }
     session_collector_dropped(session, want_ble ? &ble_dropped : NULL,
                               want_bredr ? &bredr_dropped : NULL);
     if (want_ble)
@@ -582,9 +589,11 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
     else
     {
         if (g_opts.view == APP_OUTPUT_MODE_SUMMARY)
-            app_summary_view_print_header();
+            app_summary_view_print_header(mode_decodes_bredr(mode) &&
+                                          !mode_decodes_le(mode));
         else if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
-            device_view = app_device_view_start(session);
+            device_view = app_device_view_start(
+                session, mode_decodes_bredr(mode) && !mode_decodes_le(mode));
 
         result = session_run(session);
 

@@ -35,6 +35,10 @@
 #define SUM_SRC_W   17u
 #define SUM_DST_W   17u
 #define SUM_TYPE_W  14u
+#define SUM_CLK_W   10u
+
+/* Clock column enabled (set once by the header, before any row). */
+static bool s_clock_column;
 
 static void fmt_time(const rx_metadata_t *meta, char *out, size_t n)
 {
@@ -111,20 +115,29 @@ static void print_row(unsigned long no,
                       const char *time_s, const char *rssi_s,
                       const char *proto, unsigned int ch,
                       const char *addr, const char *src,
-                      const char *dst, const char *type)
+                      const char *dst, const char *type, const char *clk)
 {
     /* Precision caps (%.Ns) truncate over-long fields so each packet stays
      * on exactly one line. */
-    printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s\n",
-           no, time_s, rssi_s, proto, ch, addr, src, dst, type);
+    if (s_clock_column)
+        printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s %-10.10s\n",
+               no, time_s, rssi_s, proto, ch, addr, src, dst, type, clk ? clk : "--");
+    else
+        printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s\n",
+               no, time_s, rssi_s, proto, ch, addr, src, dst, type);
 }
 
-void app_summary_view_print_header(void)
+void app_summary_view_print_header(bool clock_column)
 {
-    printf("%-6s %-12s %-6s %-8s %-3s %-20s %-17s %-17s %-14s\n",
+    s_clock_column = clock_column;
+    printf("%-6s %-12s %-6s %-8s %-3s %-20s %-17s %-17s %-14s",
            "No.", "Time", "RSSI", "Protocol", "Ch",
            "Address", "Source", "Destination", "Type");
-    printf("------ ------------ ------ -------- --- -------------------- ----------------- ----------------- --------------\n");
+    if (clock_column)
+        printf(" %-10s", "Clock");
+    printf("\n");
+    printf("------ ------------ ------ -------- --- -------------------- ----------------- ----------------- --------------%s\n",
+           clock_column ? " ----------" : "");
 }
 
 void app_summary_view_print_ble_decode_fail(unsigned long packet_no,
@@ -138,7 +151,7 @@ void app_summary_view_print_ble_decode_fail(unsigned long packet_no,
     snprintf(addr, sizeof(addr), "0x%08" PRIX32, event->frame.access_address);
 
     print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-              addr, "--", "--", "DECODE_FAIL");
+              addr, "--", "--", "DECODE_FAIL", NULL);
 }
 
 void app_summary_view_print_ble(unsigned long packet_no,
@@ -162,7 +175,7 @@ void app_summary_view_print_ble(unsigned long packet_no,
     if (!pkt.is_adv_pdu)
     {
         print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-                  addr, "--", "--", "LL_DATA");
+                  addr, "--", "--", "LL_DATA", NULL);
         return;
     }
 
@@ -171,7 +184,7 @@ void app_summary_view_print_ble(unsigned long packet_no,
     ble_src_dst(&pkt.pdu.adv, src, sizeof(src), dst, sizeof(dst));
 
     print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-              addr, src, dst, type);
+              addr, src, dst, type, NULL);
 }
 
 void app_summary_view_print_bredr(unsigned long packet_no,
@@ -202,9 +215,12 @@ void app_summary_view_print_bredr(unsigned long packet_no,
         bredr_format_direction(&pkt.header, connection->central_clk_1_6,
                                src, sizeof(src), dst, sizeof(dst));
     }
+    char clk[16] = "--";
     if (bredr_lap_is_inquiry(lap))
         snprintf(type, sizeof(type), "INQUIRY");
+    else if (connection)
+        bredr_format_clock(connection, clk, sizeof(clk));
 
     print_row(packet_no, time_s, rssi_s, "BR/EDR", m->channel_index,
-              addr, src, dst, type);
+              addr, src, dst, type, clk);
 }

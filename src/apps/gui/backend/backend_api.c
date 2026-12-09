@@ -753,6 +753,12 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
             add_detail(&row, "CLK1-6", "%u", connection->central_clk_1_6);
         else
             add_detail(&row, "CLK1-6", "??");
+        char clk[16];
+        bredr_format_clock(connection, clk, sizeof(clk));
+        add_detail(&row, "CLK", "%s", clk);
+        if (connection->clk27_valid)
+            add_detail(&row, "AFH Channels", "%d used, %d unused",
+                       connection->afh_used, connection->afh_unused);
         add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
     }
     add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
@@ -1063,6 +1069,12 @@ size_t backend_session_poll_entities(backend_session_t *session,
         e->group_id = e->id;
         e->lt_slot = DEVICE_LIST_LT_NONE;
         e->inquiry = bredr_lap_is_inquiry(bp[i].lap);
+        bredr_format_clock(&bp[i], e->bredr_clock, sizeof(e->bredr_clock));
+        e->bredr_clock_valid = bp[i].clk27_valid;
+        e->bredr_uap_from_hop = bp[i].uap_from_hop;
+        bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
+        e->afh_used = bp[i].afh_used;
+        e->afh_unused = bp[i].afh_unused;
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {
