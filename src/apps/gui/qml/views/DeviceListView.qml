@@ -23,7 +23,7 @@ Item {
     // re-sort (header click or the 1 Hz tick re-ordering volatile RSSI/rate)
     // keeps the same device highlighted instead of latching onto whichever
     // device lands at the old row number. deviceId 0 means "no selection".
-    property int selectedDeviceId: 0
+    property real selectedDeviceId: 0  // 64-bit entity id; exact as a double
 
     // Selectable chart time window (seconds). Defaults to 60s.
     property real chartRangeSec: 60.0

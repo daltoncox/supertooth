@@ -1,6 +1,7 @@
 #ifndef RADIO_COMMON_H
 #define RADIO_COMMON_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -80,7 +81,7 @@ const char *radio_device_type_name(radio_device_type_t type);
  * Whether @p type names a live radio (HackRF/bladeRF when compiled in).
  * File replay is not a live radio.
  */
-int radio_device_type_is_live(radio_device_type_t type);
+bool radio_device_type_is_live(radio_device_type_t type);
 
 /**
  * Parse a `-g/--gain` argument for @p type into @p out.
@@ -134,7 +135,7 @@ void radio_close(radio_device_t *device);
  * is done), 0 while samples are still flowing or for live radios. Lets the
  * session run loop exit cleanly at EOF without knowing backend types.
  */
-int radio_is_finished(radio_device_t *device);
+bool radio_is_finished(radio_device_t *device);
 
 /**
  * Select file-replay behavior (no-op for live radios):

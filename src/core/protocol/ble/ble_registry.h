@@ -21,6 +21,7 @@
 #ifndef BLE_REGISTRY_H
 #define BLE_REGISTRY_H
 
+#include "packet_rate.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -76,6 +77,7 @@ typedef struct {
     uint64_t device_id_central, device_id_peripheral;
     rssi_tracker_t rssi;        /**< data-frame RSSI. */
     uint64_t first_seen_ms, last_seen_ms;
+    packet_rate_t rate;         /**< by wall-clock second */
 } ble_connection_t;
 
 /** One advertiser device row. */
@@ -88,6 +90,7 @@ typedef struct {
     ble_adv_info_t adv_info;    /**< merged advertised services/caps. */
     rssi_tracker_t rssi;
     uint64_t first_seen_ms, last_seen_ms;
+    packet_rate_t rate;         /**< by wall-clock second */
     unsigned long total_packets;
 } ble_device_entry_t;
 

@@ -323,7 +323,7 @@ void ReceiverController::pollDevices()
     {
         const backend_entity_t *e = &buf[i];
         QVariantMap m;
-        m.insert(QStringLiteral("id"), (int)e->id);
+        m.insert(QStringLiteral("id"), (qint64)e->id);
         m.insert(QStringLiteral("kind"), e->kind);
         m.insert(QStringLiteral("inquiry"), e->inquiry != 0);
         m.insert(QStringLiteral("proto"), QString::fromUtf8(e->proto));
@@ -342,6 +342,7 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("firstSeenMs"), (qlonglong)e->first_seen_ms);
         m.insert(QStringLiteral("lastSeenMs"), (qlonglong)e->last_seen_ms);
         m.insert(QStringLiteral("packetsSeen"), (qulonglong)e->total_packets);
+        m.insert(QStringLiteral("packetRate"), (int)e->packet_rate);
         m.insert(QStringLiteral("crcInit"), (qulonglong)e->crc_init);
         m.insert(QStringLiteral("crcInitConfirmed"), e->crc_init_confirmed ? true : false);
         m.insert(QStringLiteral("crcInitCandidates"), (int)e->crc_init_candidates);

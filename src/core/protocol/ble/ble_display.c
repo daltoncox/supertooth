@@ -13,7 +13,7 @@
 #include <stdio.h>
 
 #define RAND_ADDR_STATIC 0x03u
-#define RAND_ADDR_RPA 0x02u
+#define RAND_ADDR_RPA 0x01u /* top two address bits, Core Vol 6 Part B 1.3 */
 #define RAND_ADDR_NRPA 0x00u
 
 const char *ble_pdu_type_desc(uint8_t pdu_type)

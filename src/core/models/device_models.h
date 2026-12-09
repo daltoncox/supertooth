@@ -89,7 +89,8 @@ typedef enum {
     int            rssi_valid;    /**< 0 => no signal yet (GUI sentinel) */ \
     uint64_t       first_seen_ms; /**< epoch ms, 0 = unknown */ \
     uint64_t       last_seen_ms;  /**< epoch ms, 0 = unknown */ \
-    unsigned long  total_packets  /**< packets attributed to this entity */
+    unsigned long  total_packets; /**< packets attributed to this entity */ \
+    unsigned int   packet_rate    /**< packets in the last complete second */
 
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
@@ -168,8 +169,8 @@ typedef struct {
     int      state;                /**< collecting / confirmed */
     unsigned int candidate_count;  /**< distinct CRCInit candidates accumulated */
 
-    uint64_t device_id_central;    /**< linkage to advertiser device */
-    uint64_t device_id_peripheral; /**< linkage to advertiser device */
+    uint64_t device_id_central;    /**< CONNECT_IND initiator's device row */
+    uint64_t device_id_peripheral; /**< CONNECT_IND advertiser's device row */
 } ble_connection_snapshot_t;
 
 #ifdef __cplusplus

@@ -321,15 +321,16 @@ static void test_connect_ind_linkage(void)
     TEST_ASSERT(n == 2u);
     for (size_t i = 0; i < n; i++)
     {
+        /* AdvA becomes the peripheral, InitA the central. */
         if (devs[i].adv_addr == ble_addr_to_u64(adv_a))
         {
-            TEST_ASSERT(devs[i].id == c.device_id_central);
+            TEST_ASSERT(devs[i].id == c.device_id_peripheral);
             TEST_ASSERT(strcmp(devs[i].addr_type, "STATIC") == 0);
         }
         else
         {
             TEST_ASSERT(devs[i].adv_addr == ble_addr_to_u64(init_a));
-            TEST_ASSERT(devs[i].id == c.device_id_peripheral);
+            TEST_ASSERT(devs[i].id == c.device_id_central);
         }
     }
 

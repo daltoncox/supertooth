@@ -135,6 +135,34 @@ static void test_print_adv(void)
     TEST_ASSERT(strstr(out, "[FAIL]") != NULL);
 }
 
+/* Random-address subtype from the top two bits of the MSB (Core Vol 6
+ * Part B 1.3): 11 static, 01 resolvable, 00 non-resolvable, 10 reserved.
+ * The full view must agree with ble_addr_subtype_name(). */
+static void test_print_addr_subtypes(void)
+{
+    static const struct { uint8_t msb; const char *full; const char *core; } cases[] = {
+        {0xC6u, "(Random Static)", "STATIC"},
+        {0x46u, "(Random Private Resolvable)", "RESOLVABLE"},
+        {0x16u, "(Random Private Non-Resolvable)", "NONRESOLVABLE"},
+        {0x86u, "(Random (Reserved))", "RESERVED"},
+    };
+    static char out[4096];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        ble_packet_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.is_adv_pdu = 1u;
+        pkt.pdu.adv.pdu_type = BLE_PDU_ADV_NONCONN_IND;
+        ble_address_t *addr = &pkt.pdu.adv.payload.adv_nonconn_ind.adv_addr;
+        addr->kind = BLE_ADDR_RANDOM;
+        addr->addr[5] = cases[i].msb;
+        capture_print(&pkt, out, sizeof(out));
+        CHECK(strstr(out, cases[i].full) != NULL, "MSB 0x%02X full view", cases[i].msb);
+        CHECK(strcmp(ble_addr_subtype_name(addr), cases[i].core) == 0,
+              "MSB 0x%02X core label", cases[i].msb);
+    }
+}
+
 static void test_print_data(void)
 {
     static char out[4096];
@@ -168,6 +196,7 @@ int main(void)
     test_pdu_names();
     test_llid_names();
     test_print_adv();
+    test_print_addr_subtypes();
     test_print_data();
 
     return test_finish("test_ble_display");

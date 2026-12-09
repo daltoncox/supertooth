@@ -112,6 +112,7 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     uint32_t rx_clk_1600 = bredr_event_rx_clk_1600(event);
 
     link->total_packets++;
+    packet_rate_add(&link->total_rate, rx_clk_1600 / BREDR_SLOT_CLOCK_HZ);
     int newest = queue_insert_event(link, event);
     if (link->total_packets == 1u)
         link->first_seen = rx_clk_1600;
@@ -136,6 +137,7 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     {
         rssi_tracker_add_frame(&link->central_rssi_track, meta);
         link->central_pkts++;
+        packet_rate_add(&link->central_rate, rx_clk_1600 / BREDR_SLOT_CLOCK_HZ);
     }
     else
     {
@@ -143,6 +145,8 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
         bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr);
         rssi_tracker_add_frame(&link->peripheral_rssi_track[hdr.lt_addr], meta);
         link->peripheral_pkts[hdr.lt_addr]++;
+        packet_rate_add(&link->peripheral_rate[hdr.lt_addr],
+                        rx_clk_1600 / BREDR_SLOT_CLOCK_HZ);
     }
     return 1;
 }

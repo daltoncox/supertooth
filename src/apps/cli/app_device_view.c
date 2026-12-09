@@ -5,8 +5,8 @@
  * Polls the core's protocol-agnostic device/connection snapshots (the same
  * source the GUI's DeviceListView uses) and renders a table whose columns and
  * row derivation mirror the GUI exactly: RSSI, Protocol, Type, Identifier,
- * First Seen, Last Seen, Packet Rate. The 1-second packet rate is derived
- * from the delta of each entity's total packet count between polls.
+ * First Seen, Last Seen, Packet Rate (from the core: packets in the last
+ * complete second).
  *
  * On a TTY the table is redrawn in place (cursor-up + clear of only the table
  * region) so it stays put on screen; when stdout is piped the table is
@@ -30,14 +30,6 @@
 
 /* Capacity for a single poll's merged entity list. */
 #define DEV_VIEW_MAX_ENTITIES 2048u
-/* Capacity of the (kind,id) -> previous-total packet cache used for rate. */
-#define DEV_VIEW_RATE_CACHE   2048u
-
-typedef struct
-{
-    uint64_t       key;          /* (kind << 56) | (id & 0x00FF...FF) */
-    unsigned long  prev_total;
-} rate_cache_entry_t;
 
 /* One merged, display-ready entity row. */
 typedef struct
@@ -69,8 +61,6 @@ struct app_device_view
     _Atomic int stop;
     int         is_tty;
     size_t      prev_lines;   /* lines the last table occupied (TTY redraw) */
-    rate_cache_entry_t *rate_cache;
-    size_t      rate_cache_count;
 };
 
 /* ---------------------------------------------------------------------------
@@ -169,32 +159,6 @@ static int cmp_identifier(const void *a, const void *b)
     return strcmp(ea->identifier, eb->identifier);
 }
 
-/* 1-second packet rate = delta of total_packets since the previous poll. */
-static unsigned int compute_rate(app_device_view_t *v, int kind, uint64_t id,
-                                 unsigned long total)
-{
-    uint64_t key = ((uint64_t)(unsigned int)kind << 56)
-                 | (id & 0x00FFFFFFFFFFFFFFu);
-    for (size_t i = 0; i < v->rate_cache_count; i++)
-    {
-        if (v->rate_cache[i].key == key)
-        {
-            unsigned long prev = v->rate_cache[i].prev_total;
-            v->rate_cache[i].prev_total = total;
-            if (total >= prev)
-                return (unsigned int)(total - prev);
-            return 0u;
-        }
-    }
-    if (v->rate_cache_count < DEV_VIEW_RATE_CACHE)
-    {
-        v->rate_cache[v->rate_cache_count].key = key;
-        v->rate_cache[v->rate_cache_count].prev_total = total;
-        v->rate_cache_count++;
-    }
-    return 0u;
-}
-
 /* ---------------------------------------------------------------------------
  * Poll + render
  * ---------------------------------------------------------------------------*/
@@ -236,6 +200,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         e->first_seen_ms = bd[i].first_seen_ms;
         e->last_seen_ms = bd[i].last_seen_ms;
         e->total_packets = bd[i].total_packets;
+        e->packet_rate = bd[i].packet_rate;
     }
     for (size_t i = 0; i < np && n < cap; i++)
     {
@@ -252,6 +217,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         e->first_seen_ms = bp[i].first_seen_ms;
         e->last_seen_ms = bp[i].last_seen_ms;
         e->total_packets = bp[i].total_packets;
+        e->packet_rate = bp[i].packet_rate;
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {
@@ -272,6 +238,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         e->first_seen_ms = ld[i].first_seen_ms;
         e->last_seen_ms = ld[i].last_seen_ms;
         e->total_packets = ld[i].total_packets;
+        e->packet_rate = ld[i].packet_rate;
     }
     for (size_t i = 0; i < nq && n < cap; i++)
     {
@@ -286,6 +253,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         e->first_seen_ms = lp[i].first_seen_ms;
         e->last_seen_ms = lp[i].last_seen_ms;
         e->total_packets = lp[i].total_packets;
+        e->packet_rate = lp[i].packet_rate;
     }
 
     /* Provisional identifiers (tree tails all ├─) for sorting; the comparator
@@ -383,10 +351,6 @@ static void dev_view_tick(app_device_view_t *v)
     size_t n = collect(v, ents);
     qsort(ents, n, sizeof(*ents), cmp_identifier);
     relabel_tree_prefixes(ents, n);
-    for (size_t i = 0; i < n; i++)
-        ents[i].packet_rate =
-            compute_rate(v, (int)ents[i].node.kind, ents[i].node.id,
-                         ents[i].total_packets);
 
     app_output_lock();
     if (v->is_tty)
@@ -445,17 +409,9 @@ app_device_view_t *app_device_view_start(session_t *session)
     atomic_store(&v->stop, 0);
     v->is_tty = isatty(fileno(stdout));
     v->prev_lines = 0u;
-    v->rate_cache = calloc(DEV_VIEW_RATE_CACHE, sizeof(rate_cache_entry_t));
-    if (!v->rate_cache)
-    {
-        free(v);
-        return NULL;
-    }
-    v->rate_cache_count = 0u;
 
     if (pthread_create(&v->thread, NULL, dev_view_thread, v) != 0)
     {
-        free(v->rate_cache);
         free(v);
         return NULL;
     }
@@ -478,6 +434,5 @@ void app_device_view_stop(app_device_view_t *view)
         fflush(stdout);
     }
 
-    free(view->rate_cache);
     free(view);
 }

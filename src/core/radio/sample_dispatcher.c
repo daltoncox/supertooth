@@ -29,10 +29,10 @@ void sample_block_retain(sample_block_t *block)
     sample_block_acquire(block);
 }
 
-static int sample_block_is_free(const sample_block_t *block)
+static bool sample_block_is_free(const sample_block_t *block)
 {
     if (!block)
-        return 0;
+        return false;
 
     return atomic_load_explicit(&block->refcount, memory_order_acquire) == 0u;
 }

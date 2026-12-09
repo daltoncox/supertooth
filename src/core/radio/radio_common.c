@@ -47,7 +47,7 @@ const char *radio_device_type_name(radio_device_type_t type)
     return ops ? ops->name : NULL;
 }
 
-int radio_device_type_is_live(radio_device_type_t type)
+bool radio_device_type_is_live(radio_device_type_t type)
 {
     const radio_backend_ops_t *ops = radio_backend(type);
     return ops && ops->live;
@@ -270,10 +270,10 @@ void radio_close(radio_device_t *device)
     free(device);
 }
 
-int radio_is_finished(radio_device_t *device)
+bool radio_is_finished(radio_device_t *device)
 {
     if (!device || !device->ops->is_finished)
-        return 0;
+        return false;
     return device->ops->is_finished(device->impl);
 }
 

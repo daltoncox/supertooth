@@ -87,10 +87,10 @@ int main(void)
 
     /* Live-type predicate + type names respect compiled-in backends. */
 #if HAVE_HACKRF
-    TEST_ASSERT(radio_device_type_is_live(RADIO_DEVICE_HACKRF) == 1);
+    TEST_ASSERT(radio_device_type_is_live(RADIO_DEVICE_HACKRF));
     TEST_ASSERT(radio_device_type_name(RADIO_DEVICE_HACKRF) != NULL);
 #else
-    TEST_ASSERT(radio_device_type_is_live(RADIO_DEVICE_HACKRF) == 0);
+    TEST_ASSERT(!radio_device_type_is_live(RADIO_DEVICE_HACKRF));
     TEST_ASSERT(radio_device_type_name(RADIO_DEVICE_HACKRF) == NULL);
 #endif
 #if HAVE_BLADERF

@@ -22,6 +22,7 @@
 #ifndef BREDR_LINK_H
 #define BREDR_LINK_H
 
+#include "packet_rate.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -101,6 +102,11 @@ typedef struct
     unsigned long total_packets;
     unsigned long central_pkts;
     unsigned long peripheral_pkts[BREDR_LT_ADDR_COUNT]; /**< by LT_ADDR */
+    /** Per-second packet rates (by rx_clk_1600 second) for the same three
+     * counters. */
+    packet_rate_t total_rate;
+    packet_rate_t central_rate;
+    packet_rate_t peripheral_rate[BREDR_LT_ADDR_COUNT];
 
     /** rx_clk_1600 of the first / newest packet. */
     uint32_t first_seen;

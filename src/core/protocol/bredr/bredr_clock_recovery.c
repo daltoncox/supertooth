@@ -11,11 +11,15 @@
  * A single surviving candidate also solves the link. The CLK1-6 is then
  * narrowed against recent history and handed to bredr_link_set_uap().
  *
- * Only FHS and DH1/DH3/DH5 payloads are CRC-verified. Known gaps (inherited,
- * kept as-is so recovery behaviour does not change): FEC-coded ACL payloads
- * (DM1/DM3/DM5/DV) and eSCO/SCO payloads are never verified; a DM1 packet
- * prunes every candidate (its payload-header decode always failed, and DM1
- * is one of the types whose failures prune).
+ * FHS and the CRC-bearing ACL payloads (DM1/DH1/DM3/DH3/DM5/DH5) are
+ * CRC-verified. A payload that cannot be verified (DV, AUX1, SCO/eSCO,
+ * truncated, or simply a CRC miss, e.g. encryption) is neutral: it keeps the
+ * candidate. A failed header check prunes, as does an FHS reading whose
+ * fixed-size payload fails FEC or CRC (the type comes from the candidate's
+ * dewhitened header, so this is evidence against that candidate only).
+ * DM payloads are not used to prune: on capture replays that made
+ * permanent clock aliases (e.g. a link active only every 24 slots) win
+ * often enough to produce wrong UAPs.
  *
  * Once locked, tracking verifies each header against the tracked offset and
  * its +-1/+-2 neighbours (see recover_clock_drift).
@@ -82,7 +86,7 @@ static recovery_verdict_t verify_fhs(const bredr_frame_t *frame, uint8_t clk6,
     unsigned int corrected_bits = 0u;
     if (bredr_fec_decode_2_3(frame->air_payload, air_bits, corrected,
                              &corrected_bits) < 0)
-        return VERDICT_PRUNE;
+        return VERDICT_PRUNE; /* not an FHS under this candidate's header */
 
     /* The packet's own CLK1-6 first, then clocks 32-63 (kept from the
      * reference implementation: inquiry/page FHS responses are whitened
@@ -99,32 +103,16 @@ static recovery_verdict_t verify_fhs(const bredr_frame_t *frame, uint8_t clk6,
     return VERDICT_PRUNE;
 }
 
-/* DH1/DH3/DH5: unprotected ACL payload; the payload header gives the length,
- * then the CRC is checked. */
-static recovery_verdict_t verify_dh(const bredr_frame_t *frame,
-                                    const bredr_type_info_t *info,
-                                    uint8_t clk6, uint8_t uap)
+/* CRC-bearing ACL payloads (DM* behind 2/3 FEC, DH* unprotected): decode as
+ * the display path does and confirm on a CRC match. Anything short of a
+ * match (truncation, FEC failure, bad length, encrypted CRC) is neutral. */
+static recovery_verdict_t verify_acl(const bredr_frame_t *frame, uint8_t clk6,
+                                     uint8_t uap)
 {
-    unsigned int size = frame->air_payload_bits;
-    unsigned int hdr_bytes = info->acl_header_bytes;
-    if (size < hdr_bytes * 8u)
+    bredr_packet_t pkt;
+    if (bredr_decode_frame(frame, uap, clk6, &pkt) < 0)
         return VERDICT_KEEP;
-
-    uint8_t payload[BREDR_MAX_AIR_PAYLOAD_BYTES];
-    bredr_whiten(frame->air_payload, hdr_bytes * 8u, clk6,
-                 BREDR_PAYLOAD_WHITENING_OFFSET, payload, sizeof(payload));
-    unsigned int length = bt_bits_read(payload, 3u, hdr_bytes == 2u ? 10u : 5u);
-    if (length > info->acl_max_user_bytes)
-        return VERDICT_KEEP;
-
-    unsigned int data_bytes = hdr_bytes + length;
-    unsigned int total_bits = (data_bytes + BREDR_CRC_BYTES) * 8u;
-    if (total_bits > size)
-        return VERDICT_KEEP;
-
-    bredr_whiten(frame->air_payload, total_bits, clk6,
-                 BREDR_PAYLOAD_WHITENING_OFFSET, payload, sizeof(payload));
-    return bredr_payload_crc_matches(payload, data_bytes, uap) ? VERDICT_CONFIRM
+    return (pkt.payload.acl.has_crc && pkt.payload.acl.crc_ok) ? VERDICT_CONFIRM
                                                                : VERDICT_KEEP;
 }
 
@@ -140,13 +128,10 @@ static recovery_verdict_t verify_payload(const bredr_frame_t *frame,
     {
     case BREDR_PT_FHS:
         return verify_fhs(frame, clk6, uap);
-    case BREDR_PT_DH1:
-    case BREDR_PT_DH3:
-    case BREDR_PT_DH5:
-        return verify_dh(frame, bredr_type_info(type), clk6, uap);
-    case BREDR_PT_DM1:
-        return VERDICT_PRUNE; /* see "Known gaps" above */
     default:
+        if (bredr_type_info(type)->family == BREDR_PAYLOAD_FAMILY_ACL &&
+            bredr_type_info(type)->has_crc)
+            return verify_acl(frame, clk6, uap);
         return VERDICT_KEEP;
     }
 }
@@ -160,6 +145,13 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
                                       const bredr_frame_t *frame,
                                       uint32_t clkn)
 {
+    /* Recovery is only driven by an error-free header. The FEC error count
+     * does not depend on CLK1-6, so a header with errors says nothing about
+     * any candidate: skip it rather than prune them all. */
+    bredr_decoded_header_t probe;
+    if (bredr_header_decode(frame, 0u, BREDR_HEADER_FEC_STRICT, &probe) < 0)
+        return 0;
+
     uint32_t clk1 = clkn >> 1;
     if (!link->recovery_got_first_packet)
         link->recovery_first_pkt_time = clk1;
@@ -172,21 +164,17 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
             continue;
 
         uint8_t clk6 = (uint8_t)((count + (int)(clk1 - link->recovery_first_pkt_time)) & 0x3F);
-        recovery_verdict_t verdict = VERDICT_PRUNE;
-        uint8_t uap = 0u;
-
-        /* Recovery is only driven by an error-free header. */
         bredr_decoded_header_t hdr;
-        if (bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_STRICT, &hdr) >= 0)
-        {
-            uap = bredr_header_uap(&hdr);
-            if (!link->recovery_got_first_packet ||
-                uap == (uint8_t)link->recovery_candidates[count])
-                verdict = verify_payload(frame, clk6, hdr.type, uap);
-            if ((link->uap_valid && uap != link->uap) ||
-                !header_plausible(&hdr, clk6))
-                verdict = VERDICT_PRUNE;
-        }
+        (void)bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_STRICT, &hdr);
+        uint8_t uap = bredr_header_uap(&hdr);
+
+        recovery_verdict_t verdict = VERDICT_PRUNE;
+        if (!link->recovery_got_first_packet ||
+            uap == (uint8_t)link->recovery_candidates[count])
+            verdict = verify_payload(frame, clk6, hdr.type, uap);
+        if ((link->uap_valid && uap != link->uap) ||
+            !header_plausible(&hdr, clk6))
+            verdict = VERDICT_PRUNE;
 
         switch (verdict)
         {
@@ -226,8 +214,10 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
 
 /* Keep only the CLK1-6 candidates under which the link's recent header
  * packets also pass their HEC (CLK1-6 advances one tick per slot). Returns
- * the surviving count. A history packet whose header fails FEC prunes every
- * candidate (inherited behaviour). */
+ * the surviving count. A history header with too many FEC errors carries no
+ * clock evidence (the error count does not depend on CLK1-6) and is skipped;
+ * one that decodes but matches no candidate still empties the set, which is
+ * the guard against locking a wrong UAP. */
 static int narrow_clock_via_history(const bredr_link_t *link,
                                     const bredr_event_t *cur_event,
                                     uint8_t uap, int candidates[64], int n)
@@ -247,7 +237,9 @@ static int narrow_clock_via_history(const bredr_link_t *link,
         uint32_t age = cur_clk - bredr_event_rx_clk_1600(hist);
         if (age > CLK6_HISTORY_CUTOFF_SLOTS)
             break;
-        if (!hist->frame.has_header)
+        bredr_decoded_header_t probe;
+        if (bredr_header_decode(&hist->frame, 0u, BREDR_HEADER_FEC_TOLERANT,
+                                &probe) < 0)
             continue;
 
         int kept = 0;

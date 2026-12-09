@@ -32,7 +32,7 @@ typedef struct
     void (*close)(void *impl);
 
     /** Optional (NULL = never finishes / no replay mode / not enumerable). */
-    int  (*is_finished)(void *impl);
+    bool (*is_finished)(void *impl);
     void (*set_replay_mode)(void *impl, int exhaustive);
     int  (*list_devices)(char ***out_identifiers, size_t *out_count);
 } radio_backend_ops_t;

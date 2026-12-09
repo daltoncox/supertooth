@@ -77,8 +77,8 @@ public:
 
     Q_INVOKABLE void sortBy(const QString &roleName, Qt::SortOrder order);
 
-    Q_INVOKABLE int rowForDeviceId(int id) const;
-    Q_INVOKABLE int deviceIdAt(int row) const;
+    Q_INVOKABLE int rowForDeviceId(qint64 id) const;
+    Q_INVOKABLE qint64 deviceIdAt(int row) const;
 
     /// Sentinel for "no RSSI yet" (pinned to bottom of any RSSI sort).
     static constexpr double kRssiSentinel = -999.0;
@@ -104,7 +104,7 @@ signals:
 private:
     struct Row
     {
-        int id = 0;                     // stable per-session identity (from core)
+        qint64 id = 0;                  // stable per-session identity (backend entity id)
         QString proto;                  // "BR/EDR" / "LE"
         QString addr;                   // core addr_str
         QString device;                 // core label ("Central"/"LT_ADDR N"/...)
@@ -124,7 +124,7 @@ private:
         qint64 lastSeenMs = 0;
         qint64 firstSeenMs = 0;
         unsigned long packetsSeen = 0;
-        int lastRate = 0;               // packets/sec (poll delta)
+        int lastRate = 0;               // packets in the last complete second (core)
 
         uint32_t crcInit = 0;           // BLE connection CRCInit
         int crcInitConfirmed = 0;       // 0 while still unconfirmed
@@ -161,8 +161,7 @@ private:
     static constexpr int kMaxSeriesPoints = 600;   // ~600 s at 1 Hz
 
     QVector<Row> m_rows;
-    QHash<int, int> m_rowById;          // stable device id -> display row
-    QHash<int, qulonglong> m_prevPackets; // id -> last total_packets (for rate)
+    QHash<qint64, int> m_rowById;          // stable device id -> display row
 
     QString m_sortRoleName = QStringLiteral("identifier");
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;

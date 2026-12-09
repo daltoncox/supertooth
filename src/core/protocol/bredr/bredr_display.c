@@ -143,6 +143,8 @@ static void print_decoded_payload(const bredr_packet_t *packet,
             printf("ACL CRC      : 0x%04X [%s]%s\n", acl->crc,
                    acl->crc_ok ? "PASS" : "FAIL",
                    acl->crc_ok ? "" : " (likely encrypted)");
+        else if (!info->has_crc && packet->status == BREDR_DECODE_FULL_PAYLOAD)
+            printf("ACL CRC      : none (%s carries no CRC)\n", info->name);
         if (packet->status == BREDR_DECODE_FULL_PAYLOAD)
             print_hex_line("ACL Payload", acl->user_payload, acl->length, 24u);
         break;

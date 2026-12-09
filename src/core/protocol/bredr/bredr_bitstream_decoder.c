@@ -19,7 +19,7 @@
 #define TRAILER_BITS (BREDR_AC_BITS - BREDR_AC_DETECT_BITS)
 #define BODY_BITS (BREDR_HEADER_FEC_BITS + BREDR_MAX_AIR_PAYLOAD_BITS)
 
-static int barker_ok(uint64_t window)
+static bool barker_ok(uint64_t window)
 {
     uint64_t b = (window >> 57) & 0x7Fu;
     unsigned int d0 = bt_popcount64(b ^ BARKER_A);

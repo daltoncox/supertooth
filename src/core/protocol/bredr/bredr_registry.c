@@ -28,6 +28,12 @@ static uint64_t clk_to_ms(const bredr_registry_t *r, uint32_t clk)
     return r->epoch_base_ms + (uint64_t)((int64_t)d * 625 / 1000);
 }
 
+/* Current second on the links' slot clock, for packet rates. */
+static uint64_t now_sec(const bredr_registry_t *r)
+{
+    return r->latest_rx_clk / BREDR_SLOT_CLOCK_HZ;
+}
+
 /* ---------------------------------------------------------------------------
  * Lifecycle
  * ---------------------------------------------------------------------------*/
@@ -151,6 +157,7 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->first_seen_ms = clk_to_ms(r, p->first_seen);
     s->last_seen_ms = clk_to_ms(r, p->last_seen);
     s->total_packets = p->total_packets;
+    s->packet_rate = packet_rate_get(&p->total_rate, now_sec(r));
 
     s->lap = p->lap;
     s->uap = p->uap;
@@ -225,6 +232,11 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
     }
 
     apply_idle_reset(r, c, bredr_event_clkn(event));
+    {
+        uint32_t rx_clk = bredr_event_rx_clk_1600(event);
+        if ((int32_t)(rx_clk - r->latest_rx_clk) > 0)
+            r->latest_rx_clk = rx_clk;
+    }
 
     int is_newest = bredr_link_add_packet(c->link, event);
     if (is_newest_out)
@@ -301,6 +313,7 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
             snprintf(s->label, sizeof(s->label), "Central");
             s->rssi_valid = rssi_tracker_average(&p->central_rssi_track, &s->rssi_db);
             s->total_packets = p->central_pkts;
+            s->packet_rate = packet_rate_get(&p->central_rate, now_sec(r));
         }
         else
         {
@@ -308,6 +321,8 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
             s->rssi_valid = rssi_tracker_average(
                 &p->peripheral_rssi_track[d->lt_addr], &s->rssi_db);
             s->total_packets = p->peripheral_pkts[d->lt_addr];
+            s->packet_rate = packet_rate_get(&p->peripheral_rate[d->lt_addr],
+                                             now_sec(r));
         }
         s->first_seen_ms = clk_to_ms(r, p->first_seen);
         s->last_seen_ms = clk_to_ms(r, p->last_seen);

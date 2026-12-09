@@ -298,11 +298,11 @@ void file_radio_close(void *device)
     free(radio);
 }
 
-int file_radio_is_finished(void *device)
+bool file_radio_is_finished(void *device)
 {
     file_radio_t *radio = (file_radio_t *)device;
     if (!radio)
-        return 1;
+        return true;
     return flag_is_set(&radio->finished);
 }
 

@@ -68,6 +68,7 @@ typedef struct bredr_registry {
     uint64_t epoch_base_ms; /**< wall clock at the first packet */
     uint32_t clk_base_1600; /**< rx_clk_1600 at the first packet */
     int has_epoch_base;
+    uint32_t latest_rx_clk; /**< newest rx_clk_1600 submitted: "now" for rates */
     bredr_registry_config_t cfg;
     pthread_mutex_t lock;
 } bredr_registry_t;

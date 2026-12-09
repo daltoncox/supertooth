@@ -255,6 +255,7 @@ static void device_ingest_locked(ble_registry_t *r, const ble_advertiser_event_t
         d->first_seen_ms = now;
     d->last_seen_ms = now;
     d->total_packets++;
+    packet_rate_add(&d->rate, now / 1000u);
 
     if (!isnan(ev->rssi_db))
         rssi_tracker_add(&d->rssi, (double)now / 1000.0, ev->rssi_db, 0u);
@@ -280,8 +281,10 @@ static void device_ingest_locked(ble_registry_t *r, const ble_advertiser_event_t
     if (!c || !init || !adv)
         return;
 
-    c->device_id_central = adv->device_id;
-    c->device_id_peripheral = init_id;
+    /* The initiator (InitA) becomes the central, the advertiser (AdvA)
+     * the peripheral (Core Spec Vol 6, Part B, 4.5). */
+    c->device_id_central = init_id;
+    c->device_id_peripheral = adv->device_id;
     c->link.last_used_seq = ++r->seq;
     if (c->link.state != BLE_CONNECTION_CONFIRMED)
         link_add_candidate(&c->link, ev->conn_crc_init);
@@ -326,6 +329,7 @@ static void fill_connection_snapshot(const ble_registry_t *r,
     s->first_seen_ms = c->first_seen_ms;
     s->last_seen_ms = c->last_seen_ms;
     s->total_packets = e->packets_seen;
+    s->packet_rate = packet_rate_get(&c->rate, now_ms() / 1000u);
     s->access_address = e->access_address;
     s->crc_init_confirmed = (e->state == BLE_CONNECTION_CONFIRMED) ? 1 : 0;
     s->crc_init = e->crc_init;
@@ -431,6 +435,7 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
     {
         accepted = gate_data_pdu(r, c, pdu, pdu_bytes, rx_crc, &crc_init);
         c->last_seen_ms = now_ms();
+        packet_rate_add(&c->rate, c->last_seen_ms / 1000u);
         if (!isnan(event->meta.rssi_dbr))
             rssi_tracker_add_frame(&c->rssi, &event->meta);
         if (touched_out)
@@ -466,6 +471,7 @@ size_t ble_registry_get_devices(const ble_registry_t *r,
 {
     if (!r || !out || max == 0u)
         return 0u;
+    const uint64_t now_sec = now_ms() / 1000u;
     LOCK(r);
     size_t n = 0u;
     for (size_t i = 0; i < r->devices_count && n < max; i++)
@@ -484,6 +490,7 @@ size_t ble_registry_get_devices(const ble_registry_t *r,
         s->first_seen_ms = d->first_seen_ms;
         s->last_seen_ms = d->last_seen_ms;
         s->total_packets = d->total_packets;
+        s->packet_rate = packet_rate_get(&d->rate, now_sec);
         s->adv_addr = d->adv_addr;
         snprintf(s->addr_type, sizeof(s->addr_type), "%s", d->addr_type);
         snprintf(s->name, sizeof(s->name), "%s", d->name);

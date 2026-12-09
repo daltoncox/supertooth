@@ -29,8 +29,9 @@ static const bredr_type_info_t s_type_info[16] = {
     [BREDR_PT_HV1] = SYNC("HV1", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_1_3, 240, 10, 0),
     [BREDR_PT_HV2] = SYNC("HV2", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_2_3, 240, 20, 0),
     [BREDR_PT_HV3] = SYNC("HV3", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_NONE, 256, 30, 32),
-    /* DV: 80 voice bits + a 2/3-FEC data field with a 1-byte header. */
-    [BREDR_PT_DV] = {"DV", BREDR_PAYLOAD_FAMILY_HYBRID, BREDR_FEC_MODE_NONE, 560, 1, 9, true, 0, 0},
+    /* DV: 80 voice bits + a 2/3-FEC data field (1-byte header, up to 9
+     * bytes, CRC: 96 bits in 10 codewords = 150 bits). */
+    [BREDR_PT_DV] = {"DV", BREDR_PAYLOAD_FAMILY_HYBRID, BREDR_FEC_MODE_NONE, 230, 1, 9, true, 0, 0},
     [BREDR_PT_AUX1] = ACL("AUX1", BREDR_FEC_MODE_NONE, 240, 1, 29, false),
     [BREDR_PT_DM3] = ACL("DM3", BREDR_FEC_MODE_2_3, 1500, 2, 121, true),
     [BREDR_PT_DH3] = ACL("DH3", BREDR_FEC_MODE_NONE, 1496, 2, 183, true),
@@ -145,6 +146,36 @@ int bredr_fec_decode_1_3(const uint8_t *input_bits,
     return errors;
 }
 
+/* Decode up to @p blocks (15,10) codewords in order, stopping at the first
+ * uncorrectable one. Sets *good_blocks to the count decoded and returns the
+ * number of single-bit corrections. */
+static int fec_2_3_decode_prefix(const uint8_t *input_bits, unsigned int blocks,
+                                 uint8_t *output_bits, unsigned int *good_blocks)
+{
+    int corrected = 0;
+    unsigned int b = 0u;
+    memset(output_bits, 0, (blocks * 10u + 7u) / 8u);
+    for (; b < blocks; b++)
+    {
+        uint16_t cw = (uint16_t)bt_bits_read(input_bits, b * 15u, 15u);
+        if (fec_2_3_syndrome(cw) != 0u)
+        {
+            /* Single-bit correction: try every bit flip. */
+            unsigned int bit = 0u;
+            while (bit < 15u && fec_2_3_syndrome((uint16_t)(cw ^ (1u << bit))) != 0u)
+                bit++;
+            if (bit == 15u)
+                break;
+            cw ^= (uint16_t)(1u << bit);
+            corrected++;
+        }
+        for (unsigned int i = 0u; i < 10u; i++)
+            bt_bit_or(output_bits, b * 10u + i, (uint8_t)((cw >> i) & 1u));
+    }
+    *good_blocks = b;
+    return corrected;
+}
+
 int bredr_fec_decode_2_3(const uint8_t *input_bits,
                          unsigned int input_bit_count,
                          uint8_t *output_bits,
@@ -155,25 +186,10 @@ int bredr_fec_decode_2_3(const uint8_t *input_bits,
         return -1;
 
     unsigned int blocks = input_bit_count / 15u;
-    int corrected = 0;
-    memset(output_bits, 0, (blocks * 10u + 7u) / 8u);
-    for (unsigned int b = 0u; b < blocks; b++)
-    {
-        uint16_t cw = (uint16_t)bt_bits_read(input_bits, b * 15u, 15u);
-        if (fec_2_3_syndrome(cw) != 0u)
-        {
-            /* Single-bit correction: try every bit flip. */
-            unsigned int bit = 0u;
-            while (bit < 15u && fec_2_3_syndrome((uint16_t)(cw ^ (1u << bit))) != 0u)
-                bit++;
-            if (bit == 15u)
-                return -1;
-            cw ^= (uint16_t)(1u << bit);
-            corrected++;
-        }
-        for (unsigned int i = 0u; i < 10u; i++)
-            bt_bit_or(output_bits, b * 10u + i, (uint8_t)((cw >> i) & 1u));
-    }
+    unsigned int good = 0u;
+    int corrected = fec_2_3_decode_prefix(input_bits, blocks, output_bits, &good);
+    if (good < blocks)
+        return -1;
     *output_bit_count = blocks * 10u;
     return corrected;
 }
@@ -409,19 +425,23 @@ static unsigned int decode_air_payload(const bredr_frame_t *frame,
 
     uint8_t decoded[BREDR_MAX_AIR_PAYLOAD_BYTES];
     unsigned int decoded_bits = 0u;
-    int rc;
     if (info->fec == BREDR_FEC_MODE_1_3)
     {
         n -= n % 3u;
-        rc = n ? bredr_fec_decode_1_3(frame->air_payload, n, decoded, &decoded_bits) : -1;
+        if (!n || bredr_fec_decode_1_3(frame->air_payload, n, decoded, &decoded_bits) < 0)
+            return 0u;
     }
     else
     {
-        n -= n % 15u;
-        rc = n ? bredr_fec_decode_2_3(frame->air_payload, n, decoded, &decoded_bits) : -1;
+        /* The capture runs to the type's maximum, past the end of a shorter
+         * packet: keep the codewords up to the first uncorrectable one and
+         * let the payload length decide whether the packet fits in them. */
+        unsigned int good = 0u;
+        (void)fec_2_3_decode_prefix(frame->air_payload, n / 15u, decoded, &good);
+        decoded_bits = good * 10u;
+        if (!decoded_bits)
+            return 0u;
     }
-    if (rc < 0)
-        return 0u;
     return bredr_whiten(decoded, decoded_bits, clk6,
                         BREDR_PAYLOAD_WHITENING_OFFSET, dst, dst_capacity);
 }

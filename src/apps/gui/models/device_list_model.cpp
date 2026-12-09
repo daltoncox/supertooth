@@ -71,7 +71,7 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
 DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
 {
     Row r;
-    r.id = m.value(QStringLiteral("id")).toInt();
+    r.id = m.value(QStringLiteral("id")).toLongLong();
     r.proto = m.value(QStringLiteral("proto")).toString();
     r.device = m.value(QStringLiteral("device")).toString();
     r.addr = m.value(QStringLiteral("addr")).toString();
@@ -92,6 +92,7 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.lastSeenMs = m.value(QStringLiteral("lastSeenMs")).toLongLong();
     r.firstFrameMs = r.firstSeenMs;
     r.packetsSeen = m.value(QStringLiteral("packetsSeen")).toULongLong();
+    r.lastRate = m.value(QStringLiteral("packetRate")).toInt();
     r.crcInit = (uint32_t)m.value(QStringLiteral("crcInit")).toUInt();
     r.crcInitConfirmed =
         m.value(QStringLiteral("crcInitConfirmed")).toBool() ? 1 : 0;
@@ -107,8 +108,8 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
 QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &rows)
 {
     /* Rows are rebuilt from scratch each poll: carry each entity's RSSI
-     * history and packet count forward by stable id. */
-    QHash<int, QVector<QPointF>> oldSeries;
+     * history forward by stable id. */
+    QHash<qint64, QVector<QPointF>> oldSeries;
     for (const Row &r : m_rows)
         oldSeries.insert(r.id, r.avgSeries);
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -118,11 +119,6 @@ QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &row
     for (const QVariant &v : rows)
     {
         Row r = parseRow(v.toMap());
-
-        const qulonglong prev = m_prevPackets.value(r.id, r.packetsSeen);
-        const qulonglong delta = (r.packetsSeen >= prev) ? (r.packetsSeen - prev) : 0;
-        r.lastRate = (int)qMin(delta, 100000ULL);
-        m_prevPackets[r.id] = r.packetsSeen;
 
         r.avgSeries = oldSeries.value(r.id);
         if (r.rssiValid)
@@ -160,7 +156,7 @@ bool DeviceListModel::hasSameIds(const QVector<Row> &next) const
 {
     if (next.size() != m_rows.size())
         return false;
-    QSet<int> curIds;
+    QSet<qint64> curIds;
     curIds.reserve(m_rows.size());
     for (const Row &r : m_rows)
         curIds.insert(r.id);
@@ -193,15 +189,10 @@ void DeviceListModel::applyMembershipChange(const QVector<Row> &next)
 {
     const int oldSize = m_rows.size();
 
-    QSet<int> newIds;
+    QSet<qint64> newIds;
     newIds.reserve(next.size());
     for (const Row &r : next)
         newIds.insert(r.id);
-
-    // Drop rate history for departed ids so m_prevPackets can't grow
-    // without bound across long captures with heavy device churn.
-    for (auto it = m_prevPackets.begin(); it != m_prevPackets.end();)
-        it = newIds.contains(it.key()) ? std::next(it) : m_prevPackets.erase(it);
 
     // Step 1: precise removals, descending so indexes stay valid.
     for (int i = m_rows.size() - 1; i >= 0; --i)
@@ -216,7 +207,7 @@ void DeviceListModel::applyMembershipChange(const QVector<Row> &next)
     rebuildLookup();
 
     // Step 2: refresh survivor payloads in place (by stable id).
-    QHash<int, Row> freshById;
+    QHash<qint64, Row> freshById;
     freshById.reserve(next.size());
     for (const Row &r : next)
         freshById.insert(r.id, r);
@@ -299,12 +290,11 @@ void DeviceListModel::setRows(const QVariantList &rows)
 
 void DeviceListModel::clear()
 {
-    if (m_rows.isEmpty() && m_prevPackets.isEmpty())
+    if (m_rows.isEmpty())
         return;
     beginResetModel();
     m_rows.clear();
     m_rowById.clear();
-    m_prevPackets.clear();
     endResetModel();
     emit countChanged();
 }
@@ -392,12 +382,12 @@ qint64 DeviceListModel::firstFrameMsFor(int index) const
     return m_rows.at(index).firstFrameMs;
 }
 
-int DeviceListModel::rowForDeviceId(int id) const
+int DeviceListModel::rowForDeviceId(qint64 id) const
 {
     return m_rowById.value(id, -1);
 }
 
-int DeviceListModel::deviceIdAt(int row) const
+qint64 DeviceListModel::deviceIdAt(int row) const
 {
     if (row < 0 || row >= m_rows.size())
         return 0;
@@ -583,7 +573,7 @@ void DeviceListModel::maybeResort()
     if (m_rows.size() < 2)
         return;
 
-    QVector<int> before;
+    QVector<qint64> before;
     before.reserve(m_rows.size());
     for (const Row &r : m_rows)
         before.append(r.id);

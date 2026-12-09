@@ -2,7 +2,7 @@
  * @file test_bredr_codec.c
  * @brief BR/EDR codec: packet-type table, header decode/HEC, whitening,
  *        FEC block counting, address formatting, and full-frame decode of
- *        synthetic DH1/AUX1 packets. Also covers the shared bt_bits helpers.
+ *        synthetic DH1/DM1/DM3/AUX1 packets. Also covers the shared bt_bits helpers.
  */
 
 #include <stdint.h>
@@ -11,59 +11,17 @@
 
 #include "bredr_codec.h"
 #include "bt_bits.h"
+#include "bredr_test_frames.h"
 #include "test_assert.h"
 
 #define UAP 0x47u
 #define CLK6 17u
 
-/* HEC for 10 header bits under @p uap (inverse of the UAP-from-HEC decode). */
-static uint8_t find_hec(uint16_t data, uint8_t uap)
-{
-    for (unsigned int hec = 0; hec < 256u; hec++)
-        if (bredr_decode_uap_from_hec(data, (uint8_t)hec) == uap)
-            return (uint8_t)hec;
-    return 0u;
-}
-
-/* Build a whitened, 1/3-FEC encoded raw header. */
-static uint64_t encode_header(uint8_t lt, uint8_t type, uint8_t flow,
-                              uint8_t arqn, uint8_t seqn, uint8_t uap,
-                              uint8_t clk6)
-{
-    uint16_t data = (uint16_t)(lt | (type << 3) | (flow << 7) | (arqn << 8) |
-                               (seqn << 9));
-    uint32_t bits = data | ((uint32_t)find_hec(data, uap) << 10);
-    uint8_t plain[3] = {(uint8_t)bits, (uint8_t)(bits >> 8), (uint8_t)(bits >> 16)};
-    uint8_t white[3];
-    bredr_whiten(plain, BREDR_HEADER_BITS, clk6, 0u, white, sizeof(white));
-
-    uint64_t raw = 0u;
-    for (unsigned int k = 0; k < BREDR_HEADER_BITS; k++)
-        if (bt_bit_get(white, k))
-            raw |= 7ull << (3u * k);
-    return raw;
-}
-
-/* A single-slot ACL frame carrying @p user bytes (CRC appended). */
+/* A single-slot ACL frame on LT_ADDR 3 carrying @p user bytes. */
 static void build_acl_frame(bredr_frame_t *f, uint8_t type, const uint8_t *user,
                             unsigned int len)
 {
-    memset(f, 0, sizeof(*f));
-    f->phy = RECEIVER_PHY_BR;
-    f->has_header = 1u;
-    f->header_raw = encode_header(3u, type, 1u, 0u, 1u, UAP, CLK6);
-
-    uint8_t payload[32] = {0};
-    payload[0] = (uint8_t)(2u | (1u << 2) | (len << 3)); /* L2CAP start, flow */
-    memcpy(&payload[1], user, len);
-    uint16_t crc = bredr_payload_crc(payload, (1u + len) * 8u, UAP);
-    payload[1u + len] = (uint8_t)crc;
-    payload[2u + len] = (uint8_t)(crc >> 8);
-
-    unsigned int bits = (3u + len) * 8u;
-    bredr_whiten(payload, bits, CLK6, BREDR_PAYLOAD_WHITENING_OFFSET,
-                 f->air_payload, sizeof(f->air_payload));
-    f->air_payload_bits = bits;
+    test_build_acl_frame(f, type, 3u, UAP, CLK6, user, len, 0u);
 }
 
 static void test_type_table(void)
@@ -83,7 +41,7 @@ static void test_type_table(void)
         {BREDR_PT_HV1, "HV1", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_1_3, 240, 0, 0, 10},
         {BREDR_PT_HV2, "HV2", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_2_3, 240, 0, 0, 20},
         {BREDR_PT_HV3, "HV3", BREDR_PAYLOAD_FAMILY_SCO, BREDR_FEC_MODE_NONE, 256, 0, 0, 30},
-        {BREDR_PT_DV, "DV", BREDR_PAYLOAD_FAMILY_HYBRID, BREDR_FEC_MODE_NONE, 560, 1, 9, 0},
+        {BREDR_PT_DV, "DV", BREDR_PAYLOAD_FAMILY_HYBRID, BREDR_FEC_MODE_NONE, 230, 1, 9, 0},
         {BREDR_PT_AUX1, "AUX1", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 240, 1, 29, 0},
         {BREDR_PT_DM3, "DM3", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_2_3, 1500, 2, 121, 0},
         {BREDR_PT_DH3, "DH3", BREDR_PAYLOAD_FAMILY_ACL, BREDR_FEC_MODE_NONE, 1496, 2, 183, 0},
@@ -117,7 +75,7 @@ static void test_header(void)
     bredr_frame_t f;
     memset(&f, 0, sizeof(f));
     f.has_header = 1u;
-    f.header_raw = encode_header(5u, BREDR_PT_DM3, 1u, 1u, 0u, UAP, CLK6);
+    f.header_raw = test_encode_header(5u, BREDR_PT_DM3, 1u, 1u, 0u, UAP, CLK6);
 
     bredr_decoded_header_t h;
     TEST_ASSERT(bredr_header_decode(&f, CLK6, BREDR_HEADER_FEC_STRICT, &h) == 0);
@@ -170,6 +128,9 @@ static void test_format(void)
     TEST_ASSERT(strcmp(buf, "0x151FC475") == 0);
     bredr_format_bdaddr(buf, sizeof(buf), 0x11FC475u, 0x15u, false);
     TEST_ASSERT(strcmp(buf, "0x??1FC475") == 0);
+    /* UAP 0x00 is a real UAP: validity is the flag, never the value. */
+    bredr_format_bdaddr(buf, sizeof(buf), 0x1FC475u, 0x00u, true);
+    TEST_ASSERT(strcmp(buf, "0x001FC475") == 0);
     bredr_format_bdaddr(buf, sizeof(buf), BREDR_LAP_LIAC, 0x99u, false);
     TEST_ASSERT(strcmp(buf, "0x009E8B00") == 0);
 
@@ -205,6 +166,39 @@ static void test_decode_frame(void)
     TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
     TEST_ASSERT(pkt.status == BREDR_DECODE_FULL_PAYLOAD);
     TEST_ASSERT(!pkt.payload.acl.has_crc);
+
+    /* DM1: 2/3-FEC coded; decodes and CRC-checks like DH1, and survives a
+     * single bit error per FEC block. */
+    build_acl_frame(&f, BREDR_PT_DM1, user, sizeof(user));
+    TEST_ASSERT(f.air_payload_bits % 15u == 0u);
+    f.air_payload[0] ^= 0x04u;
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_FULL_PAYLOAD);
+    TEST_ASSERT(pkt.payload.acl.length == sizeof(user));
+    TEST_ASSERT(memcmp(pkt.payload.acl.user_payload, user, sizeof(user)) == 0);
+    TEST_ASSERT(pkt.payload.acl.has_crc && pkt.payload.acl.crc_ok);
+
+    /* As captured: the air bits run on past the packet to the type's
+     * maximum, and that tail is noise that fails FEC. The packet still
+     * decodes from the codewords it actually occupies. */
+    build_acl_frame(&f, BREDR_PT_DM1, user, sizeof(user));
+    for (unsigned int bit = f.air_payload_bits; bit < 240u; bit++)
+        bt_bit_or(f.air_payload, bit, (uint8_t)((bit * 7u) % 3u == 0u));
+    f.air_payload_bits = 240u;
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_FULL_PAYLOAD);
+    TEST_ASSERT(pkt.payload.acl.has_crc && pkt.payload.acl.crc_ok);
+    {
+        uint8_t dec[32];
+        unsigned int nb = 0u;
+        TEST_ASSERT(bredr_fec_decode_2_3(f.air_payload, 240u, dec, &nb) == -1);
+    }
+
+    /* DM3 (two-byte payload header) round-trips too. */
+    test_build_acl_frame(&f, BREDR_PT_DM3, 3u, UAP, CLK6, user, sizeof(user), 0u);
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.payload.acl.length == sizeof(user));
+    TEST_ASSERT(pkt.payload.acl.has_crc && pkt.payload.acl.crc_ok);
 
     /* Truncated: drop the CRC and half the data. */
     build_acl_frame(&f, BREDR_PT_DH1, user, sizeof(user));

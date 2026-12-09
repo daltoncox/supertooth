@@ -998,6 +998,12 @@ int backend_get_default_device(char *out_type_name, size_t type_len,
     return 0;
 }
 
+/* See BACKEND_ID_NS_*: protocol namespace in the high word; 0 stays "none". */
+static uint64_t entity_id(unsigned int ns, uint64_t core_id)
+{
+    return core_id ? ((uint64_t)ns << 32) | (core_id & 0xFFFFFFFFu) : 0u;
+}
+
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max)
 {
@@ -1023,15 +1029,16 @@ size_t backend_session_poll_entities(backend_session_t *session,
     size_t nl = session_get_ble_devices(s, ld, cap);
     size_t nq = session_get_ble_connections(s, lp, cap);
 
-    #define EMIT_BASE(e, snap)                                                \
+    #define EMIT_BASE(e, snap, ns)                                            \
         do {                                                                  \
-            (e)->id = (snap)->id;                                            \
+            (e)->id = entity_id(ns, (snap)->id);                             \
             (e)->kind = (int)(snap)->kind;                                   \
             (e)->rssi_db = (snap)->rssi_db;                                  \
             (e)->rssi_valid = (snap)->rssi_valid;                            \
             (e)->first_seen_ms = (snap)->first_seen_ms;                      \
             (e)->last_seen_ms = (snap)->last_seen_ms;                        \
             (e)->total_packets = (snap)->total_packets;                      \
+            (e)->packet_rate = (snap)->packet_rate;                          \
             snprintf((e)->addr, sizeof((e)->addr), "%s", (snap)->addr_str);  \
         } while (0)
 
@@ -1039,27 +1046,21 @@ size_t backend_session_poll_entities(backend_session_t *session,
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bd[i]);
+        EMIT_BASE(e, &bd[i], BACKEND_ID_NS_BREDR);
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
-        e->group_id = bd[i].connection_id + 100000000u;
+        e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
         e->lt_slot = (int)bd[i].lt_addr;
     }
     for (size_t i = 0; i < np && n < cap; i++)
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bp[i]);
-        /* Disjoint id namespaces: BR/EDR and LE trackers each start their
-         * id counter at 1, so ids collide across protocols (and would also
-         * collide with the GUI's int-keyed maps). Offset each source into its
-         * own int-safe range. */
-        e->id = bp[i].id + 100000000u;
+        EMIT_BASE(e, &bp[i], BACKEND_ID_NS_BREDR);
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
-        /* Piconet linkage: the connection owns its group. Offset the group
-         * the same way so member group_ids resolve to this row's id. */
-        e->group_id = bp[i].id + 100000000u;
+        /* Piconet linkage: the connection owns its group. */
+        e->group_id = e->id;
         e->lt_slot = DEVICE_LIST_LT_NONE;
         e->inquiry = bredr_lap_is_inquiry(bp[i].lap);
     }
@@ -1067,8 +1068,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &ld[i]);
-        e->id = ld[i].id + 200000000u;
+        EMIT_BASE(e, &ld[i], BACKEND_ID_NS_LE);
         snprintf(e->proto, sizeof(e->proto), "LE");
         snprintf(e->device, sizeof(e->device), "%s", ld[i].label);
         snprintf(e->addr_type, sizeof(e->addr_type), "%s", ld[i].addr_type);
@@ -1087,8 +1087,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &lp[i]);
-        e->id = lp[i].id + 300000000u;
+        EMIT_BASE(e, &lp[i], BACKEND_ID_NS_LE);
         snprintf(e->proto, sizeof(e->proto), "LE");
         snprintf(e->device, sizeof(e->device), "%s", lp[i].label);
         e->crc_init = lp[i].crc_init;

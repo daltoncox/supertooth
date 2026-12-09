@@ -93,9 +93,16 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
  * strings are NUL-terminated. The callback receives a pointer valid only for
  * the duration of the call; copy out anything needed.
  */
+/** Entity ids: the BR/EDR and LE registries each number their devices and
+ * connections from 1 with one counter per protocol, so the protocol goes in
+ * the high 32 bits (BACKEND_ID_NS_* << 32 | core id). Unique across
+ * protocols, never 0, and exact as a double (QML numbers). */
+#define BACKEND_ID_NS_BREDR 1u
+#define BACKEND_ID_NS_LE    2u
+
 typedef struct
 {
-    uint64_t id;                       /**< stable entity id (matches core) */
+    uint64_t id;                       /**< stable entity id (see BACKEND_ID_NS_*) */
     int      kind;                    /**< entity_kind_t: 0=BR/EDR dev,
                                           1=BR/EDR connection, 2=BLE dev,
                                           3=BLE connection */
@@ -115,12 +122,13 @@ typedef struct
     int      rssi_valid;              /**< 0 => no signal yet */
     uint64_t first_seen_ms;
     uint64_t last_seen_ms;
-    unsigned long total_packets;       /**< packet rate is derived per poll */
+    unsigned long total_packets;
+    unsigned int  packet_rate;         /**< packets in the last complete second */
     uint32_t crc_init;              /**< BLE connection CRCInit (0 if not found) */
     int      crc_init_confirmed;    /**< 0 while CRCInit is still unconfirmed */
     unsigned int crc_init_candidates; /**< distinct CRCInit candidates accumulated */
     uint64_t group_id;              /**< BR/EDR piconet linkage: member -> owning
-                                         connection_id, connection -> own id,
+                                         connection's id, connection -> own id,
                                          0 = LE (no group) */
     int      lt_slot;               /**< BR/EDR member: 255 = central, 0..7 =
                                          LT_ADDR; -1 otherwise */
