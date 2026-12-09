@@ -298,19 +298,22 @@ static const bredr_hop_track_t *sole_leader(const bredr_hop_hyp_t *hy)
     return lead;
 }
 
-/* Locked: does the re-solved window still put the locked clock near-best? */
+/* Locked: does the re-solved window still put the locked clock near-best?
+ * A window whose near-best list is full is at the noise floor (best not far
+ * above what random clocks reach) and says nothing either way; otherwise the
+ * locked clock is scored directly, so the list's size cap cannot hide it. */
 static void apply_recheck(bredr_link_t *link, const bredr_hop_job_t *job)
 {
     const bredr_hop_fit_t *f = &job->fit[0];
-    if (f->hits < HOP_MIN_HITS)
+    if (f->hits < HOP_MIN_HITS || f->ncand >= BREDR_HOP_TOP)
         return; /* window says nothing */
-    int found = 0;
-    for (int i = 0; i < f->ncand && !found; i++)
-        found = f->cand[i].base == link->hop_base;
-    link->hop_recheck_bad = found ? 0 : link->hop_recheck_bad + 1;
+    int tol = f->hits >= 16 ? f->hits / 8 : 2; /* as in bredr_hop_solve() */
+    int locked = bredr_hop_score(&link->hop_addr, job->obs, job->n, link->hop_base);
+    int ok = locked >= f->hits - tol;
+    link->hop_recheck_bad = ok ? 0 : link->hop_recheck_bad + 1;
     if (hop_debug())
-        fprintf(stderr, "[hop] %06X recheck %s (best %d, %d near-best)\n", link->lap,
-                found ? "ok" : "MISS", f->hits, f->ncand);
+        fprintf(stderr, "[hop] %06X recheck %s (locked %d, best %d, %d near-best)\n",
+                link->lap, ok ? "ok" : "MISS", locked, f->hits, f->ncand);
     if (link->hop_recheck_bad >= HOP_RECHECK_LOSS)
         bredr_link_hop_reset(link);
 }

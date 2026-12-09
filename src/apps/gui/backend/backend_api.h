@@ -190,6 +190,10 @@ void backend_session_destroy(backend_session_t *session);
  *  emits, etc.). Must be called before starting a session. */
 void backend_set_debug(int on);
 
+/** Full-clock solving (piconet CLK27 + AFH map from the hop sequence) for
+ *  the next run; on by default. */
+void backend_session_set_full_clock_solving(backend_session_t *session, int on);
+
 /** BR/EDR access-code bit errors accepted by the next run (0 = exact). */
 void backend_session_set_ac_errors(backend_session_t *session,
                                    unsigned int max_ac_errors);

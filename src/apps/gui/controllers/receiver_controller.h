@@ -53,6 +53,7 @@ public:
      *  - enableLe     hybrid only: decode LE over the BR/EDR span (true)
      *  - enforceCrc   drop LE frames whose CRC fails (true)
      *  - acErrors     max BR/EDR access-code bit errors (0 = strict)
+     *  - fullClockSolving  BR/EDR full clock + AFH map from hops (true)
      *  - hackrfLna, hackrfVga, hackrfAmp   HackRF gains (24, 18, false)
      *  - bladerfGain  bladeRF overall RX gain dB (30)
      * Gains are clamped to each device's grid by the backend.

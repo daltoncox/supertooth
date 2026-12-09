@@ -32,7 +32,7 @@ enum
     CLI_F_VIEW      = 1u << 0, /**< -v/--view */
     CLI_F_DECODE    = 1u << 1, /**< --exhaustive, --pfb-threads */
     CLI_F_LE        = 1u << 2, /**< --enforce-crc */
-    CLI_F_BREDR     = 1u << 3, /**< --ac-errors */
+    CLI_F_BREDR     = 1u << 3, /**< --ac-errors, --full-clock-solving */
     CLI_F_LAP       = 1u << 4, /**< -l/--lap */
     CLI_F_LE_WINDOW = 1u << 5, /**< -c/-b count LE channels, not BR/EDR */
 };
@@ -64,6 +64,7 @@ typedef struct
 
     bool enforce_crc;
     unsigned int ac_errors;
+    bool full_clock_solving;   /**< hop-sequence CLK27 / AFH (default on) */
     bool lap_filter_enabled;
     uint32_t lap_filter;
 } cli_opts_t;

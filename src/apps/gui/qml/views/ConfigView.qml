@@ -19,6 +19,9 @@ Rectangle {
     // Maximum BR/EDR access-code bit errors tolerated by the bitstream decoder.
     // 0 (default) = strict, byte-perfect access-code match.
     property int acErrors: 0
+    // Recover each piconet's full clock and AFH map from its hop sequence.
+    // Default on, matching the CLI's --full-clock-solving default.
+    property bool fullClockSolving: true
     // RX gains. HackRF: LNA 0,8,...,40 (default 24), VGA even 0-62
     // (default 18), AMP off by default. bladeRF: overall gain 0-60 dB
     // (default 30). Only the fields for the selected inputType are used.
@@ -136,6 +139,7 @@ Rectangle {
             enableLe: advChannelInWindow,
             enforceCrc: enforceCrc,
             acErrors: acErrors,
+            fullClockSolving: fullClockSolving,
             hackrfLna: hackrfLna,
             hackrfVga: hackrfVga,
             hackrfAmp: hackrfAmp,
@@ -501,6 +505,24 @@ Rectangle {
 
                         onValueChanged: root.acErrors = value
                     }
+
+                    Label {
+                        text: qsTr("Full Clock Solving")
+                        color: "#cccccc"
+                    }
+
+                    Switch {
+                        id: fullClockSwitch
+                        enabled: !root.running && root.sessionTypeIndex !== 1
+                        checked: root.fullClockSolving
+                        text: checked ? qsTr("On") : qsTr("Off")
+
+                        onToggled: root.fullClockSolving = checked
+                    }
+
+                    // Takes the leftover height so the controls stay packed
+                    // at the top when the other panel is taller.
+                    Item { Layout.fillHeight: true }
                 }
 
                 Rectangle {
@@ -552,6 +574,10 @@ Rectangle {
 
                         onToggled: root.enforceCrc = checked
                     }
+
+                    // Takes the leftover height so the controls stay packed
+                    // at the top when the other panel is taller.
+                    Item { Layout.fillHeight: true }
                 }
 
                 Rectangle {

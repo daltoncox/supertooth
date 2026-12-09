@@ -197,6 +197,11 @@ int  session_init(session_t *session, const session_config_t *cfg);
 void session_enable_ble(session_t *session,
                          const session_ble_config_t *cfg,
                          session_ble_packet_fn cb, void *user);
+/** Full-clock solving for BR/EDR piconets (hop-sequence CLK27 + AFH map,
+ *  and UAP tie-breaks from hop evidence). On by default after
+ *  session_init(); call before session_run(). */
+void session_set_bredr_full_clock_solving(session_t *session, bool on);
+
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
                            session_bredr_packet_fn cb, void *user);

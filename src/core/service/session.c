@@ -93,6 +93,13 @@ void session_enable_ble(session_t *session,
     session->ble_enabled = 1;
 }
 
+void session_set_bredr_full_clock_solving(session_t *session, bool on)
+{
+    if (!session) return;
+    bredr_registry_set_hop_solver(&session->bredr_registry,
+                                  on ? BREDR_HOP_SOLVER_THREAD : BREDR_HOP_SOLVER_OFF);
+}
+
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
                            session_bredr_packet_fn cb, void *user)

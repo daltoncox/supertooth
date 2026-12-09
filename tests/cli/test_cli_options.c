@@ -101,6 +101,7 @@ static void test_defaults(void)
     CHECK_TRUE("bredr default bottom 0", o.bottom == 0u);
     CHECK_TRUE("bredr default count", o.channels >= 2u && o.channels <= 79u);
     CHECK_TRUE("default no lap", !o.lap_filter_enabled);
+    CHECK_TRUE("default full clock solving on", o.full_clock_solving);
 }
 
 static void test_parse_le(void)
@@ -127,6 +128,9 @@ static void test_parse_le(void)
     CHECK_TRUE("le -l rejected", parse(&k_le, &o, 3, lap) == CLI_PARSE_EXIT_FAIL);
     const char *ac[] = {"le", "--ac-errors", "2"};
     CHECK_TRUE("le --ac-errors rejected", parse(&k_le, &o, 3, ac) == CLI_PARSE_EXIT_FAIL);
+    const char *fcs[] = {"le", "--full-clock-solving", "off"};
+    CHECK_TRUE("le --full-clock-solving rejected",
+               parse(&k_le, &o, 3, fcs) == CLI_PARSE_EXIT_FAIL);
 }
 
 static void test_parse_bredr(void)
@@ -145,6 +149,16 @@ static void test_parse_bredr(void)
     const char *bare_d[] = {"bredr", "-d"};
     CHECK_TRUE("bare -d ok", parse(&k_bredr, &o, 2, bare_d) == CLI_PARSE_OK);
     CHECK_TRUE("bare -d lists", o.list_devices && o.device_spec == NULL);
+
+    const char *fcs_off[] = {"bredr", "--full-clock-solving", "off"};
+    CHECK_TRUE("bredr full clock off parse",
+               parse(&k_bredr, &o, 3, fcs_off) == CLI_PARSE_OK && !o.full_clock_solving);
+    const char *fcs_on[] = {"bredr", "--full-clock-solving", "on"};
+    CHECK_TRUE("bredr full clock on parse",
+               parse(&k_bredr, &o, 3, fcs_on) == CLI_PARSE_OK && o.full_clock_solving);
+    const char *fcs_bad[] = {"bredr", "--full-clock-solving", "maybe"};
+    CHECK_TRUE("bredr full clock bad value",
+               parse(&k_bredr, &o, 3, fcs_bad) == CLI_PARSE_EXIT_FAIL);
 
     const char *crc[] = {"bredr", "--enforce-crc", "off"};
     CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);

@@ -573,6 +573,7 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
             .lap_filter         = g_opts.lap_filter,
         };
         session_enable_bredr(session, &bredr_cfg, handle_bredr_packet, NULL);
+        session_set_bredr_full_clock_solving(session, g_opts.full_clock_solving);
     }
     if (mode_decodes_le(mode))
     {

@@ -153,6 +153,15 @@ static void hop_dispatch(bredr_registry_t *r, bredr_connection_t *c)
     pthread_cond_signal(&r->hop_cond);
 }
 
+void bredr_registry_set_hop_solver(bredr_registry_t *r, bredr_hop_solver_t solver)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    r->cfg.hop_solver = solver;
+    UNLOCK(r);
+}
+
 void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
                               double *ms)
 {
@@ -289,12 +298,17 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
 
-    s->hop_state = p->hop_state;
-    s->clk27_valid = bredr_link_clk27(p, &s->clk27_1);
-    s->uap_from_hop = p->hop_uap_solved;
-    s->afh_used = bredr_link_afh_map(p, s->afh_map);
-    for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
-        s->afh_unused += s->afh_map[ch] == BREDR_AFH_UNUSED;
+    /* Full-clock solving off: nothing is being solved (the link still
+     * collects windows, but no solver takes them). */
+    if (r->cfg.hop_solver != BREDR_HOP_SOLVER_OFF)
+    {
+        s->hop_state = p->hop_state;
+        s->clk27_valid = bredr_link_clk27(p, &s->clk27_1);
+        s->uap_from_hop = p->hop_uap_solved;
+        s->afh_used = bredr_link_afh_map(p, s->afh_map);
+        for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
+            s->afh_unused += s->afh_map[ch] == BREDR_AFH_UNUSED;
+    }
 
     s->central_device_id = c->device_id_central;
     memcpy(s->peripheral_device_id, c->device_id_peripheral,

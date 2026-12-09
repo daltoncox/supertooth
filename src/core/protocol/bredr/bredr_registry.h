@@ -115,6 +115,10 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
                           bredr_connection_snapshot_t *touched_out,
                           int *is_newest_out);
 
+/** Change where hop windows are solved (e.g. BREDR_HOP_SOLVER_OFF to
+ *  disable full-clock solving); call before submitting packets. */
+void bredr_registry_set_hop_solver(bredr_registry_t *r, bredr_hop_solver_t solver);
+
 /** Windows solved so far and the time spent (ms). */
 void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
                               double *ms);

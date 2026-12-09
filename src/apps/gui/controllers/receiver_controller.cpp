@@ -70,6 +70,7 @@ struct RunConfig
     bool enableLe;
     bool enforceCrc;
     unsigned int acErrors;
+    bool fullClockSolving;
     backend_gain_t gain;
 };
 
@@ -84,6 +85,7 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.enableLe = c.value("enableLe", true).toBool();
     r.enforceCrc = c.value("enforceCrc", true).toBool();
     r.acErrors = (unsigned int)qMax(0, c.value("acErrors", 0).toInt());
+    r.fullClockSolving = c.value("fullClockSolving", true).toBool();
     r.gain.hackrf_lna = c.value("hackrfLna", 24).toInt();
     r.gain.hackrf_vga = c.value("hackrfVga", 18).toInt();
     r.gain.hackrf_amp = c.value("hackrfAmp", false).toBool() ? 1 : 0;
@@ -116,6 +118,7 @@ bool ReceiverController::start(const QVariantMap &config)
         << " enableLe=" << cfg.enableLe
         << " enforceCrc=" << cfg.enforceCrc
         << " acErrors=" << cfg.acErrors
+        << " fullClockSolving=" << cfg.fullClockSolving
         << " lna=" << cfg.gain.hackrf_lna
         << " vga=" << cfg.gain.hackrf_vga
         << " amp=" << cfg.gain.hackrf_amp
@@ -157,6 +160,7 @@ bool ReceiverController::start(const QVariantMap &config)
     }
 
     backend_session_set_ac_errors(m_session, cfg.acErrors);
+    backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
 
     /* A prior run's worker is always joined and released by onFinish() before
      * running() flips back to false, so nothing should be pending here. Guard

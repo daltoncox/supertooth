@@ -34,6 +34,7 @@ struct backend_session
     unsigned long       packet_count;
     int                 enforce_crc;   /* drop BLE frames whose CRC fails */
     uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
+    int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -821,7 +822,14 @@ backend_session_t *backend_session_create(void)
         free(bs);
         return NULL;
     }
+    bs->full_clock_solving = 1;
     return bs;
+}
+
+void backend_session_set_full_clock_solving(backend_session_t *session, int on)
+{
+    if (session)
+        session->full_clock_solving = on ? 1 : 0;
 }
 
 void backend_session_set_ac_errors(backend_session_t *session,
@@ -942,6 +950,7 @@ int backend_session_run_bredr(backend_session_t *session,
 
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
+    session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
     return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
                                         channel_count);
 }
@@ -966,6 +975,7 @@ int backend_session_run_hybrid(backend_session_t *session,
 
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
+    session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
     if (enable_ble)
     {
         session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };

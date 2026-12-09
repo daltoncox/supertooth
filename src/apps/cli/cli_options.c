@@ -18,6 +18,7 @@ enum
     OPT_AC_ERRORS,
     OPT_EXHAUSTIVE,
     OPT_PFB_THREADS,
+    OPT_FULL_CLOCK,
 };
 
 /* Every option any mode accepts; a mode sees the rows whose feature it
@@ -40,6 +41,7 @@ static const cli_option_row_t s_options[] = {
     {{"exhaustive", no_argument, NULL, OPT_EXHAUSTIVE}, NULL, CLI_F_DECODE},
     {{"pfb-threads", required_argument, NULL, OPT_PFB_THREADS}, NULL, CLI_F_DECODE},
     {{"ac-errors", required_argument, NULL, OPT_AC_ERRORS}, NULL, CLI_F_BREDR},
+    {{"full-clock-solving", required_argument, NULL, OPT_FULL_CLOCK}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
     {{"version", no_argument, NULL, 'V'}, "V", 0u},
     {{"help", no_argument, NULL, 'h'}, "h", 0u},
@@ -221,7 +223,11 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
         if (f & CLI_F_LAP)
             usage_line("-l, --lap LAP", "Only track/report this LAP (e.g. 0x1FC475)");
         if (f & CLI_F_BREDR)
+        {
             usage_line("--ac-errors N", "Max access-code bit errors (default: 0, strict)");
+            usage_line("--full-clock-solving on|off",
+                       "Recover each piconet's full clock and AFH map from its hops (default: on)");
+        }
     }
     if (f & CLI_F_LE)
     {
@@ -242,6 +248,7 @@ void cli_opts_defaults(const cli_mode_t *mode, cli_opts_t *opts)
     memset(opts, 0, sizeof(*opts));
     opts->view = APP_OUTPUT_MODE_SUMMARY;
     opts->enforce_crc = true;
+    opts->full_clock_solving = true;
     if (mode->features & CLI_F_LE_WINDOW)
     {
         opts->channels = session_default_ble_count(dtype);
@@ -358,6 +365,10 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
                 snprintf(expected, sizeof(expected), "0-%u", CLI_MAX_AC_ERRORS);
                 return bad_value(mode, prog, "--ac-errors", optarg, expected);
             }
+            break;
+        case OPT_FULL_CLOCK:
+            if (cli_parse_on_off(optarg, &o->full_clock_solving) != 0)
+                return bad_value(mode, prog, "--full-clock-solving", optarg, "on or off");
             break;
         case OPT_ENFORCE_CRC:
             if (cli_parse_on_off(optarg, &o->enforce_crc) != 0)
