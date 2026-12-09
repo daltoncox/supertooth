@@ -81,25 +81,76 @@ void bredr_link_init(bredr_link_t *link, uint32_t lap)
 }
 
 void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
-                        uint8_t central_clk_1_6, uint32_t rx_clk_1600)
+                        uint8_t central_clk_1_6, uint32_t link_slot)
 {
     if (!link)
         return;
 
     link->uap = uap;
     link->uap_valid = 1;
-    link->clock_offset = (int)((central_clk_1_6 - rx_clk_1600) & 0x3Fu);
+    link->clock_offset = (int)((central_clk_1_6 - link_slot) & 0x3Fu);
     link->clk_known = 1;
     link->tracking_state = 1;
     link->drift_candidate = 0;
 }
 
 uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
-                                   uint32_t rx_clk_1600)
+                                   uint32_t link_slot)
 {
     if (!link)
         return 0u;
-    return (uint8_t)((rx_clk_1600 + link->clock_offset) & 0x3Fu);
+    return (uint8_t)((link_slot + link->clock_offset) & 0x3Fu);
+}
+
+/* Receiver slot of @p event split into whole slots and the fraction, exact
+ * in integers so long captures keep full precision. */
+static void event_slot_parts(const bredr_event_t *event, uint64_t *whole,
+                             double *frac)
+{
+    uint64_t rate = event->meta.radio_sample_rate_hz;
+    uint64_t ticks = event->meta.radio_start_sample_index * BREDR_SLOT_CLOCK_HZ;
+    *whole = ticks / rate;
+    *frac = (double)(ticks % rate) / (double)rate;
+}
+
+uint32_t bredr_link_slot(const bredr_link_t *link, const bredr_event_t *event)
+{
+    if (!event || event->meta.radio_sample_rate_hz == 0u)
+        return 0u;
+    uint64_t whole;
+    double frac;
+    event_slot_parts(event, &whole, &frac);
+    double phase = (link && link->slot_phase_valid) ? link->slot_phase : 0.0;
+    return (uint32_t)(whole + (uint64_t)(int64_t)llround(frac - phase));
+}
+
+/** Phase estimate smoothing: each packet moves it 1/4 of its residual. */
+#define SLOT_PHASE_GAIN 0.25
+/** After this long without packets (~10 s) the old phase may have drifted
+ * arbitrarily: snap to the new packet instead of smoothing. */
+#define SLOT_PHASE_STALE_SLOTS 16000u
+
+/* Fold @p event's sub-slot timing into the link's slot phase. The residual
+ * is taken to the nearest piconet slot boundary (|residual| <= 0.5), so the
+ * phase moves continuously and is never wrapped. */
+static void slot_phase_update(bredr_link_t *link, const bredr_event_t *event,
+                              uint32_t rx_clk_1600)
+{
+    if (event->meta.radio_sample_rate_hz == 0u)
+        return;
+    uint64_t whole;
+    double frac;
+    event_slot_parts(event, &whole, &frac);
+    if (!link->slot_phase_valid)
+    {
+        link->slot_phase = frac;
+        link->slot_phase_valid = 1;
+        return;
+    }
+    double y = frac - link->slot_phase;
+    double residual = y - (double)llround(y);
+    bool stale = (uint32_t)(rx_clk_1600 - link->last_seen) > SLOT_PHASE_STALE_SLOTS;
+    link->slot_phase += stale ? residual : SLOT_PHASE_GAIN * residual;
 }
 
 /* members_seen bit of the sender of @p frame read in slot @p clk6: the
@@ -129,7 +180,10 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
         link->first_seen = rx_clk_1600;
     if (!newest)
         return 0;
+    slot_phase_update(link, event, rx_clk_1600);
     link->last_seen = rx_clk_1600;
+    uint32_t slot = bredr_link_slot(link, event);
+    link->last_slot = slot;
 
     int tracked = link->uap_valid && link->clk_known && link->tracking_state > 0;
     int have_rssi = !isnan(meta->rssi_dbr);
@@ -143,7 +197,7 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     if (!tracked || !lock_ok || !have_rssi)
         return 1;
 
-    uint8_t clk6 = bredr_link_central_clk_1_6(link, rx_clk_1600);
+    uint8_t clk6 = bredr_link_central_clk_1_6(link, slot);
     unsigned int member = member_at(frame, clk6);
     int alias = bredr_clk6_alias(clk6);
     if (alias < 0)

@@ -297,6 +297,127 @@ static void test_alias_attribution(void)
     free(link);
 }
 
+/* --- slot phase ----------------------------------------------------------- */
+
+/* Rate giving 1000 samples per slot, so sub-slot phases are exact. */
+#define PH_RATE   1600000u
+#define PH_UAP    0xC5u
+
+/* Header-only central packet in piconet slot @p slot (CLK1-6 = slot & 63),
+ * received at receiver slot @p slot + @p phase_milli / 1000. */
+static void ph_event(bredr_event_t *ev, uint32_t slot, int phase_milli,
+                     uint8_t type)
+{
+    memset(ev, 0, sizeof(*ev));
+    ev->meta.radio_sample_rate_hz = PH_RATE;
+    ev->meta.radio_start_sample_index = (uint64_t)slot * 1000u + (uint64_t)phase_milli;
+    ev->meta.rssi_dbr = -40.0f;
+    ev->frame.has_header = 1u;
+    ev->frame.header_raw = test_encode_header(1u, type, 1u, (slot >> 4) & 1u,
+                                              (slot >> 5) & 1u, PH_UAP,
+                                              (uint8_t)(slot & 0x3Fu));
+}
+
+/* Packets jittering across a rounding edge keep one link slot each, and a
+ * slow drift through whole slots keeps the slot count continuous. */
+static void test_slot_phase_rounding(void)
+{
+    bredr_link_t *link = malloc(sizeof(*link));
+    TEST_ASSERT(link != NULL);
+    if (!link)
+        return;
+    static const int edges[] = {500, 750};
+    for (unsigned int e = 0; e < 2u; e++)
+    {
+        bredr_link_init(link, SYN_LAP);
+        bredr_event_t ev;
+        uint32_t first = 0u;
+        for (uint32_t i = 0; i < 40u; i++)
+        {
+            ph_event(&ev, 1000u + 6u * i, edges[e] + ((i & 1u) ? 1 : -1),
+                     BREDR_PT_POLL);
+            bredr_link_add_packet(link, &ev);
+            if (i == 0u)
+                first = link->last_slot;
+            CHECK(link->last_slot == first + 6u * i,
+                  "edge %d packet %u: slot %u, want %u", edges[e], i,
+                  link->last_slot, first + 6u * i);
+        }
+    }
+
+    /* Drift: +2 ms per packet against the receiver, 3.5 slots in total. */
+    bredr_link_init(link, SYN_LAP);
+    uint32_t first = 0u;
+    for (uint32_t i = 0; i < 1750u; i++)
+    {
+        bredr_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.meta.radio_sample_rate_hz = PH_RATE;
+        ev.meta.radio_start_sample_index = (uint64_t)(1000u + 4u * i) * 1000u + 2u * i;
+        ev.frame.has_header = 1u;
+        bredr_link_add_packet(link, &ev);
+        if (i == 0u)
+            first = link->last_slot;
+        if (link->last_slot != first + 4u * i)
+        {
+            CHECK(0, "drift packet %u: slot %u, want %u", i, link->last_slot,
+                  first + 4u * i);
+            break;
+        }
+    }
+    free(link);
+}
+
+/* Acquisition on a piconet sitting on a rounding edge (0.75 was the edge
+ * where clkn>>1 and rx_clk_1600 disagreed and pruned the true candidate; 0.5
+ * is the plain rx_clk_1600 edge; 0.25 is the control). Varied headers in
+ * irregular slots, as in syn_build(), each packet jittering +-1/1000 slot
+ * across the edge. */
+static void test_acquire_on_rounding_edge(void)
+{
+    static const uint8_t types[] = {BREDR_PT_NULL, BREDR_PT_DH1, BREDR_PT_DM1,
+                                    BREDR_PT_DH3, BREDR_PT_DH5};
+    static const int edges[] = {250, 750, 500};
+    bredr_link_t *link = malloc(sizeof(*link));
+    TEST_ASSERT(link != NULL);
+    if (!link)
+        return;
+    for (unsigned int e = 0; e < 3u; e++)
+        for (uint32_t seed = 1; seed <= 8u; seed++)
+        {
+            bredr_link_init(link, SYN_LAP);
+            uint32_t r = seed, slot = 5000u;
+            int locked = -1;
+            for (int i = 0; i < 300 && locked < 0; i++)
+            {
+                r = test_lcg_next(&r);
+                slot += 1u + (r >> 16) % 3u;
+                bredr_event_t ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.meta.radio_sample_rate_hz = PH_RATE;
+                ev.meta.radio_start_sample_index =
+                    (uint64_t)slot * 1000u + (uint64_t)(edges[e] + ((i & 1) ? 1 : -1));
+                ev.frame.has_header = 1u;
+                ev.frame.header_raw = test_encode_header(
+                    (uint8_t)(1u + r % 7u), types[(r >> 3) % 5u], (uint8_t)((r >> 8) & 1u),
+                    (uint8_t)((r >> 9) & 1u), (uint8_t)((r >> 10) & 1u), PH_UAP,
+                    (uint8_t)(slot & 0x3Fu));
+                bredr_link_add_packet(link, &ev);
+                if (link->uap_valid && link->clk_known)
+                    locked = i;
+            }
+            CHECK(locked >= 0, "edge %d seed %u: no lock", edges[e], seed);
+            if (locked < 0)
+                continue;
+            CHECK(link->uap == PH_UAP, "edge %d seed %u: locked UAP %02X",
+                  edges[e], seed, link->uap);
+            CHECK(bredr_link_central_clk_1_6(link, link->last_slot) == (slot & 0x3Fu),
+                  "edge %d seed %u: CLK1-6 %u, want %u", edges[e], seed,
+                  bredr_link_central_clk_1_6(link, link->last_slot), slot & 0x3Fu);
+        }
+    free(link);
+}
+
 int main(void)
 {
     size_t n = sizeof(golden_cases) / sizeof(golden_cases[0]);
@@ -306,6 +427,8 @@ int main(void)
     test_unverifiable_frames_are_neutral();
     test_dm_crc_confirms();
     test_alias_attribution();
+    test_slot_phase_rounding();
+    test_acquire_on_rounding_edge();
 
     return test_finish("test_recovery");
 }

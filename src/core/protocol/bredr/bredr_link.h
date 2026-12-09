@@ -64,7 +64,8 @@ typedef struct
 
     int clk_known;
 
-    /** Central CLK1-6 of any packet = (rx_clk_1600 + clock_offset) mod 64. */
+    /** Central CLK1-6 of any packet = (link slot + clock_offset) mod 64,
+     * where the link slot is bredr_link_slot(). */
     int clock_offset;
 
     /** Unconfirmed drift delta (+-1/+-2), 0 when none is pending. A
@@ -80,7 +81,7 @@ typedef struct
 
     /** Per CLK1-6 candidate: its tentative UAP, or -1 once pruned. */
     int recovery_candidates[BREDR_CLK6_CANDIDATES];
-    /** clkn >> 1 of the first acquisition packet (anchors the candidates). */
+    /** Link slot of the first acquisition packet (anchors the candidates). */
     uint32_t recovery_first_pkt_time;
     int recovery_got_first_packet;
 
@@ -115,6 +116,17 @@ typedef struct
     /** rx_clk_1600 of the first / newest packet. */
     uint32_t first_seen;
     uint32_t last_seen;
+
+    /* -- Slot phase -------------------------------------------------------- */
+
+    /** Where this piconet's slot boundaries fall on the receiver's slot grid,
+     * in slots: packets start at receiver slot ~ k + slot_phase. Kept
+     * unwrapped (it may leave [0,1)) so the link slot count follows the
+     * piconet's slots continuously as the two clocks drift. */
+    double slot_phase;
+    int slot_phase_valid;
+    /** Link slot (bredr_link_slot()) of the newest packet. */
+    uint32_t last_slot;
 } bredr_link_t;
 
 /** members_seen bit for the central (bits 0-7 are LT_ADDRs). */
@@ -136,17 +148,31 @@ void bredr_link_init(bredr_link_t *link, uint32_t lap);
 int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event);
 
 /**
+ * @brief Link slot of @p event: its receiver slot, rounded relative to the
+ * link's slot phase rather than to the receiver's own slot grid.
+ *
+ * Every clock computation for a link (acquisition, tracking, history,
+ * role attribution, display decode) uses this one mapping. Packets start
+ * close to the piconet's slot boundaries, so rounding at the phase keeps
+ * them ~half a slot from a rounding edge; rounding the plain receiver time
+ * flips a packet between neighbouring slots whenever the two clocks'
+ * relative phase drifts onto an edge. Before the first packet the phase is
+ * 0 (plain rounding).
+ */
+uint32_t bredr_link_slot(const bredr_link_t *link, const bredr_event_t *event);
+
+/**
  * @brief Record the solved UAP and CLK1-6 and start clock tracking.
  *
- * @param central_clk_1_6  Central CLK1-6 at the packet received at
- *                         @p rx_clk_1600.
+ * @param central_clk_1_6  Central CLK1-6 of the packet at link slot
+ *                         @p link_slot.
  */
 void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
-                        uint8_t central_clk_1_6, uint32_t rx_clk_1600);
+                        uint8_t central_clk_1_6, uint32_t link_slot);
 
-/** Central CLK1-6 for a packet received at @p rx_clk_1600. */
+/** Central CLK1-6 at link slot @p link_slot (see bredr_link_slot()). */
 uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
-                                   uint32_t rx_clk_1600);
+                                   uint32_t link_slot);
 
 /** Receiver slot clock (1600 Hz) at the start of @p event. */
 static inline uint32_t bredr_event_rx_clk_1600(const bredr_event_t *event)

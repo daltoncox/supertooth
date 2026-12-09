@@ -13,13 +13,19 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Sync-stream tuning: 16 internal buffers x 8192 samples keeps USB3 fed
- * while each bladerf_sync_rx() call below asks for an RF-chunk-sized gulp
- * (see SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES). Timeouts are generous; a wedged
- * device must surface as an error, not a hang. */
-#define BLADERF_NUM_BUFFERS 16u
-#define BLADERF_BUFFER_SIZE 8192u
-#define BLADERF_NUM_TRANSFERS 8u
+/* Sync-stream tuning: 128 internal buffers x 32768 samples (~52 ms at
+ * 80 Msps, 8 MB in SC8) with 32 transfers in flight, while each
+ * bladerf_sync_rx() call below asks for an RF-chunk-sized gulp (see
+ * SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES). The stream is read without metadata,
+ * so an overrun is silent: libbladeRF discards the in-flight transfers and
+ * the sample count (the receiver's timeline) falls behind, shifting every
+ * piconet's recovered clock. The old 16 x 8192 (~1.6 ms) overran a few
+ * times per second under live 79-channel DSP load; this depth measured 0
+ * overruns. Timeouts are generous; a wedged device must surface as an
+ * error, not a hang. */
+#define BLADERF_NUM_BUFFERS 128u
+#define BLADERF_BUFFER_SIZE 32768u
+#define BLADERF_NUM_TRANSFERS 32u
 #define BLADERF_STREAM_TIMEOUT_MS 4000u
 #define BLADERF_RX_TIMEOUT_MS 4000u
 

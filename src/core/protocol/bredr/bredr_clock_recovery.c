@@ -24,7 +24,8 @@
  * Once locked, tracking verifies each header against the tracked offset and
  * its +-1/+-2 neighbours (see recover_clock_drift).
  *
- * The recovery clock is CLK1 (clkn >> 1). All state lives in bredr_link_t.
+ * The recovery clock is the link slot (bredr_link_slot(): receiver slots
+ * rounded at the piconet's slot phase). All state lives in bredr_link_t.
  */
 
 #include "bredr_clock_recovery.h"
@@ -143,7 +144,7 @@ static recovery_verdict_t verify_payload(const bredr_frame_t *frame,
  * returns 1; returns 0 while still ambiguous. */
 static int solve_uap_clock_candidates(bredr_link_t *link,
                                       const bredr_frame_t *frame,
-                                      uint32_t clkn)
+                                      uint32_t clk1)
 {
     /* Recovery is only driven by an error-free header. The FEC error count
      * does not depend on CLK1-6, so a header with errors says nothing about
@@ -152,7 +153,6 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
     if (bredr_header_decode(frame, 0u, BREDR_HEADER_FEC_STRICT, &probe) < 0)
         return 0;
 
-    uint32_t clk1 = clkn >> 1;
     if (!link->recovery_got_first_packet)
         link->recovery_first_pkt_time = clk1;
 
@@ -225,7 +225,7 @@ static int narrow_clock_via_history(const bredr_link_t *link,
     if (n <= 1 || link->queue_fill < 2)
         return n;
 
-    uint32_t cur_clk = bredr_event_rx_clk_1600(cur_event);
+    uint32_t cur_clk = bredr_link_slot(link, cur_event);
 
     /* The queue is in start-sample order with the current packet newest:
      * walk backwards until packets fall outside the window. */
@@ -234,7 +234,7 @@ static int narrow_clock_via_history(const bredr_link_t *link,
         unsigned int idx = (link->queue_head + BREDR_LINK_QUEUE_SIZE - 1u - i) %
                            BREDR_LINK_QUEUE_SIZE;
         const bredr_event_t *hist = &link->queue[idx];
-        uint32_t age = cur_clk - bredr_event_rx_clk_1600(hist);
+        uint32_t age = cur_clk - bredr_link_slot(link, hist);
         if (age > CLK6_HISTORY_CUTOFF_SLOTS)
             break;
         bredr_decoded_header_t probe;
@@ -266,10 +266,10 @@ static int clk6_distance(int a, int b)
  * CLK1-6 (narrowed against history, else nearest the solver's hint) and lock
  * the link. Returns 1 if the clock became known. */
 static int acquire_uap_and_clock(bredr_link_t *link, const bredr_event_t *event,
-                                 uint32_t clkn, uint32_t rx_clk_1600)
+                                 uint32_t slot)
 {
     const bredr_frame_t *frame = &event->frame;
-    if (!solve_uap_clock_candidates(link, frame, clkn))
+    if (!solve_uap_clock_candidates(link, frame, slot))
         return 0;
 
     uint8_t uap = link->uap;
@@ -289,7 +289,7 @@ static int acquire_uap_and_clock(bredr_link_t *link, const bredr_event_t *event,
     for (int i = 1; i < n; i++)
         if (clk6_distance(valid[i], hint) < clk6_distance(best, hint))
             best = valid[i];
-    bredr_link_set_uap(link, uap, (uint8_t)best, rx_clk_1600);
+    bredr_link_set_uap(link, uap, (uint8_t)best, slot);
     return 1;
 }
 
@@ -305,10 +305,10 @@ static int acquire_uap_and_clock(bredr_link_t *link, const bredr_event_t *event,
  * conflicting +-1/+-2 hit returns 0: the tracked clock does not decode it,
  * so it must not be attributed to a role or LT_ADDR. */
 static int recover_clock_drift(bredr_link_t *link, const bredr_frame_t *frame,
-                               uint32_t rx_clk_1600)
+                               uint32_t slot)
 {
     static const int offsets[] = {0, 1, -1, 2, -2};
-    uint8_t base = (uint8_t)((rx_clk_1600 + link->clock_offset) & 0x3Fu);
+    uint8_t base = (uint8_t)((slot + link->clock_offset) & 0x3Fu);
 
     int k = 0;
     while (k < 5 && !bredr_header_hec_ok(frame, link->uap,
@@ -352,9 +352,11 @@ int bredr_recovery_process(bredr_link_t *link, const bredr_event_t *event)
     if (!link || !event || !event->frame.has_header)
         return 0;
 
-    uint32_t rx_clk_1600 = bredr_event_rx_clk_1600(event);
+    /* One slot mapping for acquisition and tracking alike (it used to be
+     * clkn >> 1 here and rx_clk_1600 there, which round differently and
+     * disagreed for packets between 0.5 and 0.75 of a slot). */
+    uint32_t slot = bredr_link_slot(link, event);
     if (link->uap_valid && link->clk_known)
-        return recover_clock_drift(link, &event->frame, rx_clk_1600);
-    return acquire_uap_and_clock(link, event, bredr_event_clkn(event),
-                                 rx_clk_1600);
+        return recover_clock_drift(link, &event->frame, slot);
+    return acquire_uap_and_clock(link, event, slot);
 }

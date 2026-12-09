@@ -163,7 +163,7 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->uap = p->uap;
     s->uap_valid = p->uap_valid;
     s->clk_known = p->clk_known;
-    s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_seen);
+    s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
 
     s->central_device_id = c->device_id_central;
