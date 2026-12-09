@@ -120,9 +120,22 @@ static void test_parse_le(void)
     CHECK_TRUE("le pfb", o.pfb_threads == 2u);
     CHECK_TRUE("le gain", o.gain_raw && strcmp(o.gain_raw, "16") == 0);
 
-    /* -c is an LE count here: 41 is out of range, 3 (odd) is fine. */
+    /* -c is an LE count here: 41 is out of range, 3 (odd) is fine. A bad
+     * count is recorded, not fatal at parse time: the mode reports it with
+     * the radio's valid counts once the device is resolved. */
     const char *bad_count[] = {"le", "-c", "41"};
-    CHECK_TRUE("le -c 41 rejected", parse(&k_le, &o, 3, bad_count) == CLI_PARSE_EXIT_FAIL);
+    CHECK_TRUE("le -c 41 deferred", parse(&k_le, &o, 3, bad_count) == CLI_PARSE_OK);
+    CHECK_TRUE("le -c 41 flagged", o.channels_invalid && !o.channels_explicit &&
+                                   o.channels_bad_arg && strcmp(o.channels_bad_arg, "41") == 0);
+    const char *bare_count[] = {"le", "-c"};
+    CHECK_TRUE("le bare -c deferred", parse(&k_le, &o, 2, bare_count) == CLI_PARSE_OK);
+    CHECK_TRUE("le bare -c flagged", o.channels_invalid && o.channels_bad_arg == NULL);
+    const char *bare_then_opt[] = {"le", "-c", "--debug"};
+    CHECK_TRUE("le -c before option", parse(&k_le, &o, 3, bare_then_opt) == CLI_PARSE_OK &&
+                                      o.channels_invalid && !o.channels_bad_arg && o.debug);
+    const char *attached[] = {"le", "-c5", "--channels=6"};
+    CHECK_TRUE("le attached -c", parse(&k_le, &o, 3, attached) == CLI_PARSE_OK &&
+                                 o.channels == 6u && !o.channels_invalid);
     /* BR/EDR-only options don't exist in LE mode. */
     const char *lap[] = {"le", "-l", "0x123456"};
     CHECK_TRUE("le -l rejected", parse(&k_le, &o, 3, lap) == CLI_PARSE_EXIT_FAIL);
@@ -162,8 +175,10 @@ static void test_parse_bredr(void)
 
     const char *crc[] = {"bredr", "--enforce-crc", "off"};
     CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);
-    const char *odd[] = {"bredr", "-c", "21"};
-    CHECK_TRUE("bredr odd count rejected", parse(&k_bredr, &o, 3, odd) == CLI_PARSE_EXIT_FAIL);
+    const char *odd_count[] = {"bredr", "-c", "21"};
+    CHECK_TRUE("bredr odd -c flagged", parse(&k_bredr, &o, 3, odd_count) == CLI_PARSE_OK &&
+                                       o.channels_invalid &&
+                                       strcmp(o.channels_bad_arg, "21") == 0);
     const char *stray[] = {"bredr", "extra"};
     CHECK_TRUE("stray positional rejected", parse(&k_bredr, &o, 2, stray) == CLI_PARSE_EXIT_FAIL);
     const char *bad_view[] = {"bredr", "-v", "rssi"};

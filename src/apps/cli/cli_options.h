@@ -61,6 +61,10 @@ typedef struct
     unsigned int bottom;       /**< -b (LE or BR/EDR channel number) */
     bool channels_explicit;
     bool bottom_explicit;
+    /** -c had a missing or invalid value. Reported by the mode once the
+     *  device is resolved, because the valid counts depend on the radio. */
+    bool channels_invalid;
+    const char *channels_bad_arg; /**< offending -c value, NULL = missing */
 
     bool enforce_crc;
     unsigned int ac_errors;

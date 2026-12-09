@@ -302,11 +302,23 @@ static int resolve_bredr_window(cli_plan_t *plan)
 
 /* Validate the -c/-b window for the selected device and fill the tune in
  * @p plan. Returns 0 or -1 (diagnostic printed). */
-static int resolve_window(const cli_mode_t *mode, cli_plan_t *plan)
+static int resolve_window(const cli_mode_t *mode, const char *prog,
+                          cli_plan_t *plan)
 {
     const radio_device_type_t dtype = plan->device.type;
     const bool le_window = mode_le_window(mode);
 
+    if (g_opts.channels_invalid)
+    {
+        if (g_opts.channels_bad_arg)
+            fprintf(stderr, "Invalid --channels value: %s\n",
+                    g_opts.channels_bad_arg);
+        else
+            fprintf(stderr, "--channels requires a channel count.\n");
+        print_valid_counts(dtype, le_window ? SESSION_REF_BLE : SESSION_REF_BREDR);
+        cli_print_usage(mode, prog);
+        return -1;
+    }
     if (!g_opts.channels_explicit)
         g_opts.channels = le_window ? session_default_ble_count(dtype)
                                     : session_default_bredr_count(dtype);
@@ -344,7 +356,7 @@ static cli_parse_result_t cli_prepare(const cli_mode_t *mode, int argc,
     rc = resolve_device(mode, prog, &plan->device);
     if (rc != 0)
         return rc > 0 ? CLI_PARSE_EXIT_OK : CLI_PARSE_EXIT_FAIL;
-    if (resolve_window(mode, plan) != 0)
+    if (resolve_window(mode, prog, plan) != 0)
         return CLI_PARSE_EXIT_FAIL;
 
     plan->is_file = plan->device.type == RADIO_DEVICE_FILE;

@@ -33,7 +33,7 @@ typedef struct
 static const cli_option_row_t s_options[] = {
     {{"view", required_argument, NULL, 'v'}, "v:", CLI_F_VIEW},
     {{"lap", required_argument, NULL, 'l'}, "l:", CLI_F_LAP},
-    {{"channels", required_argument, NULL, 'c'}, "c:", 0u},
+    {{"channels", optional_argument, NULL, 'c'}, "c::", 0u},
     {{"bottom", required_argument, NULL, 'b'}, "b:", 0u},
     {{"device", optional_argument, NULL, 'd'}, "d::", 0u},
     {{"gain", required_argument, NULL, 'g'}, "g:", 0u},
@@ -309,20 +309,25 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
             o->lap_filter_enabled = true;
             break;
         case 'c':
-            if (le_window
-                    ? cli_parse_le_channel_count(optarg, &o->channels) != 0
-                    : cli_parse_bredr_channel_count(optarg, &o->channels) != 0)
+        {
+            /* Optional argument (so a bare -c gets a useful message rather
+             * than getopt's): take a spaced value as -d does. A bad value
+             * is only recorded here; the valid counts depend on the radio,
+             * which is known once -d has been resolved. */
+            const char *arg = optarg;
+            if (!arg && optind < argc && argv[optind][0] != '-')
+                arg = argv[optind++];
+            if (!arg || (le_window
+                    ? cli_parse_le_channel_count(arg, &o->channels) != 0
+                    : cli_parse_bredr_channel_count(arg, &o->channels) != 0))
             {
-                if (le_window)
-                    snprintf(expected, sizeof(expected), "1-%u",
-                             BLE_SESSION_MAX_CHANNELS);
-                else
-                    snprintf(expected, sizeof(expected),
-                             "even 2-78, 79 or \"all\"");
-                return bad_value(mode, prog, "--channels", optarg, expected);
+                o->channels_invalid = true;
+                o->channels_bad_arg = arg;
+                break;
             }
             o->channels_explicit = true;
             break;
+        }
         case 'b':
             if (le_window ? cli_parse_le_bottom(optarg, &o->bottom) != 0
                           : cli_parse_bredr_bottom(optarg, &o->bottom) != 0)
