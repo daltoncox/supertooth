@@ -382,6 +382,8 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("proto"), QString::fromUtf8(e->proto));
         m.insert(QStringLiteral("device"), QString::fromUtf8(e->device));
         m.insert(QStringLiteral("addr"), QString::fromUtf8(e->addr));
+        m.insert(QStringLiteral("bdaddr"), QString::fromUtf8(e->bdaddr));
+        m.insert(QStringLiteral("oui"), QString::fromUtf8(e->oui));
         m.insert(QStringLiteral("addrType"), QString::fromUtf8(e->addr_type));
         m.insert(QStringLiteral("displayName"), QString::fromUtf8(e->name));
         m.insert(QStringLiteral("manufacturer"), QString::fromUtf8(e->manufacturer));
@@ -389,6 +391,9 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("appearance"), QString::fromUtf8(e->appearance));
         m.insert(QStringLiteral("flags"), QString::fromUtf8(e->flags));
         m.insert(QStringLiteral("deviceClass"), QString::fromUtf8(e->device_class));
+        m.insert(QStringLiteral("codMajor"), QString::fromUtf8(e->cod_major));
+        m.insert(QStringLiteral("codMinor"), QString::fromUtf8(e->cod_minor));
+        m.insert(QStringLiteral("codServices"), QString::fromUtf8(e->cod_services));
         m.insert(QStringLiteral("txPower"), e->tx_power_valid ? QVariant::fromValue((int)e->tx_power) : QVariant());
         m.insert(QStringLiteral("rssiDb"), (double)e->rssi_db);
         m.insert(QStringLiteral("rssiValid"), e->rssi_valid ? true : false);

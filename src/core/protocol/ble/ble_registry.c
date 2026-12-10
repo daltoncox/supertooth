@@ -4,6 +4,7 @@
  */
 
 #include "ble_registry.h"
+#include "bt_lmp.h"
 
 #include "bt_assigned_numbers.h"
 #include "time_util.h"
@@ -502,7 +503,11 @@ size_t ble_registry_get_devices(const ble_registry_t *r,
         if (d->adv_info.has_flags)
             ble_adv_flags_format(d->adv_info.flags, s->flags, sizeof(s->flags));
         if (d->adv_info.has_cod)
+        {
+            s->cod = d->adv_info.cod;
+            s->has_cod = 1;
             bt_cod_format(d->adv_info.cod, s->device_class, sizeof(s->device_class));
+        }
         if (d->adv_info.has_tx_power)
         {
             s->tx_power = d->adv_info.tx_power;

@@ -315,6 +315,32 @@ int hci_list_adapters(hci_adapter_t *out, size_t max)
     return (int)n;
 }
 
+int hci_read_local_name(int dev_id, char *out, size_t len)
+{
+    if (!out || len == 0u)
+        return -1;
+    out[0] = '\0';
+    int fd = hci_open_dev(dev_id);
+    if (fd < 0)
+        return -1;
+    hci_event_t ev;
+    uint8_t st = hci_command_sync(fd, HCI_OP_READ_LOCAL_NAME, NULL, 0, 1000, &ev);
+    hci_close_dev(fd);
+    if (st != 0u || ev.ret_len < 2u)
+        return -1;
+    size_t n = ev.ret_len - 1u; /* NUL-padded name after the status byte */
+    if (n > HCI_NAME_MAX)
+        n = HCI_NAME_MAX;
+    size_t k = 0u;
+    while (k < n && k + 1u < len && ev.ret[1u + k] != 0u)
+    {
+        out[k] = (char)ev.ret[1u + k];
+        k++;
+    }
+    out[k] = '\0';
+    return 0;
+}
+
 int hci_open_dev(int dev_id)
 {
     if (dev_id < 0)
@@ -478,6 +504,14 @@ int hci_open_dev(int dev_id)
 {
     (void)dev_id;
     errno = ENOSYS;
+    return -1;
+}
+
+int hci_read_local_name(int dev_id, char *out, size_t len)
+{
+    (void)dev_id;
+    if (out && len)
+        out[0] = '\0';
     return -1;
 }
 

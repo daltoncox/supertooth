@@ -3,3 +3,4 @@
 
 supertooth_add_test(test_hci_info_parse)
 supertooth_add_test(test_bt_lmp)
+supertooth_add_test(test_bt_oui)

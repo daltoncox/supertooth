@@ -26,8 +26,21 @@ static const char *k_iphone_p0_text =
     "<err. data report> <non-flush flag> <LSTO> <inquiry TX power> "
     "<EPC> <extended features>";
 
+static void test_cod_parts(void)
+{
+    char maj[96], min[96], svc[160];
+    bt_cod_format_parts(0x002548u, maj, sizeof(maj), min, sizeof(min), svc, sizeof(svc));
+    CHECK(strcmp(maj, "Peripheral (mouse, joystick, keyboard, ...)") == 0, "major \"%s\"", maj);
+    CHECK(strcmp(min, "Keyboard, Gamepad") == 0, "minor \"%s\"", min);
+    CHECK(strcmp(svc, "Limited Discoverable Mode") == 0, "services \"%s\"", svc);
+    bt_cod_format_parts(0x00020Cu, maj, sizeof(maj), min, sizeof(min), svc, sizeof(svc));
+    CHECK(strncmp(maj, "Phone (", 7) == 0 && strcmp(min, "Smartphone") == 0 && svc[0] == 0,
+          "phone \"%s\" / \"%s\" / \"%s\"", maj, min, svc);
+}
+
 int main(void)
 {
+    test_cod_parts();
     char buf[2048];
 
     size_t n = bt_lmp_features_format(0, k_iphone_p0, buf, sizeof(buf));

@@ -23,6 +23,7 @@
 #include "bt_assigned_numbers.h"
 #include "bt_bits.h"
 #include "bt_lmp.h"
+#include "bt_oui.h"
 #include "hci_raw.h"
 #include "device_list.h"
 #include "radio_common.h"
@@ -832,7 +833,7 @@ static void backend_fill_active_info(backend_entity_t *e, const bredr_remote_inf
         snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s", st,
                  ri->attempts, ri->attempts == 1u ? "" : "s");
     if (ri->have & BREDR_REMOTE_HAVE_NAME)
-        snprintf(e->name, sizeof(e->name), "%s", ri->name);
+        snprintf(e->name, sizeof(e->name), "%s", ri->name); /* untruncated */
     if (ri->have & BREDR_REMOTE_HAVE_VERSION)
     {
         snprintf(e->lmp_version, sizeof(e->lmp_version), "%s (0x%x), subversion 0x%x",
@@ -1165,6 +1166,35 @@ size_t backend_session_poll_entities(backend_session_t *session,
         e->lt_slot = (int)bd[i].lt_addr;
         snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
         snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
+        if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+        {
+            backend_fill_active_info(e, &bd[i].remote);
+            snprintf(e->device_class, sizeof(e->device_class), "%s",
+                     bd[i].device_class);
+            if (bd[i].has_cod)
+                bt_cod_format_parts(bd[i].cod, e->cod_major, sizeof(e->cod_major),
+                                    e->cod_minor, sizeof(e->cod_minor),
+                                    e->cod_services, sizeof(e->cod_services));
+            /* Paging needs only LAP+UAP, so 00:00 is the usable address
+             * until an FHS (or a local adapter) gives the real NAP. */
+            snprintf(e->bdaddr, sizeof(e->bdaddr),
+                     "%02X:%02X:%02X:%02X:%02X:%02X%s",
+                     (unsigned)(bd[i].nap >> 8), (unsigned)(bd[i].nap & 0xFFu),
+                     bd[i].uap, (unsigned)((bd[i].lap >> 16) & 0xFFu),
+                     (unsigned)((bd[i].lap >> 8) & 0xFFu),
+                     (unsigned)(bd[i].lap & 0xFFu),
+                     bd[i].nap_source == BREDR_NAP_UNKNOWN ? " (NAP unknown)" : "");
+            if (bd[i].nap_source != BREDR_NAP_UNKNOWN)
+            {
+                uint64_t a = ((uint64_t)bd[i].nap << 32) | ((uint64_t)bd[i].uap << 24) |
+                             (bd[i].lap & 0xFFFFFFu);
+                const char *v = bt_oui_lookup(a);
+                snprintf(e->oui, sizeof(e->oui), "%s (%02X:%02X:%02X)",
+                         v ? v : bt_oui_available() ? "Unregistered" : "No OUI database",
+                         (unsigned)(bd[i].nap >> 8), (unsigned)(bd[i].nap & 0xFFu),
+                         bd[i].uap);
+            }
+        }
     }
     for (size_t i = 0; i < np && n < cap; i++)
     {
@@ -1183,7 +1213,6 @@ size_t backend_session_poll_entities(backend_session_t *session,
         bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
         e->afh_used = bp[i].afh_used;
         e->afh_unused = bp[i].afh_unused;
-        backend_fill_active_info(e, &bp[i].remote);
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {
@@ -1200,6 +1229,10 @@ size_t backend_session_poll_entities(backend_session_t *session,
         snprintf(e->appearance, sizeof(e->appearance), "%s", ld[i].appearance);
         snprintf(e->flags, sizeof(e->flags), "%s", ld[i].flags);
         snprintf(e->device_class, sizeof(e->device_class), "%s", ld[i].device_class);
+        if (ld[i].has_cod)
+            bt_cod_format_parts(ld[i].cod, e->cod_major, sizeof(e->cod_major),
+                                e->cod_minor, sizeof(e->cod_minor),
+                                e->cod_services, sizeof(e->cod_services));
         e->tx_power = ld[i].tx_power;
         e->tx_power_valid = ld[i].tx_power_valid;
         e->lt_slot = DEVICE_LIST_LT_NONE;

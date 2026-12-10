@@ -106,7 +106,9 @@ private:
     {
         qint64 id = 0;                  // stable per-session identity (backend entity id)
         QString proto;                  // "BR/EDR" / "LE"
-        QString addr;                   // core addr_str
+        QString addr;                   // core addr_str (BR/EDR: piconet 0xUULLLLLL)
+        QString bdaddr;                 // BR/EDR Central: full MAC-style address
+        QString oui;                    // its IEEE vendor, when the NAP is known
         QString device;                 // core label ("Central"/"LT_ADDR N"/...)
         QString addrType;               // BLE adv subtype / ""
         QString displayName;            // BLE local name (if any)
@@ -115,6 +117,7 @@ private:
         QString appearance;             // GAP appearance (if any)
         QString flags;                  // AD flags description (if any)
         QString deviceClass;            // Class of Device (if advertised)
+        QString codMajor, codMinor, codServices; // the same, split for detail
         int txPower = 0;                // AD Tx Power dBm
         int txPowerValid = 0;
 

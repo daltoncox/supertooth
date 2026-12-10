@@ -91,13 +91,10 @@ void device_list_identifier(const device_list_node_t *n, const char *addr,
     case ENTITY_BREDR_DEVICE:
         if (device_list_is_piconet_member(n))
         {
-            /* A central named by active info collection shows its name. */
-            if (name && name[0])
-                snprintf(out, cap, "%s%s (%s)", n->is_last_child ? "└─ " : "├─ ",
-                         label ? label : "", name);
-            else
-                snprintf(out, cap, "%s%s", n->is_last_child ? "└─ " : "├─ ",
-                         label ? label : "");
+            /* A named member (a probed central, or a local adapter) shows
+             * its name in place of the label. */
+            snprintf(out, cap, "%s%s", n->is_last_child ? "└─ " : "├─ ",
+                     name && name[0] ? name : label ? label : "");
             return;
         }
         break;

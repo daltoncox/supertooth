@@ -13,6 +13,12 @@
 extern "C" {
 #endif
 
+/** Class of Device split into its major device class, minor class and the
+ *  comma-separated major service classes ("" when none). Any output may be
+ *  NULL. The one-line form is bt_cod_format(). */
+void bt_cod_format_parts(uint32_t cod, char *major, size_t major_cap, char *minor,
+                         size_t minor_cap, char *services, size_t services_cap);
+
 /** "5.3" for LMP version 0x0C; "?" when unknown. */
 const char *bt_lmp_version_name(uint8_t version);
 

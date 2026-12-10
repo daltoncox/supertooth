@@ -13,6 +13,8 @@
 #include "bredr_clock_recovery.h"
 #include "bt_assigned_numbers.h"
 #include "bredr_codec.h"
+#include "bredr_fhs.h"
+#include "bt_lmp.h"
 #include "time_util.h"
 
 #define BREDR_REGISTRY_DEFAULT_IDLE_RESET_CLKN 16384u
@@ -233,6 +235,90 @@ static const bredr_connection_t *conn_by_id(const bredr_registry_t *r, uint64_t 
     return NULL;
 }
 
+static int local_find(const bredr_registry_t *r, uint32_t lap)
+{
+    for (size_t i = 0; i < r->local_count; i++)
+        if (r->local[i].lap == lap)
+            return (int)i;
+    return -1;
+}
+
+void bredr_registry_set_local_adapters(bredr_registry_t *r,
+                                       const bredr_local_adapter_t *list, size_t n)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    r->local_count = 0u;
+    for (size_t i = 0; list && i < n && r->local_count < BREDR_REGISTRY_MAX_LOCAL; i++)
+    {
+        bredr_local_adapter_t *a = &r->local[r->local_count++];
+        *a = list[i];
+        a->lap &= BREDR_LAP_MASK;
+        a->name[DEVICE_NAME_MAX - 1u] = '\0';
+    }
+    for (size_t i = 0; i < r->conns_count; i++)
+        r->conns[i].local_idx = local_find(r, r->conns[i].link->lap);
+    UNLOCK(r);
+}
+
+/* A local adapter's piconet: its UAP is known, so recovery only has to find
+ * CLK1-6 (mismatching candidates are pruned). Re-applied after every reset,
+ * which clears uap_valid. */
+static void seed_local_uap(const bredr_registry_t *r, bredr_connection_t *c)
+{
+    if (c->local_idx < 0 || c->link->uap_valid)
+        return;
+    c->link->uap = r->local[c->local_idx].uap;
+    c->link->uap_valid = 1;
+}
+
+/* Remember the sender address of an FHS (inquiry/page response, role
+ * switch): the only place a NAP is ever on air. */
+static void fhs_learn(bredr_registry_t *r, const bredr_fhs_t *f)
+{
+    bredr_fhs_addr_t *slot = NULL;
+    for (size_t i = 0; i < r->fhs_count; i++)
+        if (r->fhs_addrs[i].lap == f->lap && r->fhs_addrs[i].uap == f->uap)
+            slot = &r->fhs_addrs[i];
+    if (!slot)
+    {
+        slot = &r->fhs_addrs[r->fhs_next];
+        r->fhs_next = (r->fhs_next + 1u) % BREDR_REGISTRY_FHS_ADDRS;
+        if (r->fhs_count < BREDR_REGISTRY_FHS_ADDRS)
+            r->fhs_count++;
+    }
+    slot->lap = f->lap;
+    slot->uap = f->uap;
+    slot->nap = f->nap;
+    slot->cod = f->cod;
+}
+
+static const bredr_fhs_addr_t *fhs_find(const bredr_registry_t *r, uint32_t lap,
+                                        uint8_t uap)
+{
+    for (size_t i = 0; i < r->fhs_count; i++)
+        if (r->fhs_addrs[i].lap == lap && r->fhs_addrs[i].uap == uap)
+            return &r->fhs_addrs[i];
+    return NULL;
+}
+
+/* Try the packet as an FHS on its access code (link UAP; inquiry links use
+ * the DCI). The clock is the link's when known, else every CLK1-6. */
+static void fhs_scan(bredr_registry_t *r, const bredr_connection_t *c,
+                     const bredr_event_t *event)
+{
+    const bredr_link_t *p = c->link;
+    if (!p->uap_valid || event->frame.air_payload_bits < 240u)
+        return;
+    int clk6 = -1;
+    if (p->clk_known)
+        clk6 = bredr_link_central_clk_1_6(p, bredr_link_slot(p, event));
+    bredr_fhs_t f;
+    if (bredr_fhs_extract(&event->frame, p->uap, clk6, &f) == 0)
+        fhs_learn(r, &f);
+}
+
 static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
 {
     if (registry_grow((void **)&r->conns, &r->conns_cap, r->conns_count,
@@ -246,6 +332,7 @@ static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
     memset(c, 0, sizeof(*c));
     c->link = link;
     c->connection_id = r->next_id++;
+    c->local_idx = local_find(r, link->lap);
     return c;
 }
 
@@ -355,9 +442,6 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->central_device_id = c->device_id_central;
     memcpy(s->peripheral_device_id, c->device_id_peripheral,
            sizeof(s->peripheral_device_id));
-
-    if (remote_current(c))
-        s->remote = c->remote;
 }
 
 /* Restart recovery on a LAP that has been silent longer than the idle
@@ -427,9 +511,11 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
             r->latest_rx_clk = rx_clk;
     }
 
+    seed_local_uap(r, c);
     int is_newest = bredr_link_add_packet(c->link, event);
     if (is_newest_out)
         *is_newest_out = is_newest;
+    fhs_scan(r, c, event);
     hop_dispatch(r, c);
 
     /* Materialize member rows at ingest so polling stays a pure read. */
@@ -501,9 +587,37 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
         if (d->lt_addr == BREDR_DEVICE_LT_CENTRAL)
         {
             snprintf(s->label, sizeof(s->label), "Central");
+            const bredr_fhs_addr_t *fa = fhs_find(r, p->lap, p->uap);
+            if (owner->local_idx >= 0 && r->local[owner->local_idx].uap == p->uap)
+            {
+                s->nap = r->local[owner->local_idx].nap;
+                s->nap_source = BREDR_NAP_LOCAL;
+            }
+            else if (fa)
+            {
+                s->nap = fa->nap;
+                s->nap_source = BREDR_NAP_FHS;
+            }
+            if (fa && fa->cod)
+            {
+                s->cod = fa->cod;
+                s->has_cod = 1;
+                bt_cod_format(fa->cod, s->device_class, sizeof(s->device_class));
+            }
+            if (owner->local_idx >= 0)
+            {
+                const bredr_local_adapter_t *a = &r->local[owner->local_idx];
+                s->local_adapter = 1;
+                if (a->name[0])
+                    snprintf(s->name, sizeof(s->name), "%.*s (hci%d)",
+                             (int)(DEVICE_NAME_MAX - 16u), a->name, a->dev_id);
+                else
+                    snprintf(s->name, sizeof(s->name), "hci%d", a->dev_id);
+            }
             if (remote_current(owner))
             {
                 const bredr_remote_info_t *ri = &owner->remote;
+                s->remote = *ri;
                 if (ri->have & BREDR_REMOTE_HAVE_NAME)
                     snprintf(s->name, sizeof(s->name), "%s", ri->name);
                 if (ri->have & BREDR_REMOTE_HAVE_VERSION)

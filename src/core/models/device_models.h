@@ -128,6 +128,11 @@ typedef struct {
     char         last_error[BREDR_REMOTE_ERROR_MAX]; /**< latest failure */
 } bredr_remote_info_t;
 
+/* bredr_device_snapshot_t.nap_source */
+#define BREDR_NAP_UNKNOWN 0 /**< not seen: paging uses 0x0000 */
+#define BREDR_NAP_LOCAL   1 /**< a local adapter's own address */
+#define BREDR_NAP_FHS     2 /**< from an FHS packet the device sent */
+
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
  * ---------------------------------------------------------------------------*/
@@ -145,9 +150,21 @@ typedef struct {
 
     uint64_t connection_id; /**< owning connection */
 
-    /* Central only, from active info collection (empty otherwise). */
+    /* Central only (empty otherwise): the remote name from active info
+     * collection, or "<adapter name> (hciN)" when a local adapter is the
+     * central; manufacturer from the LMP version. */
     char     name[DEVICE_NAME_MAX];
     char     manufacturer[DEVICE_MANUF_MAX];
+    int      local_adapter;   /**< central is this machine's adapter */
+    /** Central only: NAP, the BD_ADDR part paging never reveals. */
+    uint16_t nap;
+    int      nap_source;      /**< BREDR_NAP_* */
+    char     device_class[DEVICE_COD_MAX]; /**< Class of Device (from an FHS) */
+    uint32_t cod;             /**< raw Class of Device, when has_cod */
+    int      has_cod;
+    /** Central only: its identity from active info collection (state NONE
+     *  when off, or when collected for a different UAP). */
+    bredr_remote_info_t remote;
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -184,10 +201,6 @@ typedef struct {
     uint8_t  afh_map[79];           /**< per RF channel: 0 unknown, 1 used, 2 unused */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
-
-    /** Central's identity from active info collection (state NONE when
-     *  off, or when it was collected for a different UAP). */
-    bredr_remote_info_t remote;
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -205,6 +218,8 @@ typedef struct {
     char     appearance[DEVICE_APPEARANCE_MAX]; /**< GAP appearance (if known) */
     char     flags[DEVICE_FLAGS_MAX];     /**< AD flags description (if known) */
     char     device_class[DEVICE_COD_MAX]; /**< Class of Device (if advertised) */
+    uint32_t cod;             /**< raw Class of Device, when has_cod */
+    int      has_cod;
     int8_t   tx_power;                    /**< AD Tx Power dBm */
     int      tx_power_valid;
 } ble_device_snapshot_t;

@@ -75,6 +75,8 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.proto = m.value(QStringLiteral("proto")).toString();
     r.device = m.value(QStringLiteral("device")).toString();
     r.addr = m.value(QStringLiteral("addr")).toString();
+    r.bdaddr = m.value(QStringLiteral("bdaddr")).toString();
+    r.oui = m.value(QStringLiteral("oui")).toString();
     r.addrType = m.value(QStringLiteral("addrType")).toString();
     r.displayName = m.value(QStringLiteral("displayName")).toString();
     r.manufacturer = m.value(QStringLiteral("manufacturer")).toString();
@@ -82,6 +84,9 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.appearance = m.value(QStringLiteral("appearance")).toString();
     r.flags = m.value(QStringLiteral("flags")).toString();
     r.deviceClass = m.value(QStringLiteral("deviceClass")).toString();
+    r.codMajor = m.value(QStringLiteral("codMajor")).toString();
+    r.codMinor = m.value(QStringLiteral("codMinor")).toString();
+    r.codServices = m.value(QStringLiteral("codServices")).toString();
     const QVariant txp = m.value(QStringLiteral("txPower"));
     r.txPowerValid = txp.isValid() ? 1 : 0;
     r.txPower = txp.isValid() ? txp.toInt() : 0;
@@ -325,9 +330,20 @@ QVariantList DeviceListModel::detailFor(int index) const
     };
 
     add(QStringLiteral("Protocol"), r.proto);
-    add(QStringLiteral("Address"), r.addr);
     if (isPiconetMember(r))
+    {
+        /* Members: the piconet (UAP+LAP), and for the central its full
+         * address; a peripheral's address is never on air. */
         add(QStringLiteral("Piconet"), r.addr);
+        if (!r.bdaddr.isEmpty())
+            add(QStringLiteral("Address"), r.bdaddr);
+        if (!r.oui.isEmpty())
+            add(QStringLiteral("OUI"), r.oui);
+    }
+    else
+    {
+        add(QStringLiteral("Address"), r.addr);
+    }
     add(QStringLiteral("Device"), r.device);
     if (!r.displayName.isEmpty())
         add(QStringLiteral("Device Name"), r.displayName);
@@ -339,8 +355,17 @@ QVariantList DeviceListModel::detailFor(int index) const
         add(QStringLiteral("Appearance"), r.appearance);
     if (!r.flags.isEmpty())
         add(QStringLiteral("Flags"), r.flags);
-    if (!r.deviceClass.isEmpty())
+    if (!r.codMajor.isEmpty())
+    {
+        add(QStringLiteral("Major Class"), r.codMajor);
+        add(QStringLiteral("Minor Class"), r.codMinor);
+        if (!r.codServices.isEmpty())
+            add(QStringLiteral("Service Classes"), r.codServices);
+    }
+    else if (!r.deviceClass.isEmpty())
+    {
         add(QStringLiteral("Class of Device"), r.deviceClass);
+    }
     if (r.txPowerValid)
         add(QStringLiteral("Tx Power"),
             QString::number(r.txPower) + QStringLiteral(" dBm"));
@@ -353,7 +378,8 @@ QVariantList DeviceListModel::detailFor(int index) const
     add(QStringLiteral("First seen"), formatLastSeen(r.firstSeenMs));
     add(QStringLiteral("Last seen"),  formatLastSeen(r.lastSeenMs));
 
-    if (isPiconetConnection(r) && !r.activeStatus.isEmpty())
+    /* Probe results (Central rows only). */
+    if (!r.activeStatus.isEmpty())
     {
         add(QStringLiteral("Active info"), r.activeStatus);
         if (!r.lmpVersion.isEmpty())

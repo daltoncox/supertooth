@@ -237,30 +237,35 @@ static void test_registry_sink(void)
     bredr_active_info_t *s = make(&st, &sk, HCI_INFO_ALL, 0);
     bredr_active_info_observe(s, LAP, UAP, 1);
 
-    bredr_connection_snapshot_t c;
-    TEST_ASSERT(bredr_registry_get_connections(&reg, &c, 1) == 1u);
-    CHECK_TRUE("snapshot has info", c.remote.state == BREDR_REMOTE_INFO_COMPLETE &&
-                                        strcmp(c.remote.name, "Phone 15") == 0);
-
-    /* Central member row carries name + manufacturer. */
+    /* The Central member row carries the info (name, manufacturer, the
+     * full record); the piconet row has none of it. */
     make_event(&ev, LAP, 200u);
-    bredr_registry_submit(&reg, &ev, NULL, NULL);
     reg.conns[0].link->central_pkts = 1u;
     bredr_registry_submit(&reg, &ev, NULL, NULL);
+    const bredr_device_snapshot_t *central = NULL;
     bredr_device_snapshot_t d[4];
     size_t nd = bredr_registry_get_devices(&reg, d, 4);
-    int found = 0;
     for (size_t i = 0; i < nd; i++)
         if (d[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
-            found = strcmp(d[i].name, "Phone 15") == 0 &&
-                    strstr(d[i].manufacturer, "Broadcom") != NULL;
-    CHECK_TRUE("central row named", found);
+            central = &d[i];
+    CHECK_TRUE("central row exists", central != NULL);
+    if (central)
+    {
+        CHECK_TRUE("central row named", strcmp(central->name, "Phone 15") == 0 &&
+                                            strstr(central->manufacturer, "Broadcom"));
+        CHECK_TRUE("central row has info",
+                   central->remote.state == BREDR_REMOTE_INFO_COMPLETE &&
+                   central->remote.lmp_version == 0x0C && !central->local_adapter);
+    }
 
     /* A different current UAP hides it, and late writes for the old UAP
      * are refused. */
     reg.conns[0].link->uap = 0x47u;
-    bredr_registry_get_connections(&reg, &c, 1);
-    CHECK_TRUE("hidden after UAP change", c.remote.state == BREDR_REMOTE_INFO_NONE);
+    nd = bredr_registry_get_devices(&reg, d, 4);
+    for (size_t i = 0; i < nd; i++)
+        if (d[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            CHECK_TRUE("hidden after UAP change",
+                       d[i].remote.state == BREDR_REMOTE_INFO_NONE && d[i].name[0] == 0);
     bredr_remote_info_t ri;
     memset(&ri, 0, sizeof(ri));
     CHECK_TRUE("stale UAP write refused",
@@ -269,6 +274,66 @@ static void test_registry_sink(void)
                bredr_registry_set_remote_info(&reg, 0x123456u, UAP, &ri) != 0);
 
     bredr_active_info_free(s);
+    bredr_registry_free(&reg);
+}
+
+/* A local adapter's piconet: UAP seeded from its BD_ADDR (also after an
+ * idle reset), central labelled "<name> (hciN)". */
+static void test_local_adapter(void)
+{
+    bredr_registry_t reg;
+    bredr_registry_config_t rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.promote_threshold = 1u;
+    rc.idle_reset_clkn = 1000u;
+    rc.hop_solver = BREDR_HOP_SOLVER_OFF;
+    bredr_registry_init(&reg, &rc);
+
+    bredr_local_adapter_t a;
+    memset(&a, 0, sizeof(a));
+    a.lap = 0xACE9C4u;
+    a.uap = 0xA9u;
+    a.nap = 0x4C82u;
+    a.dev_id = 0;
+    snprintf(a.name, sizeof(a.name), "alderaan");
+    bredr_registry_set_local_adapters(&reg, &a, 1);
+
+    bredr_event_t ev;
+    make_event(&ev, 0xACE9C4u, 100u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    make_event(&ev, 0x123456u, 100u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+
+    bredr_connection_snapshot_t c[2];
+    size_t n = bredr_registry_get_connections(&reg, c, 2);
+    TEST_ASSERT(n == 2u);
+    for (size_t i = 0; i < n; i++)
+    {
+        if (c[i].lap == 0xACE9C4u)
+            CHECK_TRUE("local UAP seeded", c[i].uap_valid && c[i].uap == 0xA9u);
+        else
+            CHECK_TRUE("other LAP not seeded", !c[i].uap_valid);
+    }
+
+    /* Idle reset clears uap_valid; the next packet re-seeds it. */
+    make_event(&ev, 0xACE9C4u, 5000u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    n = bredr_registry_get_connections(&reg, c, 2);
+    for (size_t i = 0; i < n; i++)
+        if (c[i].lap == 0xACE9C4u)
+            CHECK_TRUE("re-seeded after reset", c[i].uap_valid && c[i].uap == 0xA9u);
+
+    reg.conns[0].link->central_pkts = 1u;
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    bredr_device_snapshot_t d[4];
+    size_t nd = bredr_registry_get_devices(&reg, d, 4);
+    int labelled = 0;
+    for (size_t i = 0; i < nd; i++)
+        if (d[i].lt_addr == BREDR_DEVICE_LT_CENTRAL && d[i].lap == 0xACE9C4u)
+            labelled = d[i].local_adapter && strcmp(d[i].name, "alderaan (hci0)") == 0 &&
+                       d[i].nap_source == BREDR_NAP_LOCAL && d[i].nap == 0x4C82u;
+    CHECK_TRUE("local central labelled", labelled);
+
     bredr_registry_free(&reg);
 }
 
@@ -316,6 +381,7 @@ int main(void)
     test_gives_up_and_stale();
     test_uap_change();
     test_registry_sink();
+    test_local_adapter();
     test_utf8_truncation();
     test_threaded_smoke();
     return test_finish("test_bredr_active_info");

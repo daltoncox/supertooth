@@ -50,6 +50,28 @@ typedef struct {
     bredr_hop_solver_t hop_solver;
 } bredr_registry_config_t;
 
+/** A Bluetooth adapter on this machine: piconets it leads have a known
+ *  BD_ADDR, so the registry seeds their UAP and labels the central. */
+typedef struct {
+    uint32_t lap;
+    uint8_t uap;
+    uint16_t nap;
+    int dev_id;                  /**< N of hciN */
+    char name[DEVICE_NAME_MAX];  /**< adapter local name ("" = unknown) */
+} bredr_local_adapter_t;
+
+#define BREDR_REGISTRY_MAX_LOCAL 8u
+
+/** Full addresses learned from FHS packets (ring; newest wins). */
+#define BREDR_REGISTRY_FHS_ADDRS 64u
+
+typedef struct {
+    uint32_t lap;
+    uint8_t uap;
+    uint16_t nap;
+    uint32_t cod;
+} bredr_fhs_addr_t;
+
 /** Solve windows waiting for the hop thread (one per link at most). */
 #define BREDR_REGISTRY_HOP_QUEUE 64u
 
@@ -65,6 +87,7 @@ typedef struct {
     bredr_remote_info_t remote;
     uint8_t remote_uap;
     int has_remote;
+    int local_idx; /**< index into local[] when a local adapter leads it, else -1 */
 } bredr_connection_t;
 
 /** Member row; presentation fields are resolved from the owning link at
@@ -100,6 +123,10 @@ typedef struct bredr_registry {
     /** RF channels the receiver covers (AFH map: the rest stay unknown);
      *  all of them until bredr_registry_set_visible_channels(). */
     uint8_t visible[BREDR_HOP_CHANNELS];
+    bredr_local_adapter_t local[BREDR_REGISTRY_MAX_LOCAL];
+    size_t local_count;
+    bredr_fhs_addr_t fhs_addrs[BREDR_REGISTRY_FHS_ADDRS];
+    size_t fhs_count, fhs_next;
     unsigned long hop_jobs;     /**< windows solved */
     double hop_solve_ms;        /**< CPU time spent solving them */
 } bredr_registry_t;
@@ -135,6 +162,12 @@ void bredr_registry_set_visible_channels(bredr_registry_t *r,
 /** Windows solved so far and the time spent (ms). */
 void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
                               double *ms);
+
+/** Register this machine's adapters (replaces the list). A connection on
+ *  one of their LAPs gets its UAP seeded (CLK1-6 recovery then only has to
+ *  find the clock) and its central labelled "<name> (hciN)". */
+void bredr_registry_set_local_adapters(bredr_registry_t *r,
+                                       const bredr_local_adapter_t *list, size_t n);
 
 /** Store active info for (@p lap, @p uap)'s central (replaces any earlier
  *  info). Returns 0, or -1 when no connection has that LAP or its UAP is

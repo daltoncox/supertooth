@@ -50,6 +50,7 @@ extern "C" {
 #define BACKEND_CLOCK_TEXT_LEN  16
 #define BACKEND_AFH_TEXT_LEN    80 /* 79 channels + NUL */
 #define BACKEND_LMP_TEXT_LEN    64
+#define BACKEND_BDADDR_TEXT_LEN 48
 #define BACKEND_ACTIVE_TEXT_LEN 96
 #define BACKEND_DETAIL_KEY_LEN  40
 #define BACKEND_DETAIL_VAL_LEN  192
@@ -111,7 +112,16 @@ typedef struct
                                           1=BR/EDR connection, 2=BLE dev,
                                           3=BLE connection */
     char     proto[BACKEND_PROTO_TEXT_LEN];   /**< "BR/EDR" or "LE" */
-    char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str */
+    char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str (BR/EDR:
+                                                   piconet "0xUULLLLLL") */
+    char     bdaddr[BACKEND_BDADDR_TEXT_LEN]; /**< BR/EDR Central: full
+                                                   "NN:NN:UU:LL:LL:LL", with
+                                                   " (NAP unknown)" when the
+                                                   NAP was never seen; "" else */
+    char     oui[BACKEND_MANUF_TEXT_LEN];     /**< BR/EDR Central with a known
+                                                   NAP: IEEE vendor and prefix,
+                                                   e.g. "Apple, Inc. (A4:C1:38)";
+                                                   "" else */
     char     device[BACKEND_TYPE_TEXT_LEN];   /**< core label */
     char     addr_type[BACKEND_TYPE_TEXT_LEN];/**< BLE address subtype */
     char     name[BACKEND_NAME_TEXT_LEN];     /**< BLE local name, or a BR/EDR
@@ -122,6 +132,10 @@ typedef struct
     char     appearance[BACKEND_APPEARANCE_TEXT_LEN]; /**< GAP appearance */
     char     flags[BACKEND_FLAGS_TEXT_LEN]; /**< AD flags description */
     char     device_class[BACKEND_COD_TEXT_LEN]; /**< Class of Device */
+    /* Class of Device split for the detail pane ("" when none). */
+    char     cod_major[BACKEND_COD_TEXT_LEN];
+    char     cod_minor[BACKEND_COD_TEXT_LEN];
+    char     cod_services[BACKEND_SERVICES_TEXT_LEN];
     int8_t   tx_power;                  /**< AD Tx Power dBm */
     int      tx_power_valid;
     float    rssi_db;                  /**< 1 s average RSSI (NaN if invalid) */
@@ -148,8 +162,8 @@ typedef struct
                                          '.' unused, '?' unknown */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
-    /* Active Info Collection (BR/EDR connection rows; the central's
-     * identity queried over the local HCI adapter). */
+    /* Active Info Collection (BR/EDR Central rows: the central's identity
+     * queried over the local HCI adapter). */
     int      active_state;          /**< 0 none, 1 pending, 2 querying,
                                          3 complete, 4 gave up */
     char     active_status[BACKEND_ACTIVE_TEXT_LEN]; /**< "" when off */

@@ -158,6 +158,20 @@ static void handle_ble_packet(const ble_event_t *event, void *user)
     app_output_unlock();
 }
 
+/* New active info for a central: shown inline in the packet views (the
+ * devices view table shows the name on the Central row instead). */
+static void handle_remote_info(uint32_t lap, uint8_t uap,
+                               const bredr_remote_info_t *info, void *user)
+{
+    (void)user;
+    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+        return;
+    app_output_lock();
+    if (app_active_info_report(stdout, lap, uap, info))
+        fflush(stdout);
+    app_output_unlock();
+}
+
 static void handle_bredr_packet(const bredr_event_t *event,
                                 const bredr_connection_snapshot_t *connection,
                                 void *user)
@@ -182,9 +196,6 @@ static void handle_bredr_packet(const bredr_event_t *event,
         bredr_print_packet_details(&event->frame, connection, &event->meta);
         fputs(PACKET_RULE, stdout);
     }
-    /* New active info for this packet's central: show it inline. */
-    if (g_opts.probe_names || g_opts.probe_extended)
-        app_active_info_report(stdout, connection);
     fflush(stdout);
     app_output_unlock();
 }
@@ -607,6 +618,7 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
             (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u);
         if (probes)
         {
+            session_set_bredr_remote_info_cb(session, handle_remote_info, NULL);
             /* Extended info may show a polkit prompt (pkexec) before
              * capture starts. */
             char msg[320];

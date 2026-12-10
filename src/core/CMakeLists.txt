@@ -174,12 +174,14 @@ add_library(supertooth_core STATIC
     protocol/common/bt_assigned_numbers.c protocol/common/bt_assigned_numbers.h
     protocol/common/bt_bits.h
     protocol/common/bt_lmp.c protocol/common/bt_lmp.h
+    protocol/common/bt_oui.c protocol/common/bt_oui.h
     protocol/common/registry_util.c protocol/common/registry_util.h
     protocol/bredr/bredr_display.c protocol/bredr/bredr_display.h
     protocol/bredr/bredr_codec.c protocol/bredr/bredr_codec.h
     protocol/bredr/bredr_bitstream_decoder.c protocol/bredr/bredr_bitstream_decoder.h
     protocol/bredr/bredr_link.c protocol/bredr/bredr_link.h
     protocol/bredr/bredr_hop.c protocol/bredr/bredr_hop.h protocol/bredr/bredr_hop_link.c
+    protocol/bredr/bredr_fhs.c protocol/bredr/bredr_fhs.h
     protocol/bredr/bredr_registry.c protocol/bredr/bredr_registry.h
     protocol/bredr/bredr_clock_recovery.c protocol/bredr/bredr_clock_recovery.h
     radio/radio_common.c radio/radio_common.h

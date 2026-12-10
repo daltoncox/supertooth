@@ -81,14 +81,14 @@ static const char *state_text(const bredr_remote_info_t *ri)
     }
 }
 
-void app_active_info_print(FILE *out, const bredr_connection_snapshot_t *c)
+void app_active_info_print(FILE *out, uint32_t lap, uint8_t uap,
+                           const bredr_remote_info_t *ri)
 {
-    const bredr_remote_info_t *ri = &c->remote;
     char features[1024];
 
-    fprintf(out, "[Active Info] 00:00:%02X:%02X:%02X:%02X (LAP %06" PRIX32 ")\n",
-            c->uap, (unsigned)((c->lap >> 16) & 0xFFu),
-            (unsigned)((c->lap >> 8) & 0xFFu), (unsigned)(c->lap & 0xFFu), c->lap);
+    fprintf(out, "[Active Info] Central 00:00:%02X:%02X:%02X:%02X (LAP %06" PRIX32 ")\n",
+            uap, (unsigned)((lap >> 16) & 0xFFu), (unsigned)((lap >> 8) & 0xFFu),
+            (unsigned)(lap & 0xFFu), lap);
     if (ri->have & BREDR_REMOTE_HAVE_NAME)
         fprintf(out, "  Device Name  : %s\n", ri->name);
     if (ri->have & BREDR_REMOTE_HAVE_VERSION)
@@ -128,17 +128,17 @@ typedef struct {
 static tracked_t s_tracked[TRACKED_MAX];
 static size_t s_tracked_count;
 
-bool app_active_info_report(FILE *out, const bredr_connection_snapshot_t *c)
+bool app_active_info_report(FILE *out, uint32_t lap, uint8_t uap,
+                            const bredr_remote_info_t *ri)
 {
-    if (!c || c->remote.state == BREDR_REMOTE_INFO_NONE)
+    if (!ri || ri->state == BREDR_REMOTE_INFO_NONE)
         return false;
-    const bredr_remote_info_t *ri = &c->remote;
     const int finished = ri->state == BREDR_REMOTE_INFO_COMPLETE ||
                          ri->state == BREDR_REMOTE_INFO_GAVE_UP;
 
     tracked_t *t = NULL;
     for (size_t i = 0; i < s_tracked_count; i++)
-        if (s_tracked[i].lap == c->lap)
+        if (s_tracked[i].lap == lap)
             t = &s_tracked[i];
     if (!t)
     {
@@ -146,12 +146,12 @@ bool app_active_info_report(FILE *out, const bredr_connection_snapshot_t *c)
             return false;
         t = &s_tracked[s_tracked_count++];
         memset(t, 0, sizeof(*t));
-        t->lap = c->lap;
-        t->uap = c->uap;
+        t->lap = lap;
+        t->uap = uap;
     }
-    if (t->uap != c->uap)
+    if (t->uap != uap)
     {
-        t->uap = c->uap;
+        t->uap = uap;
         t->have = 0u;
         t->finished = 0;
     }
@@ -163,6 +163,6 @@ bool app_active_info_report(FILE *out, const bredr_connection_snapshot_t *c)
         return false;
     t->have |= ri->have;
     t->finished = finished;
-    app_active_info_print(out, c);
+    app_active_info_print(out, lap, uap, ri);
     return true;
 }

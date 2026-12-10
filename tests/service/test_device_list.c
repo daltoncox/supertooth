@@ -75,6 +75,9 @@ static void test_tree(void)
     check_label("conn identifier", buf, "0x151FC475");
     device_list_identifier(&rows[1], "0x151FC475", "Central", NULL, buf, sizeof(buf));
     check_label("central identifier", buf, "├─ Central");
+    device_list_identifier(&rows[1], "0x151FC475", "Central", "Dalton's iPhone", buf,
+                           sizeof(buf));
+    check_label("named central identifier", buf, "├─ Dalton's iPhone");
     device_list_identifier(&rows[2], "0x151FC475", "LT_ADDR 1", NULL, buf, sizeof(buf));
     check_label("last member identifier", buf, "└─ LT_ADDR 1");
     device_list_identifier(&rows[4], "AA:BB:CC:DD:EE:FF", "Advertiser", "Watch", buf, sizeof(buf));

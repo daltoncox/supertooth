@@ -64,8 +64,8 @@ const char *device_list_type_label(const device_list_node_t *n,
 
 /**
  * Identifier column: piconet members render as tree children
- * ("├─ Central", "└─ LT_ADDR 1"; @p label is the registry label, followed
- * by " (@p name)" when a member has one, e.g. from active info), BR/EDR
+ * ("├─ Central", "└─ LT_ADDR 1"; @p label is the registry label, replaced by
+ * @p name when a member has one: a probed central or a local adapter), BR/EDR
  * connections as their address, LE advertisers by @p name, falling back to
  * the address. Needs the tree flags assigned first.
  */

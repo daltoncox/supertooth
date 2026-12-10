@@ -116,7 +116,56 @@ static void session_active_cancel(void *ctx)
 static void session_active_sink(void *ctx, uint32_t lap, uint8_t uap,
                                 const bredr_remote_info_t *info)
 {
-    bredr_registry_set_remote_info((bredr_registry_t *)ctx, lap, uap, info);
+    session_t *session = (session_t *)ctx;
+    /* Refused when the link has moved to another UAP: stale, not shown. */
+    if (bredr_registry_set_remote_info(&session->bredr_registry, lap, uap, info) == 0 &&
+        session->remote_info_cb)
+        session->remote_info_cb(lap, uap, info, session->remote_info_user);
+}
+
+void session_set_bredr_remote_info_cb(session_t *session,
+                                      session_bredr_remote_info_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->remote_info_cb = cb;
+    session->remote_info_user = user;
+}
+
+static bool session_lap_is_local(const session_t *session, uint32_t lap)
+{
+    for (size_t i = 0; i < session->local_lap_count; i++)
+        if (session->local_laps[i] == lap)
+            return true;
+    return false;
+}
+
+/* Register this machine's adapters with the registry (UAP seeding, central
+ * labels) and remember their LAPs so they are never probed. */
+static void session_register_local_adapters(session_t *session)
+{
+    hci_adapter_t ads[HCI_MAX_ADAPTERS];
+    bredr_local_adapter_t local[BREDR_REGISTRY_MAX_LOCAL];
+    int n = hci_list_adapters(ads, HCI_MAX_ADAPTERS);
+    size_t k = 0u;
+    for (int i = 0; i < n && k < BREDR_REGISTRY_MAX_LOCAL; i++)
+    {
+        const hci_bdaddr_t *a = &ads[i].bdaddr;
+        uint32_t lap = (uint32_t)a->b[0] | ((uint32_t)a->b[1] << 8) |
+                       ((uint32_t)a->b[2] << 16);
+        if (lap == 0u && a->b[3] == 0u)
+            continue; /* no address yet */
+        bredr_local_adapter_t *l = &local[k++];
+        memset(l, 0, sizeof(*l));
+        l->lap = lap;
+        l->uap = a->b[3];
+        l->nap = (uint16_t)(a->b[4] | (a->b[5] << 8));
+        l->dev_id = ads[i].dev_id;
+        if (ads[i].up)
+            hci_read_local_name(ads[i].dev_id, l->name, sizeof(l->name));
+        session->local_laps[session->local_lap_count++] = lap;
+    }
+    bredr_registry_set_local_adapters(&session->bredr_registry, local, k);
 }
 
 static void session_active_log(void *ctx, const char *line)
@@ -154,7 +203,7 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
     cfg.query_ctx = b;
     cfg.allowed_steps = allowed;
     cfg.sink = session_active_sink;
-    cfg.sink_ctx = &session->bredr_registry;
+    cfg.sink_ctx = session;
     if (session->config.debug)
         cfg.log = session_active_log;
     session->active_info = bredr_active_info_create(&cfg);
@@ -178,6 +227,8 @@ void session_enable_bredr(session_t *session,
     session->bredr_cb   = cb;
     session->bredr_user = user;
     session->bredr_enabled = 1;
+    session->local_lap_count = 0u;
+    session_register_local_adapters(session);
 }
 
 /* Shared layout core behind session_tune() and session_validate_layout()
@@ -1005,7 +1056,7 @@ static void session_process_bredr_event(session_t *session, const bredr_event_t 
             snapshot.clk27_valid = 0;
         }
         snapshot_ptr = &snapshot;
-        if (session->active_info)
+        if (session->active_info && !session_lap_is_local(session, snapshot.lap))
             bredr_active_info_observe(session->active_info, snapshot.lap,
                                       snapshot.uap, snapshot.uap_valid);
     }

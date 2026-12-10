@@ -40,6 +40,7 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 #define HCI_OP_READ_REMOTE_FEATURES 0x041Bu
 #define HCI_OP_READ_REMOTE_EXT_FEAT 0x041Cu
 #define HCI_OP_READ_REMOTE_VERSION  0x041Du
+#define HCI_OP_READ_LOCAL_NAME      0x0C14u
 #define HCI_OP_READ_BD_ADDR         0x1009u
 
 /* ---- Events ----------------------------------------------------------- */
@@ -101,6 +102,11 @@ typedef struct {
 /** Enumerate local adapters (no privileges needed). Returns the count
  *  (0 when none / not Linux), -1 when Bluetooth sockets are unavailable. */
 int hci_list_adapters(hci_adapter_t *out, size_t max);
+
+/** Adapter hci@p dev_id's local (friendly) name, e.g. the hostname BlueZ
+ *  sets. Read Local Name is allowed unprivileged. 0 on success, -1 when
+ *  the adapter is down or does not answer (@p out left empty). */
+int hci_read_local_name(int dev_id, char *out, size_t len);
 
 /** Parse "hciN" or "N" into N; -1 on a bad value. */
 int hci_parse_dev(const char *arg);

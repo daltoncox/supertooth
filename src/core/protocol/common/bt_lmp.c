@@ -5,6 +5,7 @@
  */
 
 #include "bt_lmp.h"
+#include "bt_assigned_numbers.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -99,4 +100,29 @@ size_t bt_lmp_features_format(unsigned int page, const uint8_t bytes[8],
         count++;
     }
     return count;
+}
+
+void bt_cod_format_parts(uint32_t cod, char *major, size_t major_cap, char *minor,
+                         size_t minor_cap, char *services, size_t services_cap)
+{
+    unsigned int maj = (cod >> 8u) & 0x1Fu;
+    if (major && major_cap)
+        snprintf(major, major_cap, "%s", bt_cod_major_device_name(maj));
+    if (minor && minor_cap)
+        bt_cod_minor_format(maj, (cod >> 2u) & 0x3Fu, minor, minor_cap);
+    if (services && services_cap)
+    {
+        size_t pos = 0u;
+        services[0] = '\0';
+        for (unsigned int bit = 13u; bit <= 23u; bit++)
+        {
+            const char *n = ((cod >> bit) & 1u) ? bt_cod_major_service_name(bit) : NULL;
+            if (!n || pos >= services_cap)
+                continue;
+            int w = snprintf(services + pos, services_cap - pos, "%s%s",
+                             pos ? ", " : "", n);
+            if (w > 0)
+                pos += (size_t)w;
+        }
+    }
 }

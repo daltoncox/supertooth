@@ -90,13 +90,38 @@ Item {
     function colWidth(i) { return headerRow.colWidth(i) }
     function colX(i) { return headerRow.colX(i) }
 
+    // Device Info rows live in a ListModel updated in place: replacing the
+    // view's model every 1 Hz tick would reset its scroll position to the
+    // top. Same device + same fields -> only changed values are written;
+    // otherwise rebuild, keeping the scroll offset for the same device.
+    property real detailDeviceId: -1  // 64-bit entity id, like selectedDeviceId
+
     function loadDetail(idx) {
-        if (!deviceModel || idx < 0) {
-            deviceInfoView.model = []
+        var items = (deviceModel && idx >= 0) ? deviceModel.detailFor(idx) : []
+        var sameDevice = detailDeviceId === root.selectedDeviceId
+        detailDeviceId = root.selectedDeviceId
+        var same = sameDevice && items.length === detailModel.count
+        for (var i = 0; same && i < items.length; i++)
+            same = detailModel.get(i).field === String(items[i].field)
+        if (same) {
+            for (var j = 0; j < items.length; j++) {
+                var v = String(items[j].value)
+                if (detailModel.get(j).value !== v)
+                    detailModel.setProperty(j, "value", v)
+            }
             return
         }
-        deviceInfoView.model = deviceModel.detailFor(idx)
+        var y = sameDevice ? deviceInfoView.contentY : 0
+        detailModel.clear()
+        for (var k = 0; k < items.length; k++)
+            detailModel.append({ field: String(items[k].field), value: String(items[k].value) })
+        Qt.callLater(function () {
+            deviceInfoView.contentY = Math.max(0, Math.min(y,
+                deviceInfoView.contentHeight - deviceInfoView.height))
+        })
     }
+
+    ListModel { id: detailModel }
 
     function configureTimeAxis() {
         // Configure the x-axis tick spacing and label format according to the
@@ -217,7 +242,7 @@ Item {
             // Device was removed or the model was cleared.
             selectedDeviceId = 0
             deviceListView.currentIndex = -1
-            deviceInfoView.model = []
+            detailModel.clear()
             rssiSeries.clear()
             rssiRawSeries.clear()
             emptyChartLabel.visible = true
@@ -684,11 +709,12 @@ ListModel {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         clip: true
-                        model: []
+                        model: detailModel
+                        ScrollBar.vertical: ScrollBar { }
 
                         delegate: Rectangle {
                             width: deviceInfoView.width
-                            height: 22
+                            height: Math.max(22, valueText.implicitHeight + 4)
                             color: "transparent"
 
                             RowLayout {
@@ -696,7 +722,9 @@ ListModel {
                                 spacing: 8
 
                                 TextEdit {
-                                    text: modelData.field + ":"
+                                    text: model.field + ":"
+                                    Layout.alignment: Qt.AlignTop
+                                    topPadding: 3
                                     color: "#9cdcfe"
                                     readOnly: true
                                     selectByMouse: true
@@ -707,15 +735,16 @@ ListModel {
                                     wrapMode: TextEdit.NoWrap
                                 }
                                 TextEdit {
-                                    text: modelData.value
+                                    id: valueText
+                                    text: model.value
                                     color: "#cccccc"
                                     readOnly: true
                                     selectByMouse: true
                                     Layout.fillWidth: true
+                                    Layout.alignment: Qt.AlignTop
+                                    topPadding: 3
                                     horizontalAlignment: TextEdit.AlignLeft
-                                    verticalAlignment: TextEdit.AlignVCenter
-                                    wrapMode: TextEdit.NoWrap
-                                    clip: true
+                                    wrapMode: TextEdit.Wrap
                                 }
                             }
                         }

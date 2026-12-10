@@ -35,6 +35,10 @@ typedef void (*session_ble_packet_fn)(const ble_event_t *event, void *user);
 typedef void (*session_bredr_packet_fn)(const bredr_event_t *event,
                                          const bredr_connection_snapshot_t *connection,
                                          void *user);
+/** Active info for (LAP, UAP)'s central changed (worker thread). */
+typedef void (*session_bredr_remote_info_fn)(uint32_t lap, uint8_t uap,
+                                             const bredr_remote_info_t *info,
+                                             void *user);
 
 typedef struct {
     radio_device_type_t device_type;
@@ -197,6 +201,12 @@ typedef struct session {
     /* Active Info Collection (session_enable_bredr_active_info()). */
     hci_backend_t       *hci_backend;
     bredr_active_info_t *active_info;
+    session_bredr_remote_info_fn remote_info_cb;
+    void                *remote_info_user;
+    /* This machine's adapters (session_enable_bredr()): their piconets are
+     * labelled and UAP-seeded by the registry, and never probed. */
+    uint32_t             local_laps[BREDR_REGISTRY_MAX_LOCAL];
+    size_t               local_lap_count;
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -229,6 +239,11 @@ void session_set_bredr_full_clock_solving(session_t *session, bool on);
 int session_enable_bredr_active_info(session_t *session, int hci_dev,
                                      unsigned int probes, char *msg,
                                      size_t msg_len);
+
+/** Be told when a central's active info changes (called on the probe
+ *  worker thread, after the registry has it). Call before session_run(). */
+void session_set_bredr_remote_info_cb(session_t *session,
+                                      session_bredr_remote_info_fn cb, void *user);
 
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
