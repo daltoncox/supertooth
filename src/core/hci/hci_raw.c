@@ -200,6 +200,7 @@ const char *hci_status_str(uint8_t status)
     case 0x16: return "Connection Terminated by Local Host";
     case 0x1A: return "Unsupported Remote Feature";
     case 0x1F: return "Unspecified Error";
+    case 0x21: return "Role Change Not Allowed";
     case 0x22: return "LMP Response Timeout";
     case 0x28: return "Instant Passed";
     case 0x3E: return "Connection Failed to be Established";
@@ -220,6 +221,8 @@ const char *hci_status_str(uint8_t status)
 #define ST_HCI_CHANNEL_RAW  0
 #define ST_HCI_UP_FLAG      (1u << 0)
 #define ST_ACL_LINK         1u
+#define ST_BT_CONNECTED     1u      /* include/net/bluetooth/bluetooth.h */
+#define ST_HCI_HANDLE_MAX   0x0EFFu /* larger: kernel placeholder (unset) */
 
 #define ST_HCIGETDEVLIST  _IOR('H', 210, int)
 #define ST_HCIGETDEVINFO  _IOR('H', 211, int)
@@ -605,6 +608,10 @@ int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a)
     req.bdaddr = *a;
     req.type = ST_ACL_LINK;
     if (ioctl(fd, ST_HCIGETCONNINFO, &req) < 0)
+        return -1;
+    /* The kernel also keeps objects for links that never came up (state
+     * BT_OPEN/BT_CONNECT, placeholder handles above 0x0EFF): not usable. */
+    if (req.conn_info.state != ST_BT_CONNECTED || req.conn_info.handle > ST_HCI_HANDLE_MAX)
         return -1;
     return req.conn_info.handle;
 }

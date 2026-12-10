@@ -105,8 +105,10 @@ static int match_spec(const hci_event_t *ev, void *user)
     const wait_spec_t *w = (const wait_spec_t *)user;
     if (ev->code != w->code)
         return 0;
+    /* LAP+UAP only: a controller that learned the real NAP from the
+     * remote's FHS may report the full address instead of the one paged. */
     if (w->by_addr)
-        return memcmp(ev->bdaddr.b, w->addr.b, 6) == 0;
+        return memcmp(ev->bdaddr.b, w->addr.b, 4) == 0;
     if (ev->handle != w->handle)
         return 0;
     return w->page < 0 || ev->page == (uint8_t)w->page;
@@ -297,7 +299,11 @@ static unsigned int provoke_fhs(int fd, const hci_bdaddr_t *addr, uint16_t handl
             uint8_t st = switch_role(fd, addr, HCI_ROLE_CENTRAL, o, &ev);
             if (st != 0u)
             {
-                note_failure(info, HCI_INFO_ROLE_SWITCH, st);
+                /* Phones (e.g. iPhone) take the master role during setup
+                 * and refuse to give it back (0x21): one FHS per
+                 * connection, which we already got. Not a failure. */
+                if (st != HCI_STATUS_ROLE_CHANGE_NOT_ALLOWED)
+                    note_failure(info, HCI_INFO_ROLE_SWITCH, st);
                 break;
             }
             role = HCI_ROLE_CENTRAL;

@@ -62,6 +62,7 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 
 /** HCI error code used when a wait times out locally (not a controller
  *  status; 0x22 is "LMP Response Timeout"). */
+#define HCI_STATUS_ROLE_CHANGE_NOT_ALLOWED 0x21u
 #define HCI_STATUS_LOCAL_TIMEOUT 0xFFu
 /** Local I/O failure (socket error). */
 #define HCI_STATUS_LOCAL_IO      0xFEu
@@ -170,7 +171,8 @@ int hci_wait_event(int fd, int timeout_ms, hci_event_match_fn match,
 uint8_t hci_command_sync(int fd, uint16_t opcode, const void *params,
                          uint8_t plen, int timeout_ms, hci_event_t *ev);
 
-/** Handle of an existing kernel ACL connection to @p a, or -1. */
+/** Handle of an established kernel ACL connection to @p a, or -1 (objects
+ *  for links that never came up are ignored). */
 int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a);
 
 /** Probe that the adapter answers commands (Read BD_ADDR, allowed for any
