@@ -1,70 +1,38 @@
 /**
  * @file bredr_registry.c
- * @brief BR/EDR registry implementation (see bredr_registry.h).
+ * @brief BR/EDR registry (see bredr_registry.h).
  */
 
 #include "bredr_registry.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
+#include <time.h>
 
 #include "bredr_clock_recovery.h"
+#include "bredr_codec.h"
+#include "time_util.h"
 
 #define BREDR_REGISTRY_DEFAULT_IDLE_RESET_CLKN 16384u
 
-/* ---------------------------------------------------------------------------
- * Helpers
- * ---------------------------------------------------------------------------*/
+/* The lock guards mutable state behind const getters. */
+#define LOCK(r) pthread_mutex_lock((pthread_mutex_t *)&(r)->lock)
+#define UNLOCK(r) pthread_mutex_unlock((pthread_mutex_t *)&(r)->lock)
 
-static uint64_t now_ms(void)
-{
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u;
-}
-
-static uint32_t sample_to_rx_clk_1600(uint64_t idx, unsigned int rate)
-{
-    if (rate == 0u)
-        return 0u;
-    uint64_t num = idx * 1600u + (uint64_t)(rate / 2u);
-    return (uint32_t)(num / (uint64_t)rate);
-}
-
-static uint32_t sample_to_clkn(uint64_t idx, unsigned int rate)
-{
-    if (rate == 0u)
-        return 0u;
-    uint64_t num = idx * 3200u + (uint64_t)(rate / 2u);
-    return (uint32_t)(num / (uint64_t)rate);
-}
-
-static void format_addr_bredr(char *buf, size_t n, uint32_t lap,
-                              uint8_t uap, int uap_valid)
-{
-    uint8_t used = uap;
-    int known = uap_valid;
-
-    if (lap == 0x9E8B33u || lap == 0x9E8B00u)
-    {
-        used = 0x00u;
-        known = 1;
-    }
-
-    if (known)
-        snprintf(buf, n, "0x%02X%06X", (unsigned)used,
-                 (unsigned)(lap & 0xFFFFFFu));
-    else
-        snprintf(buf, n, "0x??%06X", (unsigned)(lap & 0xFFFFFFu));
-}
-
+/* Wall-clock ms of a link slot-clock timestamp (625 us per tick). */
 static uint64_t clk_to_ms(const bredr_registry_t *r, uint32_t clk)
 {
     if (!r->has_epoch_base)
         return 0u;
     int32_t d = (int32_t)(clk - r->clk_base_1600);
     return r->epoch_base_ms + (uint64_t)((int64_t)d * 625 / 1000);
+}
+
+/* Current second on the links' slot clock, for packet rates. */
+static uint64_t now_sec(const bredr_registry_t *r)
+{
+    return r->latest_rx_clk / BREDR_SLOT_CLOCK_HZ;
 }
 
 /* ---------------------------------------------------------------------------
@@ -79,20 +47,163 @@ void bredr_registry_init(bredr_registry_t *r, const bredr_registry_config_t *cfg
     if (cfg)
         r->cfg = *cfg;
     else
-    {
         r->cfg.idle_reset_clkn = BREDR_REGISTRY_DEFAULT_IDLE_RESET_CLKN;
-        r->cfg.promote_threshold = 1u;
-    }
     if (r->cfg.promote_threshold == 0u)
         r->cfg.promote_threshold = 1u;
     r->next_id = 1u;
+    memset(r->visible, 1, sizeof(r->visible));
+    registry_pending_init(&r->pending, BREDR_REGISTRY_PENDING_CAP);
     pthread_mutex_init(&r->lock, NULL);
+}
+
+static double mono_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+/* ---------------------------------------------------------------------------
+ * Hop solver
+ * ---------------------------------------------------------------------------*/
+
+static bredr_connection_t *conn_find(const bredr_registry_t *r, uint32_t lap);
+
+/* Solve windows off the ingest path; results are applied under the lock and
+ * dropped by the link if it moved on meanwhile (hop_gen). */
+static void *hop_thread_main(void *arg)
+{
+    bredr_registry_t *r = (bredr_registry_t *)arg;
+    uint32_t *scratch = (uint32_t *)malloc(sizeof(uint32_t) * BREDR_HOP_SCRATCH);
+    bredr_hop_job_t job;
+    LOCK(r);
+    while (!r->hop_stop)
+    {
+        if (r->hop_count == 0u)
+        {
+            pthread_cond_wait(&r->hop_cond, &r->lock);
+            continue;
+        }
+        job = r->hop_queue[r->hop_head];
+        r->hop_head = (r->hop_head + 1u) % BREDR_REGISTRY_HOP_QUEUE;
+        r->hop_count--;
+        UNLOCK(r);
+        double t0 = mono_ms();
+        if (scratch)
+            bredr_hop_run_job(&job, scratch);
+        double dt = mono_ms() - t0;
+        LOCK(r);
+        r->hop_jobs++;
+        r->hop_solve_ms += dt;
+        bredr_connection_t *c = conn_find(r, job.lap);
+        if (c && scratch)
+            bredr_link_hop_apply(c->link, &job);
+        else if (c)
+            c->link->hop_job_pending = 0;
+    }
+    UNLOCK(r);
+    free(scratch);
+    return NULL;
+}
+
+/* Hand @p c's next full window to the solver (caller holds the lock). */
+static void hop_dispatch(bredr_registry_t *r, bredr_connection_t *c)
+{
+    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_OFF)
+        return;
+    bredr_hop_job_t job;
+    if (!bredr_link_hop_take_job(c->link, &job))
+        return;
+
+    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_INLINE)
+    {
+        if (!r->hop_scratch)
+            r->hop_scratch = (uint32_t *)malloc(sizeof(uint32_t) * BREDR_HOP_SCRATCH);
+        if (!r->hop_scratch)
+        {
+            c->link->hop_job_pending = 0;
+            return;
+        }
+        double t0 = mono_ms();
+        bredr_hop_run_job(&job, r->hop_scratch);
+        r->hop_solve_ms += mono_ms() - t0;
+        r->hop_jobs++;
+        bredr_link_hop_apply(c->link, &job);
+        return;
+    }
+
+    if (!r->hop_queue)
+        r->hop_queue = (bredr_hop_job_t *)calloc(BREDR_REGISTRY_HOP_QUEUE,
+                                                 sizeof(bredr_hop_job_t));
+    if (r->hop_queue && !r->hop_thread_started)
+    {
+        pthread_cond_init(&r->hop_cond, NULL);
+        r->hop_thread_started =
+            pthread_create(&r->hop_thread, NULL, hop_thread_main, r) == 0;
+        if (!r->hop_thread_started)
+            pthread_cond_destroy(&r->hop_cond);
+    }
+    if (!r->hop_queue || !r->hop_thread_started ||
+        r->hop_count == BREDR_REGISTRY_HOP_QUEUE)
+    {
+        c->link->hop_job_pending = 0; /* drop this window */
+        return;
+    }
+    r->hop_queue[(r->hop_head + r->hop_count) % BREDR_REGISTRY_HOP_QUEUE] = job;
+    r->hop_count++;
+    pthread_cond_signal(&r->hop_cond);
+}
+
+void bredr_registry_set_visible_channels(bredr_registry_t *r,
+                                         const uint16_t *channels, size_t n)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    memset(r->visible, 0, sizeof(r->visible));
+    for (size_t i = 0; channels && i < n; i++)
+        if (channels[i] < BREDR_HOP_CHANNELS)
+            r->visible[channels[i]] = 1u;
+    UNLOCK(r);
+}
+
+void bredr_registry_set_hop_solver(bredr_registry_t *r, bredr_hop_solver_t solver)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    r->cfg.hop_solver = solver;
+    UNLOCK(r);
+}
+
+void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
+                              double *ms)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    if (jobs)
+        *jobs = r->hop_jobs;
+    if (ms)
+        *ms = r->hop_solve_ms;
+    UNLOCK(r);
 }
 
 void bredr_registry_free(bredr_registry_t *r)
 {
     if (!r)
         return;
+    if (r->hop_thread_started)
+    {
+        LOCK(r);
+        r->hop_stop = 1;
+        pthread_cond_signal(&r->hop_cond);
+        UNLOCK(r);
+        pthread_join(r->hop_thread, NULL);
+        pthread_cond_destroy(&r->hop_cond);
+    }
+    free(r->hop_queue);
+    free(r->hop_scratch);
     for (size_t i = 0; i < r->conns_count; i++)
         free(r->conns[i].link);
     free(r->conns);
@@ -101,89 +212,31 @@ void bredr_registry_free(bredr_registry_t *r)
     memset(r, 0, sizeof(*r));
 }
 
-void bredr_registry_set_frame_dump(bredr_registry_t *r, FILE *file)
-{
-    if (!r)
-    {
-        bredr_recovery_set_frame_dump(file);
-        return;
-    }
-    pthread_mutex_lock(&r->lock);
-    r->frame_dump = file;
-    pthread_mutex_unlock(&r->lock);
-    bredr_recovery_set_frame_dump(file);
-}
-
 /* ---------------------------------------------------------------------------
- * Internal tables (caller holds the lock)
+ * Tables (caller holds the lock)
  * ---------------------------------------------------------------------------*/
 
-static bredr_connection_t *conn_find(bredr_registry_t *r, uint32_t lap)
+static bredr_connection_t *conn_find(const bredr_registry_t *r, uint32_t lap)
 {
     for (size_t i = 0; i < r->conns_count; i++)
-        if ((r->conns[i].link->lap & 0xFFFFFFu) == lap)
+        if (r->conns[i].link->lap == lap)
             return &r->conns[i];
     return NULL;
 }
 
-static int pending_index(const bredr_registry_t *r, uint32_t lap)
+static const bredr_connection_t *conn_by_id(const bredr_registry_t *r, uint64_t id)
 {
-    for (size_t i = 0; i < r->pending_count; i++)
-        if (r->pending[i].lap == lap)
-            return (int)i;
-    return -1;
-}
-
-static void pending_remove(bredr_registry_t *r, size_t idx)
-{
-    if (idx >= r->pending_count)
-        return;
-    r->pending[idx] = r->pending[r->pending_count - 1u];
-    r->pending_count--;
-}
-
-/* Returns the new tally count for lap. */
-static unsigned long pending_bump(bredr_registry_t *r, uint32_t lap)
-{
-    int idx = pending_index(r, lap);
-    if (idx >= 0)
-    {
-        r->pending[idx].count++;
-        r->pending[idx].seq = ++r->pending_seq;
-        return r->pending[idx].count;
-    }
-    if (r->pending_count >= BREDR_REGISTRY_PENDING_CAP)
-    {
-        size_t victim = 0u;
-        uint64_t vseq = UINT64_MAX;
-        for (size_t i = 0; i < r->pending_count; i++)
-            if (r->pending[i].seq < vseq)
-            {
-                vseq = r->pending[i].seq;
-                victim = i;
-            }
-        pending_remove(r, victim);
-    }
-    bredr_pending_t *p = &r->pending[r->pending_count++];
-    p->lap = lap;
-    p->count = 1u;
-    p->seq = ++r->pending_seq;
-    return 1u;
+    for (size_t i = 0; i < r->conns_count; i++)
+        if (r->conns[i].connection_id == id)
+            return &r->conns[i];
+    return NULL;
 }
 
 static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
 {
-    if (r->conns_count >= r->conns_cap)
-    {
-        size_t new_cap = r->conns_cap ? r->conns_cap * 2u : BREDR_REGISTRY_CONNS_INIT_CAP;
-        bredr_connection_t *na = (bredr_connection_t *)realloc(
-            r->conns, new_cap * sizeof(*na));
-        if (!na)
-            return NULL;
-        memset(na + r->conns_cap, 0, (new_cap - r->conns_cap) * sizeof(*na));
-        r->conns = na;
-        r->conns_cap = new_cap;
-    }
+    if (registry_grow((void **)&r->conns, &r->conns_cap, r->conns_count,
+             sizeof(*r->conns), BREDR_REGISTRY_CONNS_INIT_CAP) != 0)
+        return NULL;
     bredr_link_t *link = (bredr_link_t *)malloc(sizeof(*link));
     if (!link)
         return NULL;
@@ -195,49 +248,26 @@ static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
     return c;
 }
 
-static bredr_device_entry_t *device_find(bredr_registry_t *r,
-                                         uint64_t connection_id,
-                                         uint8_t lt_addr)
+/* Id of the member row (@p lt_addr) of @p conn, created on first use;
+ * 0 on allocation failure. */
+static uint64_t device_ensure(bredr_registry_t *r, const bredr_connection_t *conn,
+                              uint8_t lt_addr)
 {
     for (size_t i = 0; i < r->devices_count; i++)
-        if (r->devices[i].connection_id == connection_id &&
+        if (r->devices[i].connection_id == conn->connection_id &&
             r->devices[i].lt_addr == lt_addr)
-            return &r->devices[i];
-    return NULL;
-}
+            return r->devices[i].device_id;
 
-static bredr_device_entry_t *device_ensure(bredr_registry_t *r,
-                                           bredr_connection_t *conn,
-                                           uint8_t lt_addr)
-{
-    bredr_device_entry_t *d = device_find(r, conn->connection_id, lt_addr);
-    if (d)
-        return d;
-    if (r->devices_count >= r->devices_cap)
-    {
-        size_t new_cap = r->devices_cap ? r->devices_cap * 2u : BREDR_REGISTRY_DEVICES_INIT_CAP;
-        bredr_device_entry_t *na = (bredr_device_entry_t *)realloc(
-            r->devices, new_cap * sizeof(*na));
-        if (!na)
-            return NULL;
-        memset(na + r->devices_cap, 0, (new_cap - r->devices_cap) * sizeof(*na));
-        /* realloc may move the arrays: re-resolve conn pointer. */
-        size_t ci = (size_t)(conn - r->conns);
-        r->devices = na;
-        r->devices_cap = new_cap;
-        conn = &r->conns[ci];
-        (void)conn;
-    }
-    d = &r->devices[r->devices_count++];
-    memset(d, 0, sizeof(*d));
+    if (registry_grow((void **)&r->devices, &r->devices_cap, r->devices_count,
+             sizeof(*r->devices), BREDR_REGISTRY_DEVICES_INIT_CAP) != 0)
+        return 0u;
+    bredr_device_entry_t *d = &r->devices[r->devices_count++];
     d->device_id = r->next_id++;
     d->connection_id = conn->connection_id;
     d->lt_addr = lt_addr;
-    d->lap = conn->link->lap & 0xFFFFFFu;
-    return d;
+    return d->device_id;
 }
 
-/* Fill a single connection snapshot from a connection entry. Caller holds lock. */
 static void fill_connection_snapshot(const bredr_registry_t *r,
                                      const bredr_connection_t *c,
                                      bredr_connection_snapshot_t *s)
@@ -246,19 +276,18 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     memset(s, 0, sizeof(*s));
     s->id = c->connection_id;
     s->kind = ENTITY_BREDR_CONNECTION;
-    format_addr_bredr(s->addr_str, sizeof(s->addr_str), p->lap, p->uap, p->uap_valid);
-    if (p->lap == 0x9E8B33u || p->lap == 0x9E8B00u)
-        snprintf(s->label, sizeof(s->label), "INQUIRY");
-    else
-        snprintf(s->label, sizeof(s->label), "connection");
+    bredr_format_bdaddr(s->addr_str, sizeof(s->addr_str), p->lap, p->uap,
+                        p->uap_valid);
+    snprintf(s->label, sizeof(s->label), "%s",
+             bredr_lap_is_inquiry(p->lap) ? "INQUIRY" : "connection");
 
     s->combined_rssi_seen =
         rssi_tracker_average(&p->combined_rssi_track, &s->combined_rssi);
     s->central_rssi_seen =
         rssi_tracker_average(&p->central_rssi_track, &s->central_rssi);
-    for (int lt = 0; lt < 8; lt++)
-        s->peripheral_rssi_seen[lt] =
-            rssi_tracker_average(&p->peripheral_rssi_track[lt], &s->peripheral_rssi[lt]);
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+        s->peripheral_rssi_seen[lt] = rssi_tracker_average(
+            &p->peripheral_rssi_track[lt], &s->peripheral_rssi[lt]);
 
     if (s->combined_rssi_seen)
     {
@@ -270,23 +299,52 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
         s->rssi_db = s->central_rssi;
         s->rssi_valid = 1;
     }
-    else
-        s->rssi_valid = 0;
 
     s->first_seen_ms = clk_to_ms(r, p->first_seen);
     s->last_seen_ms = clk_to_ms(r, p->last_seen);
     s->total_packets = p->total_packets;
-    s->packet_rate = 0u;
+    s->packet_rate = packet_rate_get(&p->total_rate, now_sec(r));
 
     s->lap = p->lap;
     s->uap = p->uap;
     s->uap_valid = p->uap_valid;
     s->clk_known = p->clk_known;
-    s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_seen);
+    s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
 
+    /* Full-clock solving off: nothing is being solved (the link still
+     * collects windows, but no solver takes them). */
+    if (r->cfg.hop_solver != BREDR_HOP_SOLVER_OFF)
+    {
+        s->hop_state = p->hop_state;
+        s->clk27_valid = bredr_link_clk27(p, &s->clk27_1);
+        s->uap_from_hop = p->hop_uap_solved;
+        s->afh_used = bredr_link_afh_map(p, r->visible, s->afh_map);
+        for (unsigned int ch = 0; ch < BREDR_HOP_CHANNELS; ch++)
+            s->afh_unused += s->afh_map[ch] == BREDR_AFH_UNUSED;
+    }
+
     s->central_device_id = c->device_id_central;
-    memcpy(s->peripheral_device_id, c->device_id_peripheral, sizeof(s->peripheral_device_id));
+    memcpy(s->peripheral_device_id, c->device_id_peripheral,
+           sizeof(s->peripheral_device_id));
+}
+
+/* Restart recovery on a LAP that has been silent longer than the idle
+ * threshold (time going backwards leaves the reference alone). */
+static void apply_idle_reset(const bredr_registry_t *r, bredr_connection_t *c,
+                             uint32_t clkn)
+{
+    if (!c->has_last_clkn)
+    {
+        c->last_clkn = clkn;
+        c->has_last_clkn = 1;
+        return;
+    }
+    if (clkn < c->last_clkn)
+        return;
+    if (r->cfg.idle_reset_clkn && clkn - c->last_clkn > r->cfg.idle_reset_clkn)
+        bredr_recovery_reset(c->link);
+    c->last_clkn = clkn;
 }
 
 /* ---------------------------------------------------------------------------
@@ -297,152 +355,72 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
                           bredr_connection_snapshot_t *touched_out,
                           int *is_newest_out)
 {
-    if (!r || !event)
-        return -1;
-    if (event->meta.radio_sample_rate_hz == 0u)
+    if (touched_out)
+        memset(touched_out, 0, sizeof(*touched_out));
+    if (is_newest_out)
+        *is_newest_out = 0;
+    if (!r || !event || event->meta.radio_sample_rate_hz == 0u)
         return -1;
 
-    pthread_mutex_lock(&r->lock);
+    LOCK(r);
 
     if (!r->has_epoch_base)
     {
-        r->clk_base_1600 = sample_to_rx_clk_1600(
-            event->meta.radio_start_sample_index,
-            event->meta.radio_sample_rate_hz);
+        r->clk_base_1600 = bredr_event_rx_clk_1600(event);
         r->epoch_base_ms = now_ms();
         r->has_epoch_base = 1;
     }
 
-    uint32_t lap = event->frame.lap & 0xFFFFFFu;
+    uint32_t lap = event->frame.lap & BREDR_LAP_MASK;
     bredr_connection_t *c = conn_find(r, lap);
     if (!c)
     {
-        unsigned long tally = pending_bump(r, lap);
-        if (tally < r->cfg.promote_threshold)
+        if (registry_pending_bump(&r->pending, lap) < r->cfg.promote_threshold)
         {
-            if (is_newest_out)
-                *is_newest_out = 0;
-            pthread_mutex_unlock(&r->lock);
+            UNLOCK(r);
             return 0;
         }
-        int pi = pending_index(r, lap);
-        if (pi >= 0)
-            pending_remove(r, (size_t)pi);
+        registry_pending_forget(&r->pending, lap);
         c = conn_create(r, lap);
         if (!c)
         {
-            pthread_mutex_unlock(&r->lock);
+            UNLOCK(r);
             return -1;
         }
     }
 
-    uint32_t clkn = sample_to_clkn(event->meta.radio_start_sample_index,
-                                   event->meta.radio_sample_rate_hz);
-    if (c->has_last_clkn)
+    apply_idle_reset(r, c, bredr_event_clkn(event));
     {
-        if (clkn >= c->last_clkn)
-        {
-            uint32_t idle = clkn - c->last_clkn;
-            if (r->cfg.idle_reset_clkn && idle > r->cfg.idle_reset_clkn)
-                bredr_recovery_reset(c->link);
-            c->last_clkn = clkn;
-        }
+        uint32_t rx_clk = bredr_event_rx_clk_1600(event);
+        if ((int32_t)(rx_clk - r->latest_rx_clk) > 0)
+            r->latest_rx_clk = rx_clk;
     }
-    else
-        c->last_clkn = clkn;
-    c->has_last_clkn = 1;
 
     int is_newest = bredr_link_add_packet(c->link, event);
     if (is_newest_out)
         *is_newest_out = is_newest;
+    hop_dispatch(r, c);
 
-    /* Materialize member device rows + linkage at ingest (poll is pure read). */
+    /* Materialize member rows at ingest so polling stays a pure read. */
     if (c->link->central_pkts > 0u)
     {
-        bredr_device_entry_t *d = device_ensure(r, c, 255u);
-        if (d && c->device_id_central == 0u)
-            c->device_id_central = d->device_id;
-        else if (d)
-            c->device_id_central = d->device_id;
+        uint64_t id = device_ensure(r, c, BREDR_DEVICE_LT_CENTRAL);
+        if (id)
+            c->device_id_central = id;
     }
-    for (int lt = 0; lt < 8; lt++)
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
     {
         if (c->link->peripheral_pkts[lt] == 0u)
             continue;
-        bredr_device_entry_t *d = device_ensure(r, c, (uint8_t)lt);
-        if (d)
-            c->device_id_peripheral[lt] = d->device_id;
+        uint64_t id = device_ensure(r, c, (uint8_t)lt);
+        if (id)
+            c->device_id_peripheral[lt] = id;
     }
-    /* Re-resolve c: device_ensure may have realloc'd conns via devices path?
-     * devices realloc never moves conns, but conn_create may have; c is still
-     * valid here (no conn realloc after lookup). Safe. */
 
     if (touched_out)
         fill_connection_snapshot(r, c, touched_out);
 
-    pthread_mutex_unlock(&r->lock);
-    return 0;
-}
-
-int bredr_registry_add_device(bredr_registry_t *r, const bredr_device_obs_t *obs)
-{
-    if (!r || !obs)
-        return -1;
-    pthread_mutex_lock(&r->lock);
-    uint32_t lap = obs->lap & 0xFFFFFFu;
-    for (size_t i = 0; i < r->devices_count; i++)
-    {
-        bredr_device_entry_t *d = &r->devices[i];
-        if (d->connection_id == 0u && d->lap == lap)
-        {
-            d->uap = obs->uap;
-            d->uap_valid = obs->uap_valid;
-            if (obs->rssi_valid)
-            {
-                d->rssi_db = obs->rssi_db;
-                d->rssi_valid = 1;
-            }
-            uint64_t now = now_ms();
-            if (d->total_packets == 0u)
-                d->first_seen_ms = now;
-            d->last_seen_ms = now;
-            d->total_packets++;
-            pthread_mutex_unlock(&r->lock);
-            return 0;
-        }
-    }
-    if (r->devices_count >= r->devices_cap)
-    {
-        size_t new_cap = r->devices_cap ? r->devices_cap * 2u : BREDR_REGISTRY_DEVICES_INIT_CAP;
-        bredr_device_entry_t *na = (bredr_device_entry_t *)realloc(
-            r->devices, new_cap * sizeof(*na));
-        if (!na)
-        {
-            pthread_mutex_unlock(&r->lock);
-            return -1;
-        }
-        memset(na + r->devices_cap, 0, (new_cap - r->devices_cap) * sizeof(*na));
-        r->devices = na;
-        r->devices_cap = new_cap;
-    }
-    bredr_device_entry_t *d = &r->devices[r->devices_count++];
-    memset(d, 0, sizeof(*d));
-    d->device_id = r->next_id++;
-    d->connection_id = 0u;
-    d->lt_addr = 255u;
-    d->lap = lap;
-    d->uap = obs->uap;
-    d->uap_valid = obs->uap_valid;
-    if (obs->rssi_valid)
-    {
-        d->rssi_db = obs->rssi_db;
-        d->rssi_valid = 1;
-    }
-    uint64_t now = now_ms();
-    d->first_seen_ms = now;
-    d->last_seen_ms = now;
-    d->total_packets = 1u;
-    pthread_mutex_unlock(&r->lock);
+    UNLOCK(r);
     return 0;
 }
 
@@ -456,11 +434,11 @@ size_t bredr_registry_get_connections(const bredr_registry_t *r,
 {
     if (!r || !out || max == 0u)
         return 0u;
-    pthread_mutex_lock((pthread_mutex_t *)&r->lock);
+    LOCK(r);
     size_t n = 0u;
     for (size_t i = 0; i < r->conns_count && n < max; i++)
         fill_connection_snapshot(r, &r->conns[i], &out[n++]);
-    pthread_mutex_unlock((pthread_mutex_t *)&r->lock);
+    UNLOCK(r);
     return n;
 }
 
@@ -470,71 +448,46 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
 {
     if (!r || !out || max == 0u)
         return 0u;
-    pthread_mutex_lock((pthread_mutex_t *)&r->lock);
+    LOCK(r);
     size_t n = 0u;
     for (size_t i = 0; i < r->devices_count && n < max; i++)
     {
         const bredr_device_entry_t *d = &r->devices[i];
+        const bredr_connection_t *owner = conn_by_id(r, d->connection_id);
+        if (!owner)
+            continue;
+        const bredr_link_t *p = owner->link;
+
         bredr_device_snapshot_t *s = &out[n++];
         memset(s, 0, sizeof(*s));
+        s->id = d->device_id;
         s->kind = ENTITY_BREDR_DEVICE;
         s->lt_addr = d->lt_addr;
-        s->lap = d->lap;
+        s->lap = p->lap;
         s->connection_id = d->connection_id;
-        if (d->connection_id != 0u)
+        /* Member rows keep showing the last known UAP after tracking loss. */
+        bredr_format_bdaddr(s->addr_str, sizeof(s->addr_str), p->lap, p->uap, true);
+        if (d->lt_addr == BREDR_DEVICE_LT_CENTRAL)
         {
-            /* Member row: resolve presentation from the owning link. */
-            const bredr_connection_t *owner = NULL;
-            for (size_t k = 0; k < r->conns_count; k++)
-                if (r->conns[k].connection_id == d->connection_id)
-                {
-                    owner = &r->conns[k];
-                    break;
-                }
-            if (!owner)
-            {
-                n--; /* skip dangling row; keep output dense. */
-                continue;
-            }
-            const bredr_link_t *p = owner->link;
-            s->id = d->device_id;
-            /* Member rows keep the last known UAP even after tracking loss. */
-            format_addr_bredr(s->addr_str, sizeof(s->addr_str), p->lap, p->uap, 1);
-            if (d->lt_addr == 255u)
-            {
-                snprintf(s->label, sizeof(s->label), "Central");
-                s->rssi_valid =
-                    rssi_tracker_average(&p->central_rssi_track, &s->rssi_db);
-                s->total_packets = p->central_pkts;
-            }
-            else
-            {
-                snprintf(s->label, sizeof(s->label), "LT_ADDR %d", d->lt_addr);
-                s->rssi_valid =
-                    rssi_tracker_average(&p->peripheral_rssi_track[d->lt_addr], &s->rssi_db);
-                s->total_packets = p->peripheral_pkts[d->lt_addr];
-            }
-            s->first_seen_ms = clk_to_ms(r, p->first_seen);
-            s->last_seen_ms = clk_to_ms(r, p->last_seen);
-            s->uap = p->uap;
-            s->uap_valid = p->uap_valid;
+            snprintf(s->label, sizeof(s->label), "Central");
+            s->rssi_valid = rssi_tracker_average(&p->central_rssi_track, &s->rssi_db);
+            s->total_packets = p->central_pkts;
+            s->packet_rate = packet_rate_get(&p->central_rate, now_sec(r));
         }
         else
         {
-            /* Standalone (chipset) row: use stored observation. */
-            s->id = d->device_id;
-            format_addr_bredr(s->addr_str, sizeof(s->addr_str), d->lap, d->uap, d->uap_valid);
-            snprintf(s->label, sizeof(s->label), "Device");
-            s->rssi_valid = d->rssi_valid;
-            s->rssi_db = d->rssi_db;
-            s->first_seen_ms = d->first_seen_ms;
-            s->last_seen_ms = d->last_seen_ms;
-            s->total_packets = d->total_packets;
-            s->uap = d->uap;
-            s->uap_valid = d->uap_valid;
+            snprintf(s->label, sizeof(s->label), "LT_ADDR %d", d->lt_addr);
+            s->rssi_valid = rssi_tracker_average(
+                &p->peripheral_rssi_track[d->lt_addr], &s->rssi_db);
+            s->total_packets = p->peripheral_pkts[d->lt_addr];
+            s->packet_rate = packet_rate_get(&p->peripheral_rate[d->lt_addr],
+                                             now_sec(r));
         }
-        s->packet_rate = 0u;
+        s->first_seen_ms = clk_to_ms(r, p->first_seen);
+        s->last_seen_ms = clk_to_ms(r, p->last_seen);
+        s->uap = p->uap;
+        s->uap_valid = p->uap_valid;
     }
-    pthread_mutex_unlock((pthread_mutex_t *)&r->lock);
+    UNLOCK(r);
     return n;
 }

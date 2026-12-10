@@ -1,24 +1,45 @@
-/* BLE display tests: PDU/LLID names, primary-address selection, formatting.
+/* BLE display tests: PDU/LLID names and the full-view packet printer.
  *
- * The print functions write to stdout; these tests pin their naming
- * contracts plus NULL-safety (and smoke the printers so format-string
- * regressions crash here, not in the UI). */
+ * ble_print_packet() writes to stdout; the printer tests capture its output
+ * through a temp file and check the decoded lines. */
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "ble_codec.h"
 #include "ble_display.h"
+#include "test_assert.h"
+#include "test_util.h"
 
-static int g_failures = 0;
+/* Run ble_print_packet(@p pkt) with stdout captured into @p out. */
+static void capture_print(const ble_packet_t *pkt, char *out, size_t cap)
+{
+    char path[256];
+    test_tmp_path(path, sizeof(path), "ble_display");
+    fflush(stdout);
+    int saved = dup(STDOUT_FILENO);
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    dup2(fd, STDOUT_FILENO);
+    close(fd);
 
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+    ble_print_packet(pkt);
+
+    fflush(stdout);
+    dup2(saved, STDOUT_FILENO);
+    close(saved);
+
+    out[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (f)
+    {
+        size_t n = fread(out, 1u, cap - 1u, f);
+        out[n] = '\0';
+        fclose(f);
+    }
+    unlink(path);
+}
 
 static void test_pdu_names(void)
 {
@@ -58,89 +79,125 @@ static void test_llid_names(void)
     TEST_ASSERT(strcmp(ble_llid_name(3u), "CTRL") == 0);
 }
 
-static void test_primary_addr(void)
+static void test_print_adv(void)
 {
-    ble_adv_pdu_t adv;
-    const ble_address_t *addr = NULL;
-
-    TEST_ASSERT(ble_primary_addr(NULL, &addr) == 0);
-    TEST_ASSERT(ble_primary_addr(&adv, NULL) == 0);
-
-    /* ADV_IND exposes AdvA. */
-    memset(&adv, 0, sizeof(adv));
-    adv.pdu_type = BLE_PDU_ADV_IND;
-    adv.payload.adv_ind.adv_addr.addr[0] = 0x42u;
-    TEST_ASSERT(ble_primary_addr(&adv, &addr) == 1);
-    TEST_ASSERT(addr == &adv.payload.adv_ind.adv_addr);
-    TEST_ASSERT(addr->addr[0] == 0x42u);
-
-    /* SCAN_REQ exposes the scanner address. */
-    memset(&adv, 0, sizeof(adv));
-    adv.pdu_type = BLE_PDU_SCAN_REQ;
-    adv.payload.scan_req.scanner_addr.addr[5] = 0x99u;
-    TEST_ASSERT(ble_primary_addr(&adv, &addr) == 1);
-    TEST_ASSERT(addr == &adv.payload.scan_req.scanner_addr);
-
-    /* CONNECT_IND exposes the initiator address. */
-    memset(&adv, 0, sizeof(adv));
-    adv.pdu_type = BLE_PDU_CONNECT_IND;
-    TEST_ASSERT(ble_primary_addr(&adv, &addr) == 1);
-    TEST_ASSERT(addr == &adv.payload.connect_ind.init_addr);
-
-    /* Reserved type has no primary address. */
-    memset(&adv, 0, sizeof(adv));
-    adv.pdu_type = 0x07u;
-    TEST_ASSERT(ble_primary_addr(&adv, &addr) == 0);
-}
-
-static void test_format_addr(void)
-{
-    const uint8_t a[BLE_ADDR_LEN] = {0x01u, 0x02u, 0x03u,
-                                     0x04u, 0x05u, 0x06u};
-    char out[18];
-    ble_format_addr(out, a);
-    TEST_ASSERT(strcmp(out, "06:05:04:03:02:01") == 0);
-}
-
-static void test_print_smoke(void)
-{
-    /* Printers must tolerate NULL and minimal packets without crashing. */
-    ble_print_packet(NULL);
-    ble_print_packet_summary_line(0u, NULL, NULL);
-
+    static char out[8192];
     ble_packet_t pkt;
     memset(&pkt, 0, sizeof(pkt));
     pkt.is_adv_pdu = 1u;
-    pkt.pdu.adv.pdu_type = BLE_PDU_ADV_IND;
-    pkt.pdu.adv.payload_len = 6u;
     pkt.crc_ok = 1u;
-    ble_print_packet(&pkt);
+    pkt.crc = 0x123456u;
+    pkt.access_address = BLE_ADVERTISING_AA;
+    pkt.pdu.adv.pdu_type = BLE_PDU_ADV_IND;
+    ble_adv_data_t *a = &pkt.pdu.adv.payload.adv_ind;
+    const uint8_t addr[BLE_ADDR_LEN] = {0x01, 0x02, 0x03, 0x04, 0x05, 0xC6};
+    memcpy(a->adv_addr.addr, addr, sizeof(addr));
+    a->adv_addr.kind = BLE_ADDR_PUBLIC;
+    const uint8_t ad[] = {
+        0x02, BLE_AD_FLAGS, 0x06,
+        0x03, BLE_AD_UUID16_COMPLETE, 0x0F, 0x18,
+        0x05, BLE_AD_UUID32_COMPLETE, 0x78, 0x56, 0x34, 0x12,
+        0x11, BLE_AD_UUID128_COMPLETE,
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x02, BLE_AD_TX_POWER, 0xF6,
+        0x03, BLE_AD_APPEARANCE, 0x40, 0x00,
+        0x04, BLE_AD_CLASS_OF_DEVICE, 0x0C, 0x02, 0x5A,
+        0x04, BLE_AD_MANUFACTURER, 0x4C, 0x00, 0x02,
+    };
+    memcpy(a->adv_data, ad, sizeof(ad));
+    a->adv_data_len = sizeof(ad);
+    pkt.pdu.adv.payload_len = (uint8_t)(BLE_ADDR_LEN + sizeof(ad));
 
-    rx_metadata_t meta;
-    memset(&meta, 0, sizeof(meta));
-    ble_print_packet_summary_line(7u, &pkt, &meta);
+    capture_print(&pkt, out, sizeof(out));
+    TEST_ASSERT(strstr(out, "[BLE Advertising Packet]") != NULL);
+    TEST_ASSERT(strstr(out, "PDU Type : 0 [ADV_IND]") != NULL);
+    TEST_ASSERT(strstr(out, "AdvA     : C6:05:04:03:02:01 (Public)") != NULL);
+    TEST_ASSERT(strstr(out, "Flags    : LE-GeneralDisc, BR/EDR-NotSupp (0x06)") != NULL);
+    TEST_ASSERT(strstr(out, "Service  : Battery") != NULL);
+    TEST_ASSERT(strstr(out, "Service  : 0x12345678") != NULL);
+    TEST_ASSERT(strstr(out, "Service  : FFEEDDCC-BBAA-9988-7766-554433221100") != NULL);
+    TEST_ASSERT(strstr(out, "Tx Power : -10 dBm") != NULL);
+    TEST_ASSERT(strstr(out, "Appear   : ") != NULL);
+    TEST_ASSERT(strstr(out, "CoD      : ") != NULL);
+    TEST_ASSERT(strstr(out, "(0x5A020C)") != NULL);
+    TEST_ASSERT(strstr(out, "Manuf    : Apple") != NULL);
+    TEST_ASSERT(strstr(out, "CRC      : 0x123456 [PASS]") != NULL);
 
+    /* Directed advertising prints both addresses and no AdvData. */
     memset(&pkt, 0, sizeof(pkt));
-    pkt.is_adv_pdu = 0u;
+    pkt.is_adv_pdu = 1u;
+    pkt.pdu.adv.pdu_type = BLE_PDU_ADV_DIRECT_IND;
+    pkt.pdu.adv.payload.adv_direct_ind.target_addr.kind = BLE_ADDR_RANDOM;
+    capture_print(&pkt, out, sizeof(out));
+    TEST_ASSERT(strstr(out, "TargetA  : ") != NULL);
+    TEST_ASSERT(strstr(out, "AdvData") == NULL);
+    TEST_ASSERT(strstr(out, "[FAIL]") != NULL);
+}
+
+/* Random-address subtype from the top two bits of the MSB (Core Vol 6
+ * Part B 1.3): 11 static, 01 resolvable, 00 non-resolvable, 10 reserved.
+ * The full view must agree with ble_addr_subtype_name(). */
+static void test_print_addr_subtypes(void)
+{
+    static const struct { uint8_t msb; const char *full; const char *core; } cases[] = {
+        {0xC6u, "(Random Static)", "STATIC"},
+        {0x46u, "(Random Private Resolvable)", "RESOLVABLE"},
+        {0x16u, "(Random Private Non-Resolvable)", "NONRESOLVABLE"},
+        {0x86u, "(Random (Reserved))", "RESERVED"},
+    };
+    static char out[4096];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        ble_packet_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
+        pkt.is_adv_pdu = 1u;
+        pkt.pdu.adv.pdu_type = BLE_PDU_ADV_NONCONN_IND;
+        ble_address_t *addr = &pkt.pdu.adv.payload.adv_nonconn_ind.adv_addr;
+        addr->kind = BLE_ADDR_RANDOM;
+        addr->addr[5] = cases[i].msb;
+        capture_print(&pkt, out, sizeof(out));
+        CHECK(strstr(out, cases[i].full) != NULL, "MSB 0x%02X full view", cases[i].msb);
+        CHECK(strcmp(ble_addr_subtype_name(addr), cases[i].core) == 0,
+              "MSB 0x%02X core label", cases[i].msb);
+    }
+}
+
+static void test_print_data(void)
+{
+    static char out[4096];
+    ble_packet_t pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.crc_ok = 1u;
+    pkt.crc_init = 0xABCDEFu;
     pkt.pdu.data.llid = 2u;
+    pkt.pdu.data.sn = 1u;
     pkt.pdu.data.payload_len = 3u;
-    ble_print_packet(&pkt);
-    ble_print_packet_summary_line(8u, &pkt, &meta);
+    pkt.pdu.data.payload[0] = 0xDE;
+    pkt.pdu.data.payload[1] = 0xAD;
+    pkt.pdu.data.payload[2] = 0x01;
+    capture_print(&pkt, out, sizeof(out));
+    TEST_ASSERT(strstr(out, "[BLE Data Packet]") != NULL);
+    TEST_ASSERT(strstr(out, "CRCInit  : 0xABCDEF") != NULL);
+    TEST_ASSERT(strstr(out, "LLID     : 2 [START]") != NULL);
+    TEST_ASSERT(strstr(out, "SN       : 1") != NULL);
+    TEST_ASSERT(strstr(out, "Payload  : DE AD 01") != NULL);
+
+    pkt.pdu.data.payload_len = 0u;
+    capture_print(&pkt, out, sizeof(out));
+    TEST_ASSERT(strstr(out, "Payload  : (empty)") != NULL);
+
+    capture_print(NULL, out, sizeof(out)); /* NULL prints nothing */
+    TEST_ASSERT(out[0] == '\0');
 }
 
 int main(void)
 {
     test_pdu_names();
     test_llid_names();
-    test_primary_addr();
-    test_format_addr();
-    test_print_smoke();
+    test_print_adv();
+    test_print_addr_subtypes();
+    test_print_data();
 
-    if (g_failures)
-    {
-        printf("test_ble_display: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_ble_display: OK\n");
-    return 0;
+    return test_finish("test_ble_display");
 }

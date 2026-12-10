@@ -1,6 +1,7 @@
 #ifndef RADIO_COMMON_H
 #define RADIO_COMMON_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +15,7 @@
 #endif
 
 #define RADIO_SUCCESS 0
+#define RADIO_ERROR (-1)
 #define RADIO_DEVICE_NOT_FOUND (-2)
 
 /* Maximum sample rate the channelization service can stage (80 Msps in four
@@ -79,7 +81,7 @@ const char *radio_device_type_name(radio_device_type_t type);
  * Whether @p type names a live radio (HackRF/bladeRF when compiled in).
  * File replay is not a live radio.
  */
-int radio_device_type_is_live(radio_device_type_t type);
+bool radio_device_type_is_live(radio_device_type_t type);
 
 /**
  * Parse a `-g/--gain` argument for @p type into @p out.
@@ -97,10 +99,10 @@ int radio_parse_gain_spec(radio_device_type_t type, const char *str,
                           char *err, size_t err_len);
 
 /**
- * Fill @p out with the default gains for @p type (used when `-g` is
+ * Fill @p out with the default gains of every device (used when `-g` is
  * omitted). `present` is 0 on output.
  */
-void radio_gain_default(radio_device_type_t type, radio_gain_spec_t *out);
+void radio_gain_default(radio_gain_spec_t *out);
 
 /**
  * One-line usage for the `-g/--gain` flag, and the multi-line
@@ -133,7 +135,7 @@ void radio_close(radio_device_t *device);
  * is done), 0 while samples are still flowing or for live radios. Lets the
  * session run loop exit cleanly at EOF without knowing backend types.
  */
-int radio_is_finished(radio_device_t *device);
+bool radio_is_finished(radio_device_t *device);
 
 /**
  * Select file-replay behavior (no-op for live radios):

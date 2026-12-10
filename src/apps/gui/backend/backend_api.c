@@ -6,7 +6,9 @@
 #include "backend_api.h"
 
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <inttypes.h>
 
@@ -19,16 +21,20 @@
 #include "bredr_codec.h"
 #include "bredr_display.h"
 #include "bt_assigned_numbers.h"
+#include "bt_bits.h"
+#include "device_list.h"
 #include "radio_common.h"
+#include "version.h"
 
 struct backend_session
 {
     session_t *session;
-    backend_row_fn  on_row;
+    backend_row_fn      on_row;
     void               *user;
-    backend_stopped_fn on_stopped;
     unsigned long       packet_count;
     int                 enforce_crc;   /* drop BLE frames whose CRC fails */
+    uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
+    int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -74,7 +80,7 @@ static void backend_resolve_gain(int input_type, const backend_gain_t *gui,
                                  radio_gain_spec_t *out)
 {
     radio_device_type_t dev = backend_device_for_input(input_type);
-    radio_gain_default(dev, out);
+    radio_gain_default(out);
     if (!gui)
         return;
     out->present = 1;
@@ -197,81 +203,34 @@ unsigned int backend_default_ble_count(int input_type)
     return session_default_ble_count(backend_device_for_input(input_type));
 }
 
-unsigned int backend_max_bredr_count(int input_type)
-{
-    radio_device_type_t dev = backend_device_for_input(input_type);
-    uint32_t max_rate = session_device_max_rate_hz(dev);
-    unsigned int count = max_rate / 1000000u;
-
-    if (count > BREDR_SESSION_MAX_CHANNELS)
-        count = BREDR_SESSION_MAX_CHANNELS;
-    count = session_snap_bredr_count(count);
-    if (count < 2u)
-        count = 2u;
-    return count;
-}
-
 int backend_supported_counts(int input_type, int le_grid,
                              unsigned *out, int max)
 {
-    radio_device_type_t dev = backend_device_for_input(input_type);
-    unsigned int lo, hi;
-    int n = 0;
-
     if (!out || max <= 0)
         return 0;
-    if (le_grid)
-    {
-        lo = 1u;
-        hi = BLE_RF_CHANNEL_COUNT;
-    }
-    else
-    {
-        lo = 2u;
-        hi = BREDR_SESSION_MAX_CHANNELS;
-    }
-    for (unsigned int c = lo; c <= hi && n < max; c++)
-    {
-        session_layout_status_t st;
-        /* BR/EDR grid mirrors the CLI/backend contract: even counts plus
-         * 79 ("all"). Odd counts can slip through the rate validator via
-         * the 4 MHz floor but are rejected by the CLI parser and rounded
-         * down by the backend clamp, so they must never be offered. */
-        if (!le_grid && (c & 1u) && c != BREDR_SESSION_MAX_CHANNELS)
-            continue;
-        if (le_grid)
-            st = session_validate_layout(dev, 1, 0, SESSION_REF_BLE,
-                                         0u, c);
-        else
-            st = session_validate_layout(dev, 1, 1, SESSION_REF_BREDR,
-                                         0u, c);
-        if (st == SESSION_LAYOUT_OK)
-            out[n++] = c;
-    }
-    return n;
+    return (int)session_supported_counts(backend_device_for_input(input_type),
+                                         le_grid ? SESSION_REF_BLE : SESSION_REF_BREDR,
+                                         out, (size_t)max);
 }
 
-unsigned int backend_max_ble_count(int input_type)
+int backend_compute_tune(int le_grid, unsigned int bottom, unsigned int count,
+                         uint32_t *lo_hz, uint32_t *rate_hz)
 {
-    radio_device_type_t dev = backend_device_for_input(input_type);
-    uint32_t max_rate = session_device_max_rate_hz(dev);
-    unsigned int count = max_rate / 2000000u;
+    return session_compute_tune(le_grid ? SESSION_REF_BLE : SESSION_REF_BREDR,
+                                bottom, count, lo_hz, rate_hz) == SESSION_LAYOUT_OK
+               ? 0 : -1;
+}
 
-    if (count < 1u)
-        count = 1u;
-    if (count > BLE_SESSION_MAX_CHANNELS)
-        count = BLE_SESSION_MAX_CHANNELS;
-    while (count > 1u &&
-           session_validate_layout(dev, 1, 0, SESSION_REF_BLE,
-                                   0u, count) != SESSION_LAYOUT_OK)
-        count--;
-    return count;
+unsigned int backend_le_channel_for_rf(unsigned int rf)
+{
+    return rf < BLE_RF_CHANNEL_COUNT ? ble_channel_number_for_rf((uint16_t)rf) : 0u;
 }
 
 /* ---------------------------------------------------------------------------
  * Local formatting helpers
  * ---------------------------------------------------------------------------*/
 
+/* "AA:BB:CC:DD:EE:FF (Public|Random)", or "--" for no address. */
 static void fmt_addr_field(char *out, size_t out_sz, const ble_address_t *addr)
 {
     if (!addr)
@@ -279,130 +238,85 @@ static void fmt_addr_field(char *out, size_t out_sz, const ble_address_t *addr)
         snprintf(out, out_sz, "--");
         return;
     }
-    /* ble_format_addr writes 17 chars + NUL into a char[18]. */
-    char buf[18];
+    char buf[BLE_ADDR_STR_LEN];
     ble_format_addr(buf, addr->addr);
-
-    const char *kind = (addr->kind == BLE_ADDR_RANDOM) ? " (Random)" : " (Public)";
-    snprintf(out, out_sz, "%s%s", buf, kind);
+    snprintf(out, out_sz, "%s%s", buf,
+             addr->kind == BLE_ADDR_RANDOM ? " (Random)" : " (Public)");
 }
 
-static void fmt_addr_plain(char *out, size_t out_sz, const ble_address_t *addr)
+/* "XX XX XX" of up to @p n bytes, truncated to fit @p cap. Returns the
+ * number of bytes shown. */
+static unsigned int fmt_hex(char *out, size_t cap, const uint8_t *data,
+                            unsigned int n)
 {
-    if (!addr)
-    {
-        snprintf(out, out_sz, "--");
-        return;
-    }
-    ble_format_addr(out, addr->addr); /* writes exactly 17 chars + NUL */
+    size_t pos = 0u;
+    unsigned int shown = 0u;
+    out[0] = '\0';
+    for (; shown < n && pos + 4u <= cap; shown++)
+        pos += (size_t)snprintf(out + pos, cap - pos, shown ? " %02X" : "%02X",
+                                data[shown]);
+    return shown;
 }
 
-/* Classify a BLE address into its device-list "type" subfield. Public
- * addresses are reported by kind; random addresses are subdivided by the two
- * most-significant bits of the address. The two indicator bits read in the
- * order (bit47, bit46) map to:
- *   00 -> NONRESOLVABLE
- *   01 -> RESOLVABLE
- *   10 -> RESERVED
- *   11 -> STATIC
- * (RESERVED is surfaced as-is: an address tagged random with the reserved
- * pattern indicates a real anomaly worth showing rather than hiding.) */
-static const char *ble_addr_subtype(const ble_address_t *addr)
+/* Receive time of an event in seconds, as "%.6f". */
+static void fmt_event_time(char *out, size_t cap, const rx_metadata_t *m)
 {
-    if (!addr)
-        return "";
-    if (addr->kind == BLE_ADDR_PUBLIC)
-        return "PUBLIC";
-    switch ((addr->addr[5] >> 6) & 0x03u)
-    {
-    case 0x03u: return "STATIC";         /* random static */
-    case 0x02u: return "RESERVED";       /* reserved */
-    case 0x01u: return "RESOLVABLE";     /* random private resolvable */
-    default:    return "NONRESOLVABLE";  /* 0x00: random private non-resolvable */
-    }
+    double t = (m->radio_sample_rate_hz > 0u)
+                   ? (double)m->radio_start_sample_index / (double)m->radio_sample_rate_hz
+                   : 0.0;
+    snprintf(out, cap, "%.6f", t);
 }
 
+/* Fill the row's source / destination columns and the source's address
+ * subtype from an advertising PDU. */
 static void set_src_dst(backend_row_t *row, const ble_adv_pdu_t *adv)
 {
-    const uint8_t t = (uint8_t)(adv->pdu_type & 0x0Fu);
-    row->addr_type[0] = '\0';
-    switch (t)
+    const ble_address_t *src = NULL;
+    const ble_address_t *dst = NULL;
+    const char *dst_text = "--";
+
+    switch (adv->pdu_type & BLE_ADV_HDR_TYPE_MASK)
     {
     case BLE_PDU_ADV_IND:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.adv_ind.adv_addr);
-        snprintf(row->dst, sizeof(row->dst), "Broadcast");
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.adv_ind.adv_addr));
+        src = &adv->payload.adv_ind.adv_addr;
+        dst_text = "Broadcast";
+        break;
+    case BLE_PDU_ADV_NONCONN_IND:
+        src = &adv->payload.adv_nonconn_ind.adv_addr;
+        dst_text = "Broadcast";
+        break;
+    case BLE_PDU_ADV_SCAN_IND:
+        src = &adv->payload.adv_scan_ind.adv_addr;
+        dst_text = "Broadcast";
         break;
     case BLE_PDU_ADV_DIRECT_IND:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.adv_direct_ind.adv_addr);
-        fmt_addr_plain(row->dst, sizeof(row->dst), &adv->payload.adv_direct_ind.target_addr);
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.adv_direct_ind.adv_addr));
-        break;
-    case BLE_PDU_ADV_NONCONN_IND:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.adv_nonconn_ind.adv_addr);
-        snprintf(row->dst, sizeof(row->dst), "Broadcast");
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.adv_nonconn_ind.adv_addr));
+        src = &adv->payload.adv_direct_ind.adv_addr;
+        dst = &adv->payload.adv_direct_ind.target_addr;
         break;
     case BLE_PDU_SCAN_REQ:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.scan_req.scanner_addr);
-        fmt_addr_plain(row->dst, sizeof(row->dst), &adv->payload.scan_req.adv_addr);
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.scan_req.scanner_addr));
+        src = &adv->payload.scan_req.scanner_addr;
+        dst = &adv->payload.scan_req.adv_addr;
         break;
     case BLE_PDU_SCAN_RSP:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.scan_rsp.adv_addr);
-        snprintf(row->dst, sizeof(row->dst), "--");
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.scan_rsp.adv_addr));
+        src = &adv->payload.scan_rsp.adv_addr;
         break;
     case BLE_PDU_CONNECT_IND:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.connect_ind.init_addr);
-        fmt_addr_plain(row->dst, sizeof(row->dst), &adv->payload.connect_ind.adv_addr);
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.connect_ind.init_addr));
-        break;
-    case BLE_PDU_ADV_SCAN_IND:
-        fmt_addr_plain(row->src, sizeof(row->src), &adv->payload.adv_scan_ind.adv_addr);
-        snprintf(row->dst, sizeof(row->dst), "Broadcast");
-        snprintf(row->addr_type, sizeof(row->addr_type), "%s",
-                 ble_addr_subtype(&adv->payload.adv_scan_ind.adv_addr));
+        src = &adv->payload.connect_ind.init_addr;
+        dst = &adv->payload.connect_ind.adv_addr;
         break;
     default:
-        snprintf(row->src, sizeof(row->src), "--");
-        snprintf(row->dst, sizeof(row->dst), "--");
         break;
     }
-}
 
-static const uint8_t *adv_data_for(const ble_adv_pdu_t *adv, const uint8_t **out, unsigned int *len)
-{
-    const uint8_t t = (uint8_t)(adv->pdu_type & 0x0Fu);
-    switch (t)
-    {
-    case BLE_PDU_ADV_IND:
-        *out = adv->payload.adv_ind.adv_data;
-        *len = adv->payload.adv_ind.adv_data_len;
-        return *out;
-    case BLE_PDU_ADV_NONCONN_IND:
-        *out = adv->payload.adv_nonconn_ind.adv_data;
-        *len = adv->payload.adv_nonconn_ind.adv_data_len;
-        return *out;
-    case BLE_PDU_SCAN_RSP:
-        *out = adv->payload.scan_rsp.adv_data;
-        *len = adv->payload.scan_rsp.adv_data_len;
-        return *out;
-    case BLE_PDU_ADV_SCAN_IND:
-        *out = adv->payload.adv_scan_ind.adv_data;
-        *len = adv->payload.adv_scan_ind.adv_data_len;
-        return *out;
-    default:
-        *out = NULL;
-        *len = 0u;
-        return NULL;
-    }
+    if (src)
+        ble_format_addr(row->src, src->addr);
+    else
+        snprintf(row->src, sizeof(row->src), "--");
+    if (dst)
+        ble_format_addr(row->dst, dst->addr);
+    else
+        snprintf(row->dst, sizeof(row->dst), "%s", dst_text);
+    snprintf(row->addr_type, sizeof(row->addr_type), "%s", ble_addr_subtype_name(src));
 }
 
 static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...)
@@ -418,11 +332,111 @@ static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...
     va_end(ap);
 }
 
+/* Detail rows for one AD structure: the raw TLV, then decoded fields. */
+static void add_ad_details(backend_row_t *row, const ble_ad_struct_t *ad)
+{
+    const uint8_t *d = ad->data;
+    char hex[BACKEND_DETAIL_VAL_LEN];
+    fmt_hex(hex, sizeof(hex), d, ad->len);
+    add_detail(row, "AD Structure", "type=0x%02X (%s) len=%u data=%s",
+               ad->type, bt_assigned_ad_type_name(ad->type), ad->len + 1u, hex);
+
+    /* Service UUID lists: resolve each UUID to its assigned name. */
+    unsigned int width = ble_ad_uuid_list_width(ad->type);
+    for (unsigned int j = 0; width && j + width <= ad->len; j += width)
+    {
+        if (width == 2u)
+        {
+            uint16_t uuid = bt_le16(d + j);
+            const char *nm = bt_assigned_service_uuid_name(uuid);
+            add_detail(row, "Service", "%s (0x%04X)", nm ? nm : "Unknown", uuid);
+        }
+        else if (width == 4u)
+        {
+            add_detail(row, "Service", "0x%08X", bt_le32(d + j));
+        }
+        else
+        {
+            char uuid_str[BT_UUID128_STR_LEN];
+            bt_format_uuid128(d + j, uuid_str);
+            add_detail(row, "Service", "%s", uuid_str);
+        }
+    }
+
+    switch (ad->type)
+    {
+    case BLE_AD_FLAGS:
+        if (ad->len >= 1u)
+        {
+            char flags[BACKEND_FLAGS_TEXT_LEN];
+            ble_adv_flags_format(d[0], flags, sizeof(flags));
+            add_detail(row, "Flags", "%s (0x%02X)", flags, d[0]);
+        }
+        break;
+    case BLE_AD_TX_POWER:
+        if (ad->len >= 1u)
+            add_detail(row, "Tx Power", "%d dBm", (int)(int8_t)d[0]);
+        break;
+    case BLE_AD_APPEARANCE:
+        if (ad->len >= 2u)
+        {
+            char app_str[BACKEND_APPEARANCE_TEXT_LEN];
+            bt_assigned_appearance_format(bt_le16(d), app_str, sizeof(app_str));
+            add_detail(row, "Appearance", "%s", app_str);
+        }
+        break;
+    case BLE_AD_CLASS_OF_DEVICE:
+        if (ad->len >= 3u)
+        {
+            uint32_t cod = bt_le24(d);
+            char cod_str[BACKEND_COD_TEXT_LEN];
+            bt_cod_format(cod, cod_str, sizeof(cod_str));
+            add_detail(row, "Class of Device", "%s (0x%06X)", cod_str, cod);
+        }
+        break;
+    case BLE_AD_SERVICE_DATA16:
+        if (ad->len >= 2u)
+        {
+            uint16_t uuid = bt_le16(d);
+            add_detail(row, "Service Data", "%s (0x%04X)",
+                       bt_assigned_service_uuid_name(uuid), uuid);
+        }
+        break;
+    case BLE_AD_SERVICE_DATA32:
+        if (ad->len >= 4u)
+            add_detail(row, "Service Data", "0x%08X", bt_le32(d));
+        break;
+    case BLE_AD_NAME_SHORT:
+    case BLE_AD_NAME_COMPLETE:
+    {
+        /* The local name, verbatim (non-printable bytes shown as '.'). */
+        char name[BACKEND_DETAIL_VAL_LEN];
+        size_t nl = 0u;
+        for (unsigned int j = 0; j < ad->len && nl + 1u < sizeof(name); j++)
+            name[nl++] = (d[j] >= 0x20 && d[j] < 0x7f) ? (char)d[j] : '.';
+        name[nl] = '\0';
+        add_detail(row, "Device Name", "%s", name);
+        break;
+    }
+    case BLE_AD_MANUFACTURER:
+        /* Leading 16-bit SIG company identifier. */
+        if (ad->len >= 2u)
+        {
+            uint16_t cid = bt_le16(d);
+            add_detail(row, "Manufacturer", "%s (0x%04X)",
+                       bt_assigned_company_name(cid), cid);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static void build_detail(backend_row_t *row, const ble_packet_t *pkt,
                          const rx_metadata_t *meta, const ble_frame_t *frame)
 {
     const ble_adv_pdu_t *adv = &pkt->pdu.adv;
-    const uint8_t t = (uint8_t)(adv->pdu_type & 0x0Fu);
+    const uint8_t t = (uint8_t)(adv->pdu_type & BLE_ADV_HDR_TYPE_MASK);
     char buf[64];
 
     add_detail(row, "PDU Type", "%s (%s)",
@@ -490,156 +504,13 @@ static void build_detail(backend_row_t *row, const ble_packet_t *pkt,
     add_detail(row, "RSSI", "%.1f dBr", meta->rssi_dbr);
 
     /* AdvData TLV breakdown. */
-    const uint8_t *ad = NULL;
     unsigned int ad_len = 0u;
-    adv_data_for(adv, &ad, &ad_len);
-    if (ad && ad_len)
-    {
-        unsigned int i = 0u;
-        while (i < ad_len && row->detail_count < BACKEND_DETAIL_MAX)
-        {
-            uint8_t ad_l = ad[i];
-            if (ad_l == 0u || (i + 1u + ad_l) > ad_len)
-                break;
-            uint8_t ad_type = ad[i + 1u];
-            unsigned int vb = i + 2u;
-            unsigned int ve = i + 1u + ad_l;
-
-            char hex[BACKEND_DETAIL_VAL_LEN];
-            size_t pos = 0u;
-            hex[0] = '\0';
-            for (unsigned int j = vb; j < ve && pos + 4 < sizeof(hex); j++)
-                pos += (size_t)snprintf(hex + pos, sizeof(hex) - pos, "%02X ", ad[j]);
-            /* trim trailing space */
-            if (pos > 0u && hex[pos - 1u] == ' ')
-                hex[pos - 1u] = '\0';
-
-            add_detail(row, "AD Structure", "type=0x%02X (%s) len=%u data=%s",
-                       ad_type, bt_assigned_ad_type_name(ad_type), ad_l, hex);
-
-            /* Service UUID lists (0x02-0x07): resolve each UUID to its
-             * assigned name so the Frame Info pane reads as words. */
-            if ((ad_type >= 0x02u && ad_type <= 0x07u) ||
-                ad_type == 0x14u || ad_type == 0x15u || ad_type == 0x1Fu)
-            {
-                unsigned int uuid_len = 2u;
-                if (ad_type == 0x04u || ad_type == 0x05u || ad_type == 0x1Fu)
-                    uuid_len = 4u;
-                else if (ad_type == 0x06u || ad_type == 0x07u || ad_type == 0x15u)
-                    uuid_len = 16u;
-                for (unsigned int j = vb; j + uuid_len <= ve && row->detail_count < BACKEND_DETAIL_MAX; j += uuid_len)
-                {
-                    if (uuid_len == 2u)
-                    {
-                        uint16_t uuid = (uint16_t)ad[j] | ((uint16_t)ad[j + 1u] << 8u);
-                        const char *nm = bt_assigned_service_uuid_name(uuid);
-                        add_detail(row, "Service", "%s (0x%04X)", nm ? nm : "Unknown", uuid);
-                    }
-                    else if (uuid_len == 4u)
-                    {
-                        uint32_t uuid = (uint32_t)ad[j] | ((uint32_t)ad[j + 1u] << 8u) |
-                                        ((uint32_t)ad[j + 2u] << 16u) | ((uint32_t)ad[j + 3u] << 24u);
-                        add_detail(row, "Service", "0x%08X", uuid);
-                    }
-                    else
-                    {
-                        char uuid_str[40];
-                        snprintf(uuid_str, sizeof(uuid_str),
-                                 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                                 ad[j+15u], ad[j+14u], ad[j+13u], ad[j+12u],
-                                 ad[j+11u], ad[j+10u], ad[j+9u], ad[j+8u],
-                                 ad[j+7u], ad[j+6u], ad[j+5u], ad[j+4u],
-                                 ad[j+3u], ad[j+2u], ad[j+1u], ad[j]);
-                        add_detail(row, "Service", "%s", uuid_str);
-                    }
-                }
-            }
-
-            /* AD type 0x01 (Flags): decode the bitfield to words. */
-            if (ad_type == 0x01u && (ve - vb) >= 1u)
-            {
-                char flags[BACKEND_FLAGS_TEXT_LEN];
-                ble_adv_flags_format(ad[vb], flags, sizeof(flags));
-                add_detail(row, "Flags", "%s (0x%02X)", flags, ad[vb]);
-            }
-
-            /* AD type 0x0A (Tx Power Level): signed dBm. */
-            if (ad_type == 0x0Au && (ve - vb) >= 1u)
-                add_detail(row, "Tx Power", "%d dBm", (int)(int8_t)ad[vb]);
-
-            /* AD type 0x19 (Appearance): category [+ subcategory]. */
-            if (ad_type == 0x19u && (ve - vb) >= 2u)
-            {
-                uint16_t app = (uint16_t)ad[vb] | ((uint16_t)ad[vb + 1u] << 8u);
-                char app_str[BACKEND_APPEARANCE_TEXT_LEN];
-                bt_assigned_appearance_format(app, app_str, sizeof(app_str));
-                add_detail(row, "Appearance", "%s", app_str);
-            }
-
-            /* AD type 0x0D (Class of Device): major service classes +
-             * major/minor device class. */
-            if (ad_type == 0x0Du && (ve - vb) >= 3u)
-            {
-                uint32_t cod = (uint32_t)ad[vb] | ((uint32_t)ad[vb + 1u] << 8u) |
-                               ((uint32_t)ad[vb + 2u] << 16u);
-                char cod_str[BACKEND_COD_TEXT_LEN];
-                bt_cod_format(cod, cod_str, sizeof(cod_str));
-                add_detail(row, "Class of Device", "%s (0x%06X)", cod_str, cod);
-            }
-
-            /* Service Data (0x16/0x20/0x21): name the UUID being annotated. */
-            if ((ad_type == 0x16u && (ve - vb) >= 2u) ||
-                (ad_type == 0x20u && (ve - vb) >= 4u))
-            {
-                if (ad_type == 0x16u)
-                {
-                    uint16_t uuid = (uint16_t)ad[vb] | ((uint16_t)ad[vb + 1u] << 8u);
-                    add_detail(row, "Service Data", "%s (0x%04X)",
-                               bt_assigned_service_uuid_name(uuid), uuid);
-                }
-                else
-                {
-                    uint32_t uuid = (uint32_t)ad[vb] | ((uint32_t)ad[vb + 1u] << 8u) |
-                                    ((uint32_t)ad[vb + 2u] << 16u) | ((uint32_t)ad[vb + 3u] << 24u);
-                    add_detail(row, "Service Data", "0x%08X", uuid);
-                }
-            }
-
-            /* AD type 0x08 (Shortened Local Name) or 0x09 (Complete Local
-             * Name) carry the advertiser's local name verbatim as their
-             * payload (typically ASCII / UTF-8, no NUL terminator). Surface
-             * it as a dedicated "Device Name" detail so the GUI can show a
-             * human-readable identifier in the device list. Non-printable
-             * bytes are substituted with '.' to keep the value clean. */
-            if (ad_type == 0x08u || ad_type == 0x09u)
-            {
-                char name[BACKEND_DETAIL_VAL_LEN];
-                size_t nl = 0u;
-                for (unsigned int j = vb; j < ve && nl + 1u < sizeof(name); j++)
-                {
-                    char c = (char)ad[j];
-                    name[nl++] = (c >= 0x20 && c < 0x7f) ? c : '.';
-                }
-                name[nl] = '\0';
-                add_detail(row, "Device Name", "%s", name);
-            }
-
-            /* AD type 0xFF (Manufacturer Specific Data) carries a 16-bit
-             * little-endian Company Identifier as its leading payload,
-             * assigned by the Bluetooth SIG. Surface it as a dedicated
-             * "Manufacturer" detail so the GUI can show a human-readable
-             * vendor in the device info tab. */
-            if (ad_type == 0xFFu && (ve - vb) >= 2u)
-            {
-                uint16_t cid = (uint16_t)ad[vb] |
-                               ((uint16_t)ad[vb + 1u] << 8u);
-                add_detail(row, "Manufacturer", "%s (0x%04X)",
-                           bt_assigned_company_name(cid), cid);
-            }
-
-            i += 1u + ad_l;
-        }
-    }
+    const uint8_t *ad_data = ble_adv_data_bytes(adv, &ad_len);
+    unsigned int pos = 0u;
+    ble_ad_struct_t ad;
+    while (row->detail_count < BACKEND_DETAIL_MAX &&
+           ble_ad_next(ad_data, ad_len, &pos, &ad))
+        add_ad_details(row, &ad);
 }
 
 static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
@@ -665,18 +536,10 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
     }
     else
     {
-        char hex[BACKEND_DETAIL_VAL_LEN];
-        size_t pos = 0u;
-        hex[0] = '\0';
-        unsigned int show = data->payload_len;
-        unsigned int max_bytes = (BACKEND_DETAIL_VAL_LEN - 24u) / 3u;
-        if (show > max_bytes)
-            show = max_bytes;
-        for (unsigned int i = 0u; i < show; i++)
-            pos += (size_t)snprintf(hex + pos, sizeof(hex) - pos, "%02X ",
-                                    data->payload[i]);
-        if (pos > 0u && hex[pos - 1u] == ' ')
-            hex[pos - 1u] = '\0';
+        /* Leave room for the "... (+N bytes)" suffix. */
+        char hex[BACKEND_DETAIL_VAL_LEN - 24u];
+        unsigned int show = fmt_hex(hex, sizeof(hex), data->payload,
+                                    data->payload_len);
         if (show < data->payload_len)
             add_detail(row, "Payload", "%s ... (+%u bytes)", hex,
                        (unsigned int)(data->payload_len - show));
@@ -692,10 +555,9 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
 static void build_raw(backend_row_t *row, const ble_frame_t *frame)
 {
     unsigned int pos = 0u;
-    if (pos < BACKEND_RAW_MAX_BYTES)
-        row->raw[pos++] = frame->preamble;
-    for (unsigned int i = 0u; i < 4u && pos < BACKEND_RAW_MAX_BYTES; i++)
-        row->raw[pos++] = (uint8_t)((frame->access_address >> (8u * i)) & 0xFFu);
+    row->raw[pos++] = frame->preamble;
+    for (unsigned int i = 0u; i < 4u; i++)
+        row->raw[pos++] = (uint8_t)(frame->access_address >> (8u * i));
     for (unsigned int i = 0u; i < frame->raw_pdu_bytes && pos < BACKEND_RAW_MAX_BYTES; i++)
         row->raw[pos++] = frame->raw_pdu[i];
     row->raw_len = pos;
@@ -725,10 +587,7 @@ static void ble_packet_trampoline(const ble_event_t *event, void *user)
         memset(&row, 0, sizeof(row));
         row.no = ++bs->packet_count;
         const rx_metadata_t *m = &event->meta;
-        double t = (m->radio_sample_rate_hz > 0u)
-                       ? (double)m->radio_start_sample_index / (double)m->radio_sample_rate_hz
-                       : 0.0;
-        snprintf(row.time, sizeof(row.time), "%.4f", t);
+        fmt_event_time(row.time, sizeof(row.time), m);
         row.rssi_db = m->rssi_dbr;
         snprintf(row.proto, sizeof(row.proto), "LE");
         row.ch_idx = m->channel_index;
@@ -755,19 +614,16 @@ static void ble_packet_trampoline(const ble_event_t *event, void *user)
     row.no = ++bs->packet_count;
 
     const rx_metadata_t *m = &event->meta;
-    double t = (m->radio_sample_rate_hz > 0u)
-                   ? (double)m->radio_start_sample_index / (double)m->radio_sample_rate_hz
-                   : 0.0;
-    snprintf(row.time, sizeof(row.time), "%.6f", t);
+    fmt_event_time(row.time, sizeof(row.time), m);
     row.rssi_db = m->rssi_dbr;
     snprintf(row.proto, sizeof(row.proto), "LE");
     row.ch_idx = m->channel_index;
     snprintf(row.addr, sizeof(row.addr), "0x%08" PRIX32, event->frame.access_address);
 
     /* Data-channel (LL) PDUs carry no device addresses: the connection is
-     * identified by its random access address. The framer only emits these
-     * once the per-connection CRCInit is confirmed, so every row below is a
-     * recovered link-layer connection. */
+     * identified by its random access address. The registry only surfaces
+     * these once the per-connection CRCInit is confirmed, so every row below
+     * is a recovered link-layer connection. */
     if (!pkt.is_adv_pdu)
     {
         const ble_data_pdu_t *data = &pkt.pdu.data;
@@ -804,31 +660,6 @@ static void ble_packet_trampoline(const ble_event_t *event, void *user)
  * BR/EDR packet trampoline (runs on the session worker thread)
  * ---------------------------------------------------------------------------*/
 
-/* Replicates the small CLK1-6 derivation in bredr_display.c's
- * bredr_build_decode_inputs() so the facade can attempt a header decode
- * without depending on static CLI helpers. Returns 1 when both UAP and
- * CLK1-6 are available, 0 otherwise. */
-static int bredr_gui_build_decode_inputs(const bredr_connection_snapshot_t *connection,
-                                         const rx_metadata_t *meta,
-                                         uint8_t *uap_out,
-                                         uint8_t *clk1_6_out)
-{
-    if (!uap_out || !clk1_6_out)
-        return 0;
-    *uap_out = 0u;
-    *clk1_6_out = 0u;
-    if (!connection)
-        return 0;
-
-    int have_uap = connection->uap_valid;
-    int have_clk = connection->clk_known && meta && meta->radio_sample_rate_hz != 0u;
-    if (have_uap)
-        *uap_out = connection->uap;
-    if (have_clk)
-        *clk1_6_out = connection->central_clk_1_6;
-    return have_uap && have_clk;
-}
-
 /* Raw on-air bytes: the 54-bit FEC header (packed LSB-first) followed by the
  * on-air payload bytes. Not dewhitened. */
 static void bredr_build_raw(backend_row_t *row, const bredr_frame_t *frame)
@@ -836,21 +667,9 @@ static void bredr_build_raw(backend_row_t *row, const bredr_frame_t *frame)
     unsigned int pos = 0u;
     if (frame->has_header)
     {
-        uint64_t h = frame->header_raw & 0x003FFFFFFFFFFFFFull;
-        unsigned int header_bytes = (54u + 7u) / 8u;
-        for (unsigned int i = 0u; i < header_bytes && pos < BACKEND_RAW_MAX_BYTES; i++)
-        {
-            uint8_t b = 0u;
-            for (unsigned int bit = 0u; bit < 8u; bit++)
-            {
-                unsigned int idx = i * 8u + bit;
-                if (idx >= 54u)
-                    break;
-                if ((h >> idx) & 0x01ull)
-                    b |= (uint8_t)(1u << bit);
-            }
-            row->raw[pos++] = b;
-        }
+        uint64_t h = frame->header_raw & BREDR_HEADER_FEC_MASK;
+        for (unsigned int i = 0u; i < (BREDR_HEADER_FEC_BITS + 7u) / 8u; i++)
+            row->raw[pos++] = (uint8_t)(h >> (8u * i));
     }
     unsigned int n = bredr_frame_air_payload_bytes(frame);
     for (unsigned int i = 0u; i < n && pos < BACKEND_RAW_MAX_BYTES; i++)
@@ -873,76 +692,37 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     memset(&row, 0, sizeof(row));
     row.no = ++bs->packet_count;
 
-    double t = (m->radio_sample_rate_hz > 0u)
-                   ? (double)m->radio_start_sample_index / (double)m->radio_sample_rate_hz
-                   : 0.0;
-    snprintf(row.time, sizeof(row.time), "%.6f", t);
+    fmt_event_time(row.time, sizeof(row.time), m);
     row.rssi_db = m->rssi_dbr;
     snprintf(row.proto, sizeof(row.proto), "BR/EDR");
     row.ch_idx = m->channel_index;
 
-    uint32_t lap = frame->lap & 0xFFFFFFu;
+    uint32_t lap = frame->lap & BREDR_LAP_MASK;
 
     /* Address: full UAP+LAP (UAP shown as "??" until recovered). */
-    if (connection && connection->uap_valid)
-        snprintf(row.addr, sizeof(row.addr), "0x%02X%06" PRIX32, connection->uap, lap);
-    else
-        snprintf(row.addr, sizeof(row.addr), "0x??%06" PRIX32, lap);
+    bredr_format_bdaddr(row.addr, sizeof(row.addr), lap,
+                        connection ? connection->uap : 0u,
+                        connection && connection->uap_valid);
 
-    /* src/dst/type stay "--" until the clock is known and the header can be
-     * dewhitened (i.e. a full decode succeeds). */
+    /* src/dst/type stay "--" until the header can be dewhitened. */
     snprintf(row.src, sizeof(row.src), "--");
     snprintf(row.dst, sizeof(row.dst), "--");
     snprintf(row.type, sizeof(row.type), "--");
 
-    /* Attempt header decode if UAP + CLK1-6 context is available. */
-    uint8_t uap = 0u, clk1_6 = 0u;
-    int have_ctx = bredr_gui_build_decode_inputs(connection, m, &uap, &clk1_6);
-
     bredr_packet_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    int decode_ok = 0;
-    if (have_ctx)
-        decode_ok = bredr_decode_frame(frame, uap, clk1_6, &pkt);
-    else if (frame->has_header)
-        pkt.limit = BREDR_DECODE_LIMIT_MISSING_CONTEXT;
-
-    if (decode_ok > 0)
+    int decoded = bredr_decode_with_connection(frame, connection, m, &pkt) == 0;
+    if (decoded)
     {
         snprintf(row.type, sizeof(row.type), "%s",
                  bredr_packet_type_name(pkt.header.type));
-
-        /* Direction: CLK1 (the LSB of CLK1-6) is 0 on central→peripheral
-         * slots and 1 on peripheral→central slots. LT_ADDR 0 means
-         * broadcast. */
-        unsigned int lt_addr = pkt.header.lt_addr & 0x07u;
-        char peer[BACKEND_ADDR_TEXT_LEN];
-        if (lt_addr == 0u)
-            snprintf(peer, sizeof(peer), "Broadcast");
-        else
-            snprintf(peer, sizeof(peer), "LT_ADDR %u", lt_addr);
-
-        if ((clk1_6 & 0x1u) == 0u)
-        {
-            /* Even slot: the Central is transmitting. */
-            snprintf(row.src, sizeof(row.src), "Central");
-            snprintf(row.dst, sizeof(row.dst), "%s", peer);
-        }
-        else
-        {
-            /* Odd slot: the addressed peripheral is transmitting to the Central. */
-            snprintf(row.src, sizeof(row.src), "%s", peer);
-            snprintf(row.dst, sizeof(row.dst), "Central");
-        }
+        bredr_format_direction(&pkt.header, connection->central_clk_1_6,
+                               row.src, sizeof(row.src),
+                               row.dst, sizeof(row.dst));
     }
-
-    /* The General/Limited Inquiry Access Codes (GIAC 0x9E8B33, LIAC 0x9E8B00)
-     * are broadcast discovery LAPs; label those frames INQUIRY rather than a
-     * decoded data type. */
-    if (lap == 0x9E8B33u || lap == 0x9E8B00u)
+    if (bredr_lap_is_inquiry(lap))
         snprintf(row.type, sizeof(row.type), "INQUIRY");
 
-    /* Info summary line (mirrors the CLI bredr_print_packet_summary_line). */
+    /* Info summary line. */
     char uap_str[8];
     char clk_str[8];
     if (connection && connection->uap_valid)
@@ -974,18 +754,24 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
             add_detail(&row, "CLK1-6", "%u", connection->central_clk_1_6);
         else
             add_detail(&row, "CLK1-6", "??");
+        char clk[16];
+        bredr_format_clock(connection, clk, sizeof(clk));
+        add_detail(&row, "CLK", "%s", clk);
+        if (connection->clk27_valid)
+            add_detail(&row, "AFH Channels", "%d used, %d unused",
+                       connection->afh_used, connection->afh_unused);
         add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
     }
     add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
     if (frame->has_header)
     {
         add_detail(&row, "Header (FEC)", "0x%014" PRIX64,
-                   frame->header_raw & 0x003FFFFFFFFFFFFFull);
-        if (decode_ok > 0)
+                   frame->header_raw & BREDR_HEADER_FEC_MASK);
+        if (decoded)
         {
             add_detail(&row, "HEC", "0x%02X (%s)", pkt.header.hec,
                        pkt.header.hec_ok ? "PASS" : "FAIL");
-            add_detail(&row, "TYPE", "%u (%s)", pkt.header.type & 0x0Fu,
+            add_detail(&row, "TYPE", "%u (%s)", pkt.header.type,
                        bredr_packet_type_name(pkt.header.type));
             add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
             add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
@@ -1014,14 +800,7 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     if (pl_bytes > 0u)
     {
         char hex[BACKEND_DETAIL_VAL_LEN];
-        size_t hp = 0u;
-        hex[0] = '\0';
-        unsigned int show = pl_bytes < 16u ? pl_bytes : 16u;
-        for (unsigned int i = 0u; i < show && hp + 4 < sizeof(hex); i++)
-            hp += (size_t)snprintf(hex + hp, sizeof(hex) - hp, "%02X ",
-                                   frame->air_payload[i]);
-        if (hp > 0u && hex[hp - 1u] == ' ')
-            hex[hp - 1u] = '\0';
+        fmt_hex(hex, sizeof(hex), frame->air_payload, pl_bytes < 16u ? pl_bytes : 16u);
         add_detail(&row, "Payload Preview", "%s", hex);
     }
 
@@ -1043,24 +822,21 @@ backend_session_t *backend_session_create(void)
         free(bs);
         return NULL;
     }
+    bs->full_clock_solving = 1;
     return bs;
 }
 
-void backend_session_set_stopped_callback(backend_session_t *session,
-                                          backend_stopped_fn on_stopped,
-                                          void *user)
+void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 {
-    if (!session)
-        return;
-    session->on_stopped = on_stopped;
-    session->user = user;
+    if (session)
+        session->full_clock_solving = on ? 1 : 0;
 }
 
-static void backend_session_stopped_trampoline(void *user)
+void backend_session_set_ac_errors(backend_session_t *session,
+                                   unsigned int max_ac_errors)
 {
-    backend_session_t *bs = (backend_session_t *)user;
-    if (bs && bs->on_stopped)
-        bs->on_stopped(bs->user);
+    if (session)
+        session->max_ac_errors = (uint8_t)(max_ac_errors > 255u ? 255u : max_ac_errors);
 }
 
 void backend_session_destroy(backend_session_t *session)
@@ -1073,6 +849,61 @@ void backend_session_destroy(backend_session_t *session)
     free(session);
 }
 
+/* Reset per-run state and initialise the core session for @p input_type.
+ * Returns 0 on success, -1 on failure. */
+static int backend_session_begin(backend_session_t *bs, int input_type,
+                                 const char *device_id, int enforce_crc,
+                                 const backend_gain_t *gain,
+                                 backend_row_fn on_row, void *user)
+{
+    if (!bs || !bs->session)
+        return -1;
+    bs->on_row = on_row;
+    bs->user = user;
+    bs->packet_count = 0ul;
+    bs->enforce_crc = enforce_crc ? 1 : 0;
+
+    session_config_t cfg = {
+        .device_type = backend_device_for_input(input_type),
+        .device_id = device_id,
+        .debug = g_gui_debug,
+    };
+    backend_resolve_gain(input_type, gain, &cfg.gain);
+    return session_init(bs->session, &cfg) == 0 ? 0 : -1;
+}
+
+/* Tune and run until stopped. */
+static int backend_session_tune_and_run(backend_session_t *bs,
+                                        session_protocol_ref_t ref,
+                                        unsigned int bottom, unsigned int count)
+{
+    if (session_tune(bs->session, ref, bottom, count) != 0)
+        return -1;
+    return session_run(bs->session);
+}
+
+/* Clamp a BR/EDR window to a supported (even, lane-split) count inside the
+ * 79-channel band. */
+static void clamp_bredr_window(unsigned int *count, unsigned int *bottom)
+{
+    /* BR/EDR windows are even counts, plus 79 ("all"): the full 0..78
+     * band at 80 Msps -- never force it even (79 & ~1 == 78 snaps to 72). */
+    unsigned int c = *count;
+    if (c != BREDR_SESSION_MAX_CHANNELS)
+        c &= ~1u;
+    if (c < 2u)
+        c = 2u;
+    if (c > BREDR_SESSION_MAX_CHANNELS)
+        c = BREDR_SESSION_MAX_CHANNELS;
+    c = session_snap_bredr_count(c);
+    if (c < 2u)
+        c = 2u;
+    unsigned int max_bottom = BREDR_SESSION_MAX_CHANNELS - c;
+    if (*bottom > max_bottom)
+        *bottom = max_bottom;
+    *count = c;
+}
+
 int backend_session_run_ble(backend_session_t *session,
                             unsigned int bottom_le_rf,
                             unsigned int le_channel_count,
@@ -1083,21 +914,11 @@ int backend_session_run_ble(backend_session_t *session,
                             backend_row_fn on_row,
                             void *user)
 {
-    if (!session || !session->session)
+    if (backend_session_begin(session, input_type, device_id, enforce_crc,
+                              gain, on_row, user) != 0)
         return -1;
 
-    session_t *s = session->session;
-    session->on_row = on_row;
-    session->user = user;
-    session->packet_count = 0ul;
-    session->enforce_crc = enforce_crc ? 1 : 0;
-
-    radio_device_type_t dev_type = backend_device_for_input(input_type);
-    radio_gain_spec_t gain_spec;
-    backend_resolve_gain(input_type, gain, &gain_spec);
-
-    /* Defensive clamping of the LE window: 40 RF channels (0..39), up to
-     * BLE_SESSION_MAX_CHANNELS processors. */
+    /* Keep the LE window inside the 40 RF channels. */
     if (le_channel_count < 1u)
         le_channel_count = 1u;
     if (le_channel_count > BLE_SESSION_MAX_CHANNELS)
@@ -1107,22 +928,10 @@ int backend_session_run_ble(backend_session_t *session,
     if (bottom_le_rf + le_channel_count > BLE_RF_CHANNEL_COUNT)
         le_channel_count = BLE_RF_CHANNEL_COUNT - bottom_le_rf;
 
-    session_config_t cfg = {
-        .device_type = dev_type,
-        .device_id = device_id,
-        .debug = g_gui_debug,
-        .gain = gain_spec,
-    };
-    if (session_init(s, &cfg) != 0)
-        return -1;
-
     session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
-    session_enable_ble(s, &ble_cfg, ble_packet_trampoline, session);
-    session_set_stopped_callback(s, backend_session_stopped_trampoline, session);
-
-    return session_tune(s, SESSION_REF_BLE, bottom_le_rf, le_channel_count) == 0
-                ? session_run(s)
-                : -1;
+    session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
+    return backend_session_tune_and_run(session, SESSION_REF_BLE, bottom_le_rf,
+                                        le_channel_count);
 }
 
 int backend_session_run_bredr(backend_session_t *session,
@@ -1134,57 +943,22 @@ int backend_session_run_bredr(backend_session_t *session,
                               backend_row_fn on_row,
                               void *user)
 {
-    if (!session)
+    if (backend_session_begin(session, input_type, device_id, 0, gain,
+                              on_row, user) != 0)
         return -1;
+    clamp_bredr_window(&channel_count, &bottom_channel);
 
-    session->on_row = on_row;
-    session->user = user;
-    session->packet_count = 0ul;
-
-    radio_device_type_t dev_type = backend_device_for_input(input_type);
-    radio_gain_spec_t gain_spec;
-    backend_resolve_gain(input_type, gain, &gain_spec);
-
-    /* Defensive clamping, mirroring run_bredr validation. The on-air
-     * band is channels 0..78. Counts snap down to the nearest supported
-     * lane split (backend devices are HackRF-class: <= 20 channels).
-     * 79 ("all") is the odd exception: the full 0..78 band at 80 Msps,
-     * LO 2441 MHz -- never force it even (79 & ~1 == 78 snaps to 72). */
-    if (channel_count != BREDR_SESSION_MAX_CHANNELS)
-        channel_count &= ~1u;
-    if (channel_count < 2u)
-        channel_count = 2u;
-    if (channel_count > BREDR_SESSION_MAX_CHANNELS)
-        channel_count = BREDR_SESSION_MAX_CHANNELS;
-    channel_count = session_snap_bredr_count(channel_count);
-    if (channel_count < 2u)
-        channel_count = 2u;
-    unsigned int max_bottom = 78u - (channel_count - 1u);
-    if (bottom_channel > max_bottom)
-        bottom_channel = max_bottom;
-
-    session_config_t cfg = {
-        .device_type = dev_type,
-        .device_id = device_id,
-        .debug = g_gui_debug,
-        .gain = gain_spec,
-    };
-    if (session_init(session->session, &cfg) != 0)
-        return -1;
-
-    session_bredr_config_t bredr_cfg = { 0 };
+    session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
-    session_set_stopped_callback(session->session, backend_session_stopped_trampoline, session);
-
-    return session_tune(session->session, SESSION_REF_BREDR, bottom_channel, channel_count) == 0
-                 ? session_run(session->session)
-                 : -1;
+    session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
+                                        channel_count);
 }
 
 int backend_session_run_hybrid(backend_session_t *session,
                                unsigned int channel_count,
                                unsigned int bottom_channel,
-                               uint8_t ble_channel,
+                               int enable_ble,
                                int input_type,
                                const char *device_id,
                                int enforce_crc,
@@ -1192,63 +966,23 @@ int backend_session_run_hybrid(backend_session_t *session,
                                backend_row_fn on_row,
                                void *user)
 {
-    if (!session)
+    if (backend_session_begin(session, input_type, device_id, enforce_crc,
+                              gain, on_row, user) != 0)
         return -1;
+    /* Hybrid always captures the BR/EDR grid; BLE fans out inside the
+     * window from the shared channelizer. */
+    clamp_bredr_window(&channel_count, &bottom_channel);
 
-    session->on_row = on_row;
-    session->user = user;
-    session->packet_count = 0ul;
-    session->enforce_crc = enforce_crc ? 1 : 0;
-
-    radio_device_type_t dev_type = backend_device_for_input(input_type);
-    radio_gain_spec_t gain_spec;
-    backend_resolve_gain(input_type, gain, &gain_spec);
-
-    /* Hybrid always captures the BR/EDR grid: channel_count MHz (even
-     * count) from bottom_channel. BLE fans out inside the window from the
-     * shared channelizer, so no LE-grid tune exists anymore. Counts snap
-     * to the lane-split table like the BR/EDR path. 79 ("all") is the odd
-     * exception: the full 0..78 band at 80 Msps, LO 2441 MHz -- never
-     * force it even (79 & ~1 == 78 snaps to 72). */
-    session_protocol_ref_t ref = SESSION_REF_BREDR;
-    if (channel_count != BREDR_SESSION_MAX_CHANNELS)
-        channel_count &= ~1u;
-    if (channel_count < 2u)
-        channel_count = 2u;
-    if (channel_count > BREDR_SESSION_MAX_CHANNELS)
-        channel_count = BREDR_SESSION_MAX_CHANNELS;
-    channel_count = session_snap_bredr_count(channel_count);
-    if (channel_count < 2u)
-        channel_count = 2u;
-    unsigned int max_bottom = 78u - (channel_count - 1u);
-    if (bottom_channel > max_bottom)
-        bottom_channel = max_bottom;
-
-    session_config_t cfg = {
-        .device_type = dev_type,
-        .device_id = device_id,
-        .debug = g_gui_debug,
-        .gain = gain_spec,
-    };
-    if (session_init(session->session, &cfg) != 0)
-        return -1;
-
-    session_bredr_config_t bredr_cfg = { 0 };
+    session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
-
-    /* BLE is always available on the hybrid window; the picked advertising
-     * channel (if any) acts as a BLE on/off for the higher layers. */
-    if (ble_channel >= 37u && ble_channel <= 39u)
+    session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    if (enable_ble)
     {
         session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
         session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
     }
-
-    session_set_stopped_callback(session->session, backend_session_stopped_trampoline, session);
-
-    return session_tune(session->session, ref, bottom_channel, channel_count) == 0
-                ? session_run(session->session)
-                : -1;
+    return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
+                                        channel_count);
 }
 
 void backend_session_request_stop(backend_session_t *session)
@@ -1280,6 +1014,12 @@ int backend_get_default_device(char *out_type_name, size_t type_len,
     return 0;
 }
 
+/* See BACKEND_ID_NS_*: protocol namespace in the high word; 0 stays "none". */
+static uint64_t entity_id(unsigned int ns, uint64_t core_id)
+{
+    return core_id ? ((uint64_t)ns << 32) | (core_id & 0xFFFFFFFFu) : 0u;
+}
+
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max)
 {
@@ -1305,9 +1045,9 @@ size_t backend_session_poll_entities(backend_session_t *session,
     size_t nl = session_get_ble_devices(s, ld, cap);
     size_t nq = session_get_ble_connections(s, lp, cap);
 
-    #define EMIT_BASE(e, snap)                                                \
+    #define EMIT_BASE(e, snap, ns)                                            \
         do {                                                                  \
-            (e)->id = (snap)->id;                                            \
+            (e)->id = entity_id(ns, (snap)->id);                             \
             (e)->kind = (int)(snap)->kind;                                   \
             (e)->rssi_db = (snap)->rssi_db;                                  \
             (e)->rssi_valid = (snap)->rssi_valid;                            \
@@ -1322,35 +1062,35 @@ size_t backend_session_poll_entities(backend_session_t *session,
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bd[i]);
+        EMIT_BASE(e, &bd[i], BACKEND_ID_NS_BREDR);
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
-        e->group_id = (bd[i].connection_id == 0u) ? 0u : bd[i].connection_id + 100000000u;
-        e->lt_slot = (bd[i].connection_id == 0u) ? -2 : (int)bd[i].lt_addr;
+        e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
+        e->lt_slot = (int)bd[i].lt_addr;
     }
     for (size_t i = 0; i < np && n < cap; i++)
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bp[i]);
-        /* Disjoint id namespaces: BR/EDR and LE trackers each start their
-         * id counter at 1, so ids collide across protocols (and would also
-         * collide with the GUI's int-keyed maps). Offset each source into its
-         * own int-safe range. */
-        e->id = bp[i].id + 100000000u;
+        EMIT_BASE(e, &bp[i], BACKEND_ID_NS_BREDR);
         snprintf(e->proto, sizeof(e->proto), "BR/EDR");
         snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
-        /* Piconet linkage: the connection owns its group. Offset the group
-         * the same way so member group_ids resolve to this row's id. */
-        e->group_id = bp[i].id + 100000000u;
-        e->lt_slot = -1;
+        /* Piconet linkage: the connection owns its group. */
+        e->group_id = e->id;
+        e->lt_slot = DEVICE_LIST_LT_NONE;
+        e->inquiry = bredr_lap_is_inquiry(bp[i].lap);
+        bredr_format_clock(&bp[i], e->bredr_clock, sizeof(e->bredr_clock));
+        e->bredr_clock_valid = bp[i].clk27_valid;
+        e->bredr_uap_from_hop = bp[i].uap_from_hop;
+        bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
+        e->afh_used = bp[i].afh_used;
+        e->afh_unused = bp[i].afh_unused;
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &ld[i]);
-        e->id = ld[i].id + 200000000u;
+        EMIT_BASE(e, &ld[i], BACKEND_ID_NS_LE);
         snprintf(e->proto, sizeof(e->proto), "LE");
         snprintf(e->device, sizeof(e->device), "%s", ld[i].label);
         snprintf(e->addr_type, sizeof(e->addr_type), "%s", ld[i].addr_type);
@@ -1363,26 +1103,101 @@ size_t backend_session_poll_entities(backend_session_t *session,
         snprintf(e->device_class, sizeof(e->device_class), "%s", ld[i].device_class);
         e->tx_power = ld[i].tx_power;
         e->tx_power_valid = ld[i].tx_power_valid;
-        e->group_id = 0u;
-        e->lt_slot = -2;
+        e->lt_slot = DEVICE_LIST_LT_NONE;
     }
     for (size_t i = 0; i < nq && n < cap; i++)
     {
         backend_entity_t *e = &out[n++];
         memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &lp[i]);
-        e->id = lp[i].id + 300000000u;
+        EMIT_BASE(e, &lp[i], BACKEND_ID_NS_LE);
         snprintf(e->proto, sizeof(e->proto), "LE");
         snprintf(e->device, sizeof(e->device), "%s", lp[i].label);
         e->crc_init = lp[i].crc_init;
         e->crc_init_confirmed = lp[i].crc_init_confirmed;
         e->crc_init_candidates = lp[i].candidate_count;
-        e->group_id = 0u;
-        e->lt_slot = -2;
+        e->lt_slot = DEVICE_LIST_LT_NONE;
     }
 
     #undef EMIT_BASE
 
     free(bd); free(bp); free(ld); free(lp);
     return n;
+}
+
+const char *backend_version(void)
+{
+    return supertooth_get_version();
+}
+
+/* ---- Device-list rules (core device_list.c behind the C facade) -------- */
+
+static device_list_node_t node_from_backend(const backend_device_node_t *n)
+{
+    device_list_node_t c = {
+        .kind     = (entity_kind_t)n->kind,
+        .id       = n->id,
+        .group_id = n->group_id,
+        .lt_slot  = n->lt_slot,
+        .inquiry  = n->inquiry != 0,
+        .is_last_child = n->is_last_child != 0,
+        .has_children  = n->has_children != 0,
+    };
+    return c;
+}
+
+int backend_device_is_piconet_connection(const backend_device_node_t *n)
+{
+    device_list_node_t c = node_from_backend(n);
+    return device_list_is_piconet_connection(&c);
+}
+
+int backend_device_is_piconet_member(const backend_device_node_t *n)
+{
+    device_list_node_t c = node_from_backend(n);
+    return device_list_is_piconet_member(&c);
+}
+
+int backend_device_tree_rank(const backend_device_node_t *n)
+{
+    device_list_node_t c = node_from_backend(n);
+    return device_list_tree_rank(&c);
+}
+
+void backend_device_assign_tree_flags(backend_device_node_t *const *rows, size_t n)
+{
+    if (n == 0u)
+        return;
+    device_list_node_t *nodes = malloc(n * sizeof(*nodes));
+    device_list_node_t **ptrs = malloc(n * sizeof(*ptrs));
+    if (nodes && ptrs)
+    {
+        for (size_t i = 0u; i < n; i++)
+        {
+            nodes[i] = node_from_backend(rows[i]);
+            ptrs[i] = &nodes[i];
+        }
+        device_list_assign_tree_flags(ptrs, n);
+        for (size_t i = 0u; i < n; i++)
+        {
+            rows[i]->is_last_child = nodes[i].is_last_child;
+            rows[i]->has_children = nodes[i].has_children;
+        }
+    }
+    free(ptrs);
+    free(nodes);
+}
+
+const char *backend_device_type_label(const backend_device_node_t *n,
+                                      const char *addr_type)
+{
+    device_list_node_t c = node_from_backend(n);
+    return device_list_type_label(&c, addr_type);
+}
+
+void backend_device_identifier(const backend_device_node_t *n, const char *addr,
+                               const char *label, const char *name,
+                               char *out, size_t cap)
+{
+    device_list_node_t c = node_from_backend(n);
+    device_list_identifier(&c, addr, label, name, out, cap);
 }

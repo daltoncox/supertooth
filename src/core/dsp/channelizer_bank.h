@@ -5,8 +5,9 @@
  * This is the DSP half of channelization: a pure `firpfbch2_crcf` analysis
  * filterbank with no threads, no dispatchers, and no service state, so DSP
  * tests drive it directly. The threading half lives in
- * service/channelizer_service.h, whose workers feed blocks through one
- * bank per lane and publish frame-major output; sessions own one service.
+ * service/channelizer_service.h, whose workers feed time slices through
+ * dsp/channelizer_slice.h (one bank per worker), transpose the frame-major
+ * bank output to channel-major and publish it; sessions own one service.
  *
  * Replaces the per-channel `nco_crcf` + `firdecim_crcf` chain with a single
  * `firpfbch2_crcf` analysis filterbank shared by every channel in the capture
@@ -17,12 +18,11 @@
  *  - Bins:        M = sample_rate_hz / grid_hz.  For BR/EDR grid_hz = 1 MHz so
  *                 an N-channel window (N MHz span) yields N bins.
  *  - Output rate: firpfbch2 is natively 2x oversampled (M/2 in -> M out), so
- *                 every bin emerges at exactly 2.000 Msps, which is what
- *                 `cpfskdem(k=2)` already expects.  No trailing resampler.
+ *                 every bin emerges at exactly 2.000 Msps, the 2 samples per
+ *                 symbol dsp/gfsk_demod.h expects.  No trailing resampler.
  *  - Alignment:   the input must already sit on the channel raster: the
- *                 caller (a `ddc_stage_t` premix, including its decim == 1
- *                 premix-only mode) rotates the stream by the LO grid
- *                 residual, so the channel grid lands on bin centres.  The
+ *                 caller (`channelizer_slice_t`) rotates the stream by the
+ *                 LO grid residual, so the channel grid lands on bin centres.  The
  *                 bank itself does no mixing.
  *  - Nyquist bin: because the bank is 2x oversampled, bin M/2 is an ordinary
  *                 complex bin whose +/-grid window wraps circularly.  It is
@@ -36,8 +36,9 @@
  * -------------
  * `execute()` writes output frame-major: `out[frame * M + bin]`.  Every frame
  * holds exactly M samples (one per channel), so channel `bin` is always at the
- * same offset within a frame and is read with a uniform stride of M:
- *   `sample_k_of_channel_bin = out[bin + k * M]`
+ * same offset within a frame: `sample_k_of_channel_bin = out[bin + k * M]`.
+ * (channelizer_service transposes this to channel-major before publishing,
+ * so channel readers get each channel as one contiguous run.)
  * This is exactly the layout `firpfbch2_crcf_execute` produces, so the inner
  * loop is copy-free and every downstream worker shares the same strided read.
  */

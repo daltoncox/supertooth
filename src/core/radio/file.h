@@ -1,6 +1,7 @@
 #ifndef FILE_RADIO_H
 #define FILE_RADIO_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -25,17 +26,13 @@ void file_radio_close(void *device);
 
 /* 1 once the reader thread has consumed the whole file (or stop was
  * requested), 0 while samples are still flowing. */
-int file_radio_is_finished(void *device);
+bool file_radio_is_finished(void *device);
 
 /* Select replay behavior before start_rx (default is realtime):
  *   exhaustive != 0 → push only when every reader has room, so replay never
  *                     drops for pacing reasons (as fast as consumers allow);
  *   exhaustive == 0 → wall-clock paced, live-equivalent timing and drops. */
 void file_radio_set_exhaustive(void *device, int exhaustive);
-
-/* Header facts for pre-flight checks and banners (0 when unknown/closed). */
-uint32_t file_radio_get_file_sample_rate(void *device);
-uint64_t file_radio_get_file_center_hz(void *device);
 
 /* Header-only compatibility check: verifies the WAV at @p path is readable
  * 2ch IQ and (when @p expected_rate_hz != 0) that its sample rate matches the

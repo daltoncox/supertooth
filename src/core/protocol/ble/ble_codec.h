@@ -6,8 +6,9 @@
 #ifndef BLE_CODEC_H
 #define BLE_CODEC_H
 
-#include <stdint.h>
+#include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #include "ble_bitstream_decoder.h"
 #include "phy.h"
@@ -16,26 +17,44 @@
 extern "C" {
 #endif
 
-void ble_dewhiten(uint8_t *data, unsigned int length_bytes, uint8_t channel_index);
-uint8_t ble_bit_reverse_byte(uint8_t b);
-uint32_t ble_crc_calc(const uint8_t *data, unsigned int len, uint32_t init);
-unsigned int ble_payload_length_from_header(const uint8_t header[2]);
-uint32_t ble_extract_crc(const uint8_t *crc_bytes);
+/** CRC-24 polynomial x^24 + x^10 + x^9 + x^6 + x^4 + x^3 + x + 1 (Core Vol 6
+ * B 3.1.1), without the x^24 term. */
+#define BLE_CRC_POLY 0x65Bu
+#define BLE_CRC_MASK 0xFFFFFFu
 
-/**
- * Initialise the CRCInit-recovery lookup tables (idempotent).
- *
- * The BLE CRC is affine in its init value: crc(M, I) = A(M) ^ T_n*I, where
- * T_n is an invertible 24x24 GF(2) matrix that depends only on the message
- * bit length. The tables built here invert T_16 (2-byte messages, i.e.
- * 0-length LL data PDUs) so a CRCInit candidate can be recovered from any
- * empty data packet. Called by ble_registry_init() and lazily by
- * ble_crc_reverse_init_len2().
- */
-void ble_crc_tables_init(void);
+/* LL PDU header, first byte. */
+#define BLE_ADV_HDR_TYPE_MASK 0x0Fu  /**< advertising PDU type */
+#define BLE_ADV_HDR_TXADD 0x40u      /**< TxAdd: sender address is random */
+#define BLE_ADV_HDR_RXADD 0x80u      /**< RxAdd: receiver address is random */
+#define BLE_DATA_HDR_LLID_MASK 0x03u
+#define BLE_DATA_HDR_NESN 0x04u
+#define BLE_DATA_HDR_SN 0x08u
+#define BLE_DATA_HDR_MD 0x10u
+#define BLE_DATA_HDR_RFU_MASK 0xE0u
+
+/** XOR the data-whitening sequence for @p channel_index into @p data
+ * (whitening and dewhitening are the same operation). */
+void ble_dewhiten(uint8_t *data, unsigned int length_bytes, uint8_t channel_index);
+
+/** CRC-24 of @p len bytes (LSB-first air order) from register @p init. */
+uint32_t ble_crc_calc(const uint8_t *data, unsigned int len, uint32_t init);
+
+/** Payload length from a dewhitened 2-byte PDU header, clamped to the
+ * largest PDU. */
+unsigned int ble_payload_length_from_header(const uint8_t header[2]);
+
+/** CRC value of the 3 received CRC bytes (sent MSB first, so each byte is
+ * bit-reversed relative to the LSB-first PDU bytes). */
+uint32_t ble_extract_crc(const uint8_t crc_bytes[3]);
 
 /**
  * Recover the CRCInit that produces @p rx_crc over a 2-byte header.
+ *
+ * The BLE CRC is affine in its init value: crc(M, I) = A(M) ^ T_n*I, where
+ * T_n is an invertible 24x24 GF(2) matrix that depends only on the message
+ * bit length. The inverse of T_16 (2-byte messages, i.e. 0-length LL data
+ * PDUs) is built once on first use, so a CRCInit candidate can be recovered
+ * from any empty data packet.
  *
  * @param header  Dewhitened 2-byte LL data PDU header (length must be 0
  *                for the result to be meaningful as a CRCInit candidate).
@@ -45,6 +64,8 @@ void ble_crc_tables_init(void);
 uint32_t ble_crc_reverse_init_len2(const uint8_t header[2], uint32_t rx_crc);
 
 #define BLE_ADDR_LEN 6u
+/** "XX:XX:XX:XX:XX:XX" plus NUL. */
+#define BLE_ADDR_STR_LEN 18u
 #define BLE_ADV_DATA_MAX_BYTES (BLE_PDU_MAX_BYTES - 2u - BLE_ADDR_LEN)
 #define BLE_CONNECT_IND_DATA_MAX_BYTES 22u
 #define BLE_RESERVED_PAYLOAD_MAX_BYTES (BLE_PDU_MAX_BYTES - 2u)
@@ -129,19 +150,84 @@ typedef struct
 } ble_adv_pdu_t;
 
 /* ---------------------------------------------------------------------------
- * Advertising PDU access helpers (shared by tracking / presentation code)
+ * Addresses and advertising PDU access (shared by tracking / presentation)
  * ---------------------------------------------------------------------------*/
 
-/** Pack a 6-byte (LE, LSB-first) address into a uint64 key. */
-void ble_addr_bytes_to_u64(const uint8_t a[BLE_ADDR_LEN], uint64_t *out);
+/** Pack a 6-byte (little-endian) address into a 48-bit key. */
+uint64_t ble_addr_to_u64(const uint8_t a[BLE_ADDR_LEN]);
 
-/** Advertiser address bytes for any advertising PDU type (NULL if none). */
-const uint8_t *ble_adv_addr_bytes(const ble_adv_pdu_t *adv);
+/** Format "XX:XX:XX:XX:XX:XX" (most significant byte first). */
+void ble_format_addr(char out[BLE_ADDR_STR_LEN], const uint8_t addr[BLE_ADDR_LEN]);
+
+/** Address kind for the device list: "PUBLIC", or for random addresses the
+ * subtype from the two most significant bits: "STATIC" (11),
+ * "RESOLVABLE" (01), "NONRESOLVABLE" (00) or "RESERVED" (10). */
+const char *ble_addr_subtype_name(const ble_address_t *addr);
+
+/**
+ * The advertiser's address (AdvA) for any advertising PDU type, NULL for
+ * reserved types. Unlike the sender, this is the advertiser even when it is
+ * the target (AdvA of SCAN_REQ and CONNECT_IND), so every PDU about one
+ * advertiser maps to the same device.
+ */
+const ble_address_t *ble_advertiser_addr(const ble_adv_pdu_t *adv);
 
 /** Advertising-data bytes + length for PDU types that carry them. */
 const uint8_t *ble_adv_data_bytes(const ble_adv_pdu_t *adv, unsigned int *len_out);
 
-/** Extract local name (AD 0x08/0x09) and manufacturer (AD 0xFF) from adv data. */
+/* ---------------------------------------------------------------------------
+ * Advertising data (AD structures)
+ * ---------------------------------------------------------------------------*/
+
+/** AD types used here (Assigned Numbers, "Common Data Types"). */
+enum {
+    BLE_AD_FLAGS = 0x01,
+    BLE_AD_UUID16_INCOMPLETE = 0x02,
+    BLE_AD_UUID16_COMPLETE = 0x03,
+    BLE_AD_UUID32_INCOMPLETE = 0x04,
+    BLE_AD_UUID32_COMPLETE = 0x05,
+    BLE_AD_UUID128_INCOMPLETE = 0x06,
+    BLE_AD_UUID128_COMPLETE = 0x07,
+    BLE_AD_NAME_SHORT = 0x08,
+    BLE_AD_NAME_COMPLETE = 0x09,
+    BLE_AD_TX_POWER = 0x0A,
+    BLE_AD_CLASS_OF_DEVICE = 0x0D,
+    BLE_AD_CONN_INTERVAL = 0x12,
+    BLE_AD_SOLICIT_UUID16 = 0x14,
+    BLE_AD_SOLICIT_UUID128 = 0x15,
+    BLE_AD_SERVICE_DATA16 = 0x16,
+    BLE_AD_APPEARANCE = 0x19,
+    BLE_AD_ADV_INTERVAL = 0x1A,
+    BLE_AD_LE_ROLE = 0x1C,
+    BLE_AD_SOLICIT_UUID32 = 0x1F,
+    BLE_AD_SERVICE_DATA32 = 0x20,
+    BLE_AD_SERVICE_DATA128 = 0x21,
+    BLE_AD_URI = 0x24,
+    BLE_AD_MANUFACTURER = 0xFF,
+};
+
+/** One AD structure: type plus its data (excluding the length and type). */
+typedef struct
+{
+    uint8_t type;
+    const uint8_t *data;
+    unsigned int len;
+} ble_ad_struct_t;
+
+/**
+ * Iterate the AD structures in @p data. Start with *pos == 0; each call
+ * returns the next structure and advances *pos. Returns false at the end,
+ * at a zero-length structure (padding) or at one that overruns @p len.
+ */
+bool ble_ad_next(const uint8_t *data, unsigned int len, unsigned int *pos,
+                 ble_ad_struct_t *out);
+
+/** Width in bytes of the UUIDs listed by AD type @p type (service UUID lists
+ * and solicitations: 2, 4 or 16), 0 for other types. */
+unsigned int ble_ad_uuid_list_width(uint8_t type);
+
+/** Extract local name (shortened/complete) and manufacturer (company of
+ * the manufacturer-specific data) from adv data; "" when absent. */
 void ble_adv_parse_name_manuf(const uint8_t *data, unsigned int len,
                               char *name_out, size_t name_cap,
                               char *manuf_out, size_t manuf_cap);
@@ -253,15 +339,19 @@ typedef struct
     uint8_t sleep_clock_accuracy;
 } ble_connect_ind_params_t;
 
-/** Parse the 22-byte LLData of a CONNECT_IND PDU. Returns 0 on success. */
+/** Parse the 22-byte LLData of a CONNECT_IND PDU. Returns 0 on success,
+ * -1 on NULL input. */
 int ble_connect_ind_parse(const uint8_t ll_data[BLE_CONNECT_IND_DATA_MAX_BYTES],
                           ble_connect_ind_params_t *out);
 
-uint8_t ble_rf_to_le_channel(unsigned int rf_channel_index);
-
+/** Dewhiten and parse @p frame received on LE channel @p channel_index.
+ * Advertising CRCs are checked here; data frames keep the frame's stamp.
+ * Returns 0 on success, -1 on a malformed frame. */
 int ble_decode_frame(const ble_frame_t *frame,
                      uint8_t channel_index,
                      ble_packet_t *out);
+
+/** 1 when @p pkt passed its CRC check, else 0. */
 int ble_verify_crc(const ble_packet_t *pkt);
 
 #ifdef __cplusplus

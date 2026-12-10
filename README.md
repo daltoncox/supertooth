@@ -99,6 +99,8 @@ make
 
 To enable certain features, pass their corresponding arguments from the above table to CMake. For example, `cmake -DENABLE_BLADERF=ON ..`.
 
+> **x86-64 CPU requirement:** x86-64 builds (including the release `.deb`) are compiled for `x86-64-v3` and require a CPU with AVX2/FMA/BMI2 (Intel Haswell, AMD Zen, or newer); on older CPUs the program exits with a message at startup. To build for generic x86-64 instead, configure with `-DSUPERTOOTH_X86_LEVEL=`. ARM builds (Apple Silicon, Linux arm64) are unaffected.
+
 
 
 Output binaries are in `build/src/apps/cli/supertooth` (CLI) and `build/src/apps/gui/supertooth-desktop` (GUI, plus `Supertooth.app` on macOS).

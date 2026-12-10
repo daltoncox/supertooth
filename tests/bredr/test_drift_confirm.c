@@ -24,18 +24,7 @@
 #include "bredr_clock_recovery.h"
 #include "receive_event_models.h"
 #include "capture_151FC475.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                             \
-    do                                                                                \
-    {                                                                                 \
-        if (!(cond))                                                                  \
-        {                                                                             \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-            g_failures++;                                                             \
-        }                                                                             \
-    } while (0)
+#include "test_assert.h"
 
 typedef struct
 {
@@ -58,7 +47,7 @@ static int find_clean_frame(clean_frame_t *out)
         f.has_header = 1u;
         f.header_raw = p->header_raw;
         uint8_t true_clk = (uint8_t)((p->clkn >> 1) & 0x3fu);
-        if (bredr_hec_ok_for_clk6_clean(&f, CAP_TRUE_UAP, true_clk))
+        if (bredr_header_hec_ok(&f, CAP_TRUE_UAP, true_clk, BREDR_HEADER_FEC_STRICT))
         {
             out->frame = f;
             out->clkn0 = p->clkn;
@@ -75,7 +64,7 @@ static int find_clean_frame(clean_frame_t *out)
         f.has_header = 1u;
         f.header_raw = p->header_raw;
         uint8_t true_clk = (uint8_t)((p->clkn >> 1) & 0x3fu);
-        if (bredr_hec_ok_for_clk6_clean(&f, CAP_TRUE_UAP, true_clk))
+        if (bredr_header_hec_ok(&f, CAP_TRUE_UAP, true_clk, BREDR_HEADER_FEC_STRICT))
         {
             out->frame = f;
             out->clkn0 = p->clkn;
@@ -136,7 +125,7 @@ int main(void)
         bredr_link_t *p = locked_link(&cf);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 2 */
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 3 */
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0); /* parked: not attributable */
         TEST_ASSERT(p->drift_candidate == -1);
         TEST_ASSERT(p->clock_offset == 0);   /* held */
         TEST_ASSERT(p->tracking_state == 3); /* held */
@@ -151,7 +140,7 @@ int main(void)
     {
         bredr_link_t *p = locked_link(&cf);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 2 */
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->drift_candidate == -1);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1);
         TEST_ASSERT(p->drift_candidate == 0);
@@ -164,9 +153,9 @@ int main(void)
     {
         bredr_link_t *p = locked_link(&cf);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 2 */
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->drift_candidate == -1);
-        TEST_ASSERT(feed_shifted(p, &cf, -1) == 1); /* suspects +1 instead */
+        TEST_ASSERT(feed_shifted(p, &cf, -1) == 0); /* suspects +1 instead */
         TEST_ASSERT(p->drift_candidate == 0);
         TEST_ASSERT(p->clock_offset == 0);
         TEST_ASSERT(p->tracking_state == 2);
@@ -177,7 +166,7 @@ int main(void)
     /* 6. A packet matching nothing clears suspicion and decays confidence. */
     {
         bredr_link_t *p = locked_link(&cf);
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->drift_candidate == -1);
         TEST_ASSERT(feed_shifted(p, &cf, +3) == 0);
         TEST_ASSERT(p->drift_candidate == 0);
@@ -192,7 +181,7 @@ int main(void)
         bredr_link_t *p = locked_link(&cf);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 2 */
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1); /* state 3 */
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->clock_offset == 0);
         TEST_ASSERT(feed_shifted(p, &cf, 0) == 1);
         TEST_ASSERT(p->clock_offset == 0);
@@ -200,10 +189,39 @@ int main(void)
         free(p);
     }
 
+    /* 9. Role/LT_ADDR attribution follows the tracked clock: a parked
+     * +-1 hit is not counted (decoded under the tracked clock its role and
+     * LT_ADDR are garbage), a base hit is. */
+    {
+        bredr_link_t *p = locked_link(&cf);
+        bredr_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.meta.radio_sample_rate_hz = 3200u;
+        ev.meta.rssi_dbr = -40.0f;
+        ev.frame = cf.frame;
+
+        ev.meta.radio_start_sample_index = cf.clkn0;
+        bredr_link_add_packet(p, &ev); /* base hit: state 2 */
+        unsigned long roles = p->central_pkts;
+        for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+            roles += p->peripheral_pkts[lt];
+        TEST_ASSERT(roles == 1u);
+
+        ev.meta.radio_start_sample_index = cf.clkn0 + 2u; /* one slot off */
+        bredr_link_add_packet(p, &ev);
+        TEST_ASSERT(p->drift_candidate == -1);
+        unsigned long after = p->central_pkts;
+        for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+            after += p->peripheral_pkts[lt];
+        TEST_ASSERT(after == roles);
+        TEST_ASSERT(p->total_packets == 2u); /* still counted on the link */
+        free(p);
+    }
+
     /* 8. Lifecycle clears the pending candidate. */
     {
         bredr_link_t *p = locked_link(&cf);
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->drift_candidate == -1);
         bredr_recovery_reset(p);
         TEST_ASSERT(p->drift_candidate == 0);
@@ -211,7 +229,7 @@ int main(void)
     }
     {
         bredr_link_t *p = locked_link(&cf);
-        TEST_ASSERT(feed_shifted(p, &cf, +1) == 1);
+        TEST_ASSERT(feed_shifted(p, &cf, +1) == 0);
         TEST_ASSERT(p->drift_candidate == -1);
         bredr_link_set_uap(p, CAP_TRUE_UAP, cf.k0, cf.clkn0 >> 1);
         TEST_ASSERT(p->drift_candidate == 0);
@@ -219,11 +237,5 @@ int main(void)
         free(p);
     }
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_drift_confirm: %d assertion(s) failed\n", g_failures);
-        return 1;
-    }
-    printf("test_drift_confirm: two-packet drift confirmation behaves as specified\n");
-    return 0;
+    return test_finish("test_drift_confirm");
 }

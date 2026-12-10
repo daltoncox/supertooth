@@ -1,5 +1,7 @@
 #include "hackrf.h"
+#include "radio_backend.h"
 
+#include <stdatomic.h>
 #include <libhackrf/hackrf.h>
 
 #include <complex.h>
@@ -30,70 +32,27 @@ typedef struct
     sample_dispatcher_t *dispatcher;
     int debug_enabled;
     uint64_t samples_received;
+    unsigned long debug_transfers; /* debug trace rate limiter */
 } hackrf_radio_t;
-
-static inline float complex hackrf_iq_to_complex(const int8_t *samples,
-                                                 unsigned int sample_index)
-{
-    return samples[2u * sample_index] / 128.0f +
-           (samples[2u * sample_index + 1u] / 128.0f) * _Complex_I;
-}
 
 static int hackrf_rx_cb(hackrf_transfer *transfer)
 {
     hackrf_radio_t *radio = transfer ? (hackrf_radio_t *)transfer->rx_ctx : NULL;
-    sample_block_t *block;
-    const int8_t *samples;
-    unsigned int num_samples;
 
-    if (!radio || !radio->dispatcher)
-        return -1;
-    if (!transfer->buffer)
+    if (!radio || !radio->dispatcher || !transfer->buffer)
         return -1;
 
-    num_samples = (unsigned int)(transfer->valid_length / 2u);
-    if (num_samples > SAMPLE_BLOCK_SAMPLE_CAPACITY)
-        num_samples = SAMPLE_BLOCK_SAMPLE_CAPACITY;
+    /* USB transfers fan out in RF-chunk blocks: the file backend pushes
+     * that same granularity, and larger holes swallow packet + ARQ retry
+     * together. */
+    radio_push_live(radio->dispatcher, &radio->samples_received,
+                    transfer->buffer, (unsigned int)(transfer->valid_length / 2u),
+                    radio_convert_iq8, NULL, radio->debug_enabled);
 
-    /* Fan large USB transfers out in SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES
-     * chunks (see sample_dispatcher.h): the file backend pushes that same
-     * granularity, and larger holes swallow packet + ARQ retry together.
-     * Bases stay consecutive, keeping sample clocks true. */
-    {
-        unsigned int off = 0u;
-        samples = (const int8_t *)transfer->buffer;
-        while (off < num_samples)
-        {
-            unsigned int n = num_samples - off;
-            if (n > SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES)
-                n = SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES;
-            block = sample_dispatcher_acquire_block(radio->dispatcher);
-            if (!block)
-            {
-                sample_dispatcher_note_drop(radio->dispatcher,
-                                            radio->debug_enabled);
-                /* Keep the sample timeline truthful across the drop (see
-                 * above): the dropped chunk's duration must still advance
-                 * the clock that downstream rx_clk_1600/CLKN derive from. */
-                radio->samples_received += (uint64_t)(num_samples - off);
-                return 0;
-            }
-            block->num_samples = n;
-            block->block_base_sample = radio->samples_received;
-            radio->samples_received += n;
-            for (unsigned int i = 0u; i < n; i++)
-                block->samples[i] = hackrf_iq_to_complex(samples, off + i);
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-            sample_dispatcher_push_block(radio->dispatcher, block);
-            sample_block_release(block);
-            off += n;
-        }
-    }
-
-    static unsigned long rx_dbg = 0;
-    if (radio->debug_enabled && (rx_dbg++ % 500u) == 0u)
+    if (radio->debug_enabled && (radio->debug_transfers++ % 500u) == 0u)
         fprintf(stderr, "[hackrf_rx_cb] transfers=%lu samples_received=%llu\n",
-                rx_dbg, (unsigned long long)radio->samples_received);
+                radio->debug_transfers,
+                (unsigned long long)radio->samples_received);
 
     return 0;
 }
@@ -242,93 +201,64 @@ void hackrf_radio_close(void *device)
     free(radio);
 }
 
-int hackrf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz)
-{
-    (void)device;
-    if (!out_rate_hz)
-        return -1;
-
-    *out_rate_hz = 20000000u;
-    return HACKRF_SUCCESS;
-}
-
 int hackrf_list_devices(char ***out_identifiers, size_t *out_count)
 {
-    char **identifiers = NULL;
-    int result;
-    int device_count;
-    size_t copied = 0u;
-
-    if (!out_identifiers || !out_count)
-        return -1;
-
     *out_identifiers = NULL;
     *out_count = 0u;
 
-    result = hackrf_init();
+    int result = hackrf_init();
     if (result != HACKRF_SUCCESS)
         return result;
 
     hackrf_device_list_t *list = hackrf_device_list();
     if (!list)
     {
-        result = HACKRF_ERROR_NOT_FOUND;
-        goto cleanup;
+        hackrf_exit();
+        return HACKRF_ERROR_NOT_FOUND;
     }
 
-    device_count = list->devicecount;
-    if (device_count <= 0)
-    {
-        hackrf_device_list_free(list);
-        result = HACKRF_SUCCESS;
-        goto cleanup;
-    }
-
-    identifiers = (char **)calloc((size_t)device_count, sizeof(char *));
-    if (!identifiers)
-    {
-        hackrf_device_list_free(list);
-        result = -1;
-        goto cleanup;
-    }
-
-    for (int i = 0; i < device_count; i++)
+    /* Boards that fail to open or report an id are skipped; if every one
+     * fails, the last failure is returned. */
+    radio_id_list_t ids = { 0 };
+    for (int i = 0; i < list->devicecount; i++)
     {
         hackrf_device *dev = NULL;
         char id[HACKRF_ID_LEN + 1u] = {0};
 
         result = hackrf_device_list_open(list, i, &dev);
         if (result != HACKRF_SUCCESS)
-            continue;  /* leave this slot NULL; skip below */
-
+            continue;
         result = hackrf_read_id(dev, id);
         hackrf_close(dev);
-
         if (result != HACKRF_SUCCESS)
             continue;
-
-        identifiers[copied] = strdup(id);
-        if (!identifiers[copied])
+        if (radio_id_list_push(&ids, id) != 0)
         {
-            for (size_t j = 0u; j < copied; j++)
-                free(identifiers[j]);
-            free(identifiers);
-            identifiers = NULL;
-            hackrf_device_list_free(list);
-            result = -1;
-            goto cleanup;
+            result = HACKRF_ERROR_NO_MEM;
+            break;
         }
-        copied++;
-        result = HACKRF_SUCCESS;
     }
-
     hackrf_device_list_free(list);
-
-    *out_identifiers = identifiers;
-    *out_count = copied;
-    result = (copied > 0u) ? HACKRF_SUCCESS : result;
-
-cleanup:
     hackrf_exit();
-    return result;
+
+    if (result != HACKRF_SUCCESS && (ids.count == 0u || result == HACKRF_ERROR_NO_MEM))
+    {
+        radio_id_list_discard(&ids);
+        return result;
+    }
+    radio_id_list_take(&ids, out_identifiers, out_count);
+    return HACKRF_SUCCESS;
 }
+
+const radio_backend_ops_t hackrf_backend_ops = {
+    .name         = "hackrf",
+    .live         = true,
+    .max_rate_hz  = HACKRF_MAX_SAMPLE_RATE_HZ,
+    .not_found    = HACKRF_ERROR_NOT_FOUND,
+    .open         = hackrf_radio_open,
+    .configure    = hackrf_radio_configure,
+    .start_rx     = hackrf_radio_start_rx,
+    .stop_rx      = hackrf_radio_stop_rx,
+    .close        = hackrf_radio_close,
+    .list_devices = hackrf_list_devices,
+};

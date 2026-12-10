@@ -6,59 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-static session_t *g_session_slot = NULL;
+static session_t *volatile g_session_slot = NULL;
 static pthread_mutex_t g_output_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static void app_handle_sigint(int sig)
+static void app_handle_stop_signal(int sig)
 {
     (void)sig;
-    if (g_session_slot)
-        session_request_stop(g_session_slot);
-}
-
-int app_parse_output_mode(const char *arg,
-                          const app_output_mode_option_t *options,
-                          size_t option_count,
-                          app_output_mode_t *out_mode)
-{
-    if (!arg || !options || option_count == 0u || !out_mode)
-        return -1;
-
-    for (size_t i = 0; i < option_count; i++)
-    {
-        if (strcmp(arg, options[i].name) == 0)
-        {
-            *out_mode = options[i].mode;
-            return 0;
-        }
-    }
-
-    return -1;
-}
-
-const app_output_mode_option_t *app_output_mode_option(app_output_mode_t mode,
-                                                       const app_output_mode_option_t *options,
-                                                       size_t option_count)
-{
-    if (!options || option_count == 0u)
-        return NULL;
-
-    for (size_t i = 0; i < option_count; i++)
-    {
-        if (options[i].mode == mode)
-            return &options[i];
-    }
-
-    return &options[0];
-}
-
-const char *app_output_mode_name(app_output_mode_t mode,
-                                 const app_output_mode_option_t *options,
-                                 size_t option_count)
-{
-    const app_output_mode_option_t *option =
-        app_output_mode_option(mode, options, option_count);
-    return option ? option->name : "";
+    session_t *session = g_session_slot;
+    if (session)
+        session_request_stop(session);
 }
 
 void app_output_lock(void)
@@ -71,13 +27,15 @@ void app_output_unlock(void)
     pthread_mutex_unlock(&g_output_mutex);
 }
 
-void app_install_sigint_handler(session_t *session_slot)
+void app_install_sigint_handler(session_t *session)
 {
-    g_session_slot = session_slot;
-    signal(SIGINT, app_handle_sigint);
+    g_session_slot = session;
+    void (*handler)(int) = session ? app_handle_stop_signal : SIG_DFL;
+    signal(SIGINT, handler);
+    signal(SIGTERM, handler);
 }
 
-int app_parse_device_spec(const char *spec, app_device_spec_t *out)
+static int app_parse_device_spec(const char *spec, app_device_spec_t *out)
 {
     if (!spec || !out)
         return -1;
@@ -130,7 +88,7 @@ int app_print_available_devices(const char *argv0)
     return EXIT_SUCCESS;
 }
 
-int app_validate_device_spec(const char *argv0, const app_device_spec_t *spec)
+static int app_validate_device_spec(const char *argv0, const app_device_spec_t *spec)
 {
     if (!spec || !spec->id)
         return -1;
@@ -342,57 +300,6 @@ int app_pick_default_device(const char *argv0, app_device_spec_t *out)
     return app_validate_device_spec(argv0, out);
 }
 
-void app_print_device_usage_line(void)
-{
-    fprintf(stderr, "  %-30s List available devices, or select one by number, type, or <type>:<id>\n",
-            "-d, --device <selection>");
-}
-
-void app_print_version_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Print version and exit\n", "-V, --version");
-}
-
-void app_print_debug_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Print block-drop diagnostics\n", "--debug");
-}
-
-void app_print_help_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Print this help and exit\n", "-h, --help");
-}
-
-void app_print_other_usage_lines(void)
-{
-    fprintf(stderr, "\nOther Options:\n");
-    app_print_version_usage_line();
-    app_print_help_usage_line();
-}
-
-void app_print_ac_errors_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Max access-code bit errors (default: 0, strict)\n",
-            "--ac-errors N");
-}
-
-void app_print_enforce_crc_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Drop LE frames whose CRC fails (default: on)\n",
-            "--enforce-crc on|off");
-}
-
-void app_print_exhaustive_usage_line(void)
-{
-    fprintf(stderr, "  %-30s Replay as fast as consumers allow, never drop (default: realtime)\n",
-            "--exhaustive");
-}
-
-void app_print_gain_usage_line(void)
-{
-    radio_print_gain_usage();
-}
-
 radio_device_type_t app_default_device_type(void)
 {
 #if HAVE_HACKRF
@@ -437,7 +344,7 @@ int app_resolve_gain_spec(const char *argv0, radio_device_type_t type,
         return -1;
     if (!raw)
     {
-        radio_gain_default(type, out);
+        radio_gain_default(out);
         return 0;
     }
     if (radio_parse_gain_spec(type, raw, out, err, sizeof(err)) != 0)
@@ -458,40 +365,25 @@ void app_print_drop_breakdown(const session_drop_breakdown_t *b)
     if (!b)
         return;
 
-    /* Each stage reports two sub-reasons:
-     *   pool_exhausted : a producer could not allocate a block.
-     *   consumer_full  : a reader's queue was full (a consumer fell behind). */
+    /* Each stage reports where the pipeline fell behind:
+     *   pool exhausted : a producer could not allocate a block.
+     *   consumer full  : a reader's queue was full (a consumer fell behind).
+     *   work dropped   : every PFB worker was busy and the slice queue full. */
     unsigned long total = b->rf_pool_exhausted + b->rf_consumer_full +
-        b->sub_pool_exhausted + b->sub_consumer_full +
-        b->out_pool_exhausted + b->out_consumer_full;
-    printf("  Dropped blocks by stage (total %lu, %u lane%s):\n",
-           total, b->lane_count, b->lane_count == 1u ? "" : "s");
-    printf("    rf (radio -> DDC lanes):\n");
+        b->work_dropped + b->out_pool_exhausted + b->out_consumer_full;
+    printf("  Dropped blocks by stage (total %lu, %u PFB worker%s):\n",
+           total, b->worker_count, b->worker_count == 1u ? "" : "s");
+    printf("    rf (radio -> channelizer feeder):\n");
     printf("        pool exhausted : %lu   (radio could not allocate an RF block)\n",
            b->rf_pool_exhausted);
-    printf("        consumer full  : %lu   (a DDC lane fell behind reading RF)\n",
+    printf("        consumer full  : %lu   (the channelizer feeder fell behind reading RF)\n",
            b->rf_consumer_full);
-    printf("    sub (DDC lane -> PFB lane, intermediate):\n");
-    printf("        pool exhausted : %lu   (a DDC lane could not allocate a sub block)\n",
-           b->sub_pool_exhausted);
-    printf("        consumer full  : %lu   (a PFB lane fell behind reading its sub lane)\n",
-           b->sub_consumer_full);
-    printf("    out (PFB lane -> channel workers):\n");
-    printf("        pool exhausted : %lu   (a PFB lane could not allocate a frame block)\n",
+    printf("    work (feeder -> PFB workers, slice queue):\n");
+    printf("        slices dropped : %lu   (all PFB workers busy; more workers or cores needed)\n",
+           b->work_dropped);
+    printf("    out (PFB workers -> channel workers):\n");
+    printf("        pool exhausted : %lu   (PFB workers could not allocate a frame block)\n",
            b->out_pool_exhausted);
     printf("        consumer full  : %lu   (a channel worker fell behind)\n",
            b->out_consumer_full);
-    if (b->lane_count > 1u)
-    {
-        unsigned int n = b->lane_count;
-        if (n > CHANNELIZER_SERVICE_MAX_LANES)
-            n = CHANNELIZER_SERVICE_MAX_LANES;
-        printf("    per-lane (sub pool / sub full / out pool / out full):\n");
-        for (unsigned int k = 0u; k < n; k++)
-            printf("        lane %u : %lu / %lu / %lu / %lu\n", k,
-                   b->sub_pool_exhausted_lane[k],
-                   b->sub_consumer_full_lane[k],
-                   b->out_pool_exhausted_lane[k],
-                   b->out_consumer_full_lane[k]);
-    }
 }

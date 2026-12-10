@@ -80,14 +80,23 @@ unsigned int RadioDeviceModel::defaultBleCount(int inputType) const
     return backend_default_ble_count(inputType);
 }
 
-unsigned int RadioDeviceModel::maxBredrCount(int inputType) const
+QVariantMap RadioDeviceModel::tuneFor(bool leGrid, int bottom, int count) const
 {
-    return backend_max_bredr_count(inputType);
+    QVariantMap out;
+    uint32_t lo = 0u, rate = 0u;
+    if (bottom >= 0 && count > 0 &&
+        backend_compute_tune(leGrid ? 1 : 0, (unsigned int)bottom,
+                             (unsigned int)count, &lo, &rate) == 0)
+    {
+        out.insert(QStringLiteral("loHz"), (double)lo);
+        out.insert(QStringLiteral("rateHz"), (double)rate);
+    }
+    return out;
 }
 
-unsigned int RadioDeviceModel::maxBleCount(int inputType) const
+int RadioDeviceModel::leChannelForRf(int rf) const
 {
-    return backend_max_ble_count(inputType);
+    return rf >= 0 ? (int)backend_le_channel_for_rf((unsigned int)rf) : 0;
 }
 
 static QVariantList supportedCounts(int inputType, int leGrid)

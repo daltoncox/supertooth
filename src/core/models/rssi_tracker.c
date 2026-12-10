@@ -7,14 +7,6 @@
 
 #include <math.h>
 
-double rssi_tracker_frame_timestamp_sec(const rx_metadata_t *meta)
-{
-    if (meta->radio_sample_rate_hz == 0u)
-        return 0.0;
-    return (double)meta->radio_start_sample_index /
-           (double)meta->radio_sample_rate_hz;
-}
-
 void rssi_tracker_init(rssi_tracker_t *tracker)
 {
     if (!tracker)
@@ -23,15 +15,28 @@ void rssi_tracker_init(rssi_tracker_t *tracker)
     tracker->count = 0u;
 }
 
-void rssi_tracker_add(rssi_tracker_t *tracker, const rx_metadata_t *frame)
+void rssi_tracker_add(rssi_tracker_t *tracker, double time_sec, float rssi_dbr,
+                      uint32_t source_id)
 {
-    if (!tracker || !frame)
+    if (!tracker)
         return;
 
-    tracker->frames[tracker->head] = *frame;
+    tracker->samples[tracker->head] = (rssi_tracker_sample_t){
+        .time_sec = time_sec, .rssi_dbr = rssi_dbr, .source_id = source_id};
     tracker->head = (tracker->head + 1u) % RSSI_TRACKER_MAX_SAMPLES;
     if (tracker->count < RSSI_TRACKER_MAX_SAMPLES)
         tracker->count++;
+}
+
+void rssi_tracker_add_frame(rssi_tracker_t *tracker, const rx_metadata_t *frame)
+{
+    if (!frame)
+        return;
+    double t = frame->radio_sample_rate_hz
+                   ? (double)frame->radio_start_sample_index /
+                         (double)frame->radio_sample_rate_hz
+                   : 0.0;
+    rssi_tracker_add(tracker, t, frame->rssi_dbr, frame->source_id);
 }
 
 bool rssi_tracker_average(const rssi_tracker_t *tracker, float *out_avg_dbr)
@@ -39,13 +44,11 @@ bool rssi_tracker_average(const rssi_tracker_t *tracker, float *out_avg_dbr)
     if (!tracker || !out_avg_dbr || tracker->count == 0u)
         return false;
 
-    /* Most recent frame determines the window's end and the source context. */
+    /* The most recent reading sets the window's end and the source. */
     size_t latest_idx = (tracker->head + RSSI_TRACKER_MAX_SAMPLES - 1u) %
                         RSSI_TRACKER_MAX_SAMPLES;
-    const rx_metadata_t *latest = &tracker->frames[latest_idx];
-
-    double latest_sec = rssi_tracker_frame_timestamp_sec(latest);
-    double cutoff_sec = latest_sec - (double)RSSI_TRACKER_WINDOW_SEC;
+    const rssi_tracker_sample_t *latest = &tracker->samples[latest_idx];
+    double cutoff_sec = latest->time_sec - (double)RSSI_TRACKER_WINDOW_SEC;
 
     float sum = 0.0f;
     size_t valid = 0u;
@@ -54,18 +57,17 @@ bool rssi_tracker_average(const rssi_tracker_t *tracker, float *out_avg_dbr)
     {
         size_t idx = (tracker->head + RSSI_TRACKER_MAX_SAMPLES - 1u - i) %
                      RSSI_TRACKER_MAX_SAMPLES;
-        const rx_metadata_t *frame = &tracker->frames[idx];
+        const rssi_tracker_sample_t *sample = &tracker->samples[idx];
 
-        /* Keep only the same source stream as the latest frame. */
-        if (frame->source_id != latest->source_id)
+        if (sample->source_id != latest->source_id)
             continue;
 
-        /* Frames are ordered by receive time; once we fall outside the window
-         * all earlier frames are also outside, so stop. */
-        if (rssi_tracker_frame_timestamp_sec(frame) < cutoff_sec)
+        /* Readings arrive in time order (see header), so the first one
+         * outside the window ends the scan. */
+        if (sample->time_sec < cutoff_sec)
             break;
 
-        sum += frame->rssi_dbr;
+        sum += sample->rssi_dbr;
         valid++;
     }
 

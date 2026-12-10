@@ -20,46 +20,28 @@
 #include "file.h"
 #include "sample_dispatcher.h"
 #include "wav.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 #define TEST_FRAMES 100000u
 #define TEST_RATE 4000000u
 #define TEST_LO 2406500000ull
 
+static float complex constant_sample(size_t i, void *ctx)
+{
+    (void)i;
+    (void)ctx;
+    return 0.5f + 0.25f * _Complex_I;
+}
+
 int main(void)
 {
     char path[256];
-    snprintf(path, sizeof(path), "/tmp/test_file_device_%d.wav",
-             (int)getpid());
+    test_tmp_path(path, sizeof(path), "test_file_device");
 
     /* Build a fixture capture: constant 0.5+0.25j tone. */
-    {
-        static float complex tx[8192];
-        wav_writer_t w;
-        uint32_t left = TEST_FRAMES;
-        for (size_t i = 0u; i < 8192u; i++)
-            tx[i] = 0.5f + 0.25f * _Complex_I;
-        TEST_ASSERT(wav_write_open(path, TEST_RATE, WAV_SAMP_S16, TEST_LO,
-                                   &w) == 0);
-        while (left > 0u)
-        {
-            size_t n = left > 8192u ? 8192u : left;
-            TEST_ASSERT(wav_write_frames(&w, tx, n) == 0);
-            left -= (uint32_t)n;
-        }
-        TEST_ASSERT(wav_write_close(&w) == 0);
-    }
+    TEST_ASSERT(test_write_wav_fixture(path, TEST_RATE, TEST_LO, TEST_FRAMES,
+                                       constant_sample, NULL) == 0);
 
     /* Compatibility pre-check: match ok, mismatch + missing rejected. */
     {
@@ -97,8 +79,14 @@ int main(void)
         TEST_ASSERT(sample_reader_init(&reader, dispatcher) == 0);
         TEST_ASSERT(file_radio_open(&dev, path, dispatcher, 0) == 0);
         TEST_ASSERT(file_radio_configure(dev, &cfg) == 0);
-        TEST_ASSERT(file_radio_get_file_sample_rate(dev) == TEST_RATE);
-        TEST_ASSERT(file_radio_get_file_center_hz(dev) == TEST_LO);
+        {
+            uint32_t file_rate = 0u;
+            uint64_t file_center = 0u;
+            TEST_ASSERT(file_radio_check_compatible(path, TEST_RATE, &file_rate,
+                                                    &file_center) == 0);
+            TEST_ASSERT(file_rate == TEST_RATE);
+            TEST_ASSERT(file_center == TEST_LO);
+        }
         TEST_ASSERT(file_radio_is_finished(dev) == 0);
         TEST_ASSERT(file_radio_start_rx(dev) == 0);
 
@@ -235,11 +223,5 @@ int main(void)
 
     unlink(path);
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_file_device: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_file_device: ok\n");
-    return 0;
+    return test_finish("test_file_device");
 }

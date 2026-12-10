@@ -38,14 +38,13 @@
  * Typical usage
  * -------------
  * @code
- *   ble_bitstream_decoder_t proc;
- *   ble_bitstream_decoder_init(&proc, 37);    // advertising ch 37
+ *   ble_bitstream_decoder_t dec;
+ *   ble_bitstream_decoder_init(&dec, 37);    // advertising ch 37
  *
- *   ble_status_t status = ble_bitstream_decoder_push_bit(&proc, bit);
- *   if (status == BLE_VALID_PACKET) {
+ *   if (ble_bitstream_decoder_push_bit(&dec, bit) == BLE_VALID_PACKET) {
  *       ble_frame_t frame;
- *       ble_bitstream_decoder_get_frame(&proc, &frame);
- *       // Pass frame to ble_decode_frame() ...
+ *       while (ble_bitstream_decoder_get_frame(&dec, &frame) == 0)
+ *           ;   // hand frame to the registry / ble_decode_frame()
  *   }
  * @endcode
  */
@@ -54,6 +53,7 @@
 #define BLE_BITSTREAM_DECODER_H
 
 #include <math.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "phy.h"
@@ -73,9 +73,6 @@ extern "C" {
 #define BLE_CH37_INDEX 37u
 #define BLE_CH38_INDEX 38u
 #define BLE_CH39_INDEX 39u
-#define BLE_CH37_FREQ_HZ 2402000000u
-#define BLE_CH38_FREQ_HZ 2426000000u
-#define BLE_CH39_FREQ_HZ 2480000000u
 
 /* LE RF channel geometry: 40 RF channels at 2 MHz spacing, RF k centered
  * on 2402 + 2k MHz. Advertising channels 37/38/39 occupy RF 0/12/39; data
@@ -90,6 +87,8 @@ extern "C" {
 /* Candidate buffering: preamble (8) + access address (32) + max PDU+CRC. */
 #define BLE_PREAMBLE_BITS 8u
 #define BLE_AA_BITS 32u
+/** Bit offset of the PDU in a candidate (preamble + access address). */
+#define BLE_AA_END_BITS (BLE_PREAMBLE_BITS + BLE_AA_BITS)
 #define BLE_CANDIDATE_MAX_BITS \
     (BLE_PREAMBLE_BITS + BLE_AA_BITS + (BLE_PDU_MAX_BYTES + BLE_CRC_BYTES) * 8u)
 #define BLE_CANDIDATE_MAX_BYTES ((BLE_CANDIDATE_MAX_BITS + 7u) / 8u + 6u)
@@ -100,8 +99,8 @@ static inline uint32_t ble_rf_channel_freq_hz(unsigned int rf)
     return BLE_RF_CHANNEL_0_FREQ_HZ + (uint32_t)rf * BLE_RF_CHANNEL_BW_HZ;
 }
 
-/** Nonzero when LE RF channel @p rf is an advertising channel (37/38/39). */
-static inline int ble_rf_is_advertising(unsigned int rf)
+/** True when LE RF channel @p rf is an advertising channel (37/38/39). */
+static inline bool ble_rf_is_advertising(unsigned int rf)
 {
     return rf == BLE_RF_ADV0_INDEX || rf == BLE_RF_ADV1_INDEX ||
            rf == BLE_RF_ADV2_INDEX;
@@ -130,10 +129,10 @@ static inline unsigned int ble_rf_for_channel_number(unsigned int ch)
     return 0xFFu;
 }
 
-/** Nonzero when LE RF channel @p rf is fully inside a capture span of
+/** True when LE RF channel @p rf is fully inside a capture span of
  * @p sample_rate Hz around @p lo_hz (the same rule the channelizer uses to
  * place a processor). */
-static inline int ble_rf_in_capture_span(unsigned int rf, uint64_t lo_hz,
+static inline bool ble_rf_in_capture_span(unsigned int rf, uint64_t lo_hz,
                                          uint32_t sample_rate)
 {
     double offset_hz = (double)ble_rf_channel_freq_hz(rf) - (double)lo_hz;
@@ -159,12 +158,14 @@ typedef struct
     ble_frame_kind_t kind;
     uint8_t preamble;
     uint32_t access_address;
-    /** CRCInit used for this frame: the confirmed per-connection value for
-     * data frames, BLE_CRC_INIT_ADV for advertising frames. */
+    /** CRCInit for this frame: BLE_CRC_INIT_ADV for advertising frames; for
+     * data frames 0 until the registry accepts the frame and stamps the
+     * connection's confirmed value. */
     uint32_t crc_init;
-    /** Stamped 1 by the framer for emitted data frames (they are CRC-gated);
-     * 0 for advertising frames (the codec computes crc_ok instead). */
+    /** Data frames: stamped 1 by the registry once the CRC verifies.
+     * Advertising frames: always 0 (ble_decode_frame computes crc_ok). */
     uint8_t crc_ok;
+    /** Still-whitened PDU + CRC as received. */
     uint8_t raw_pdu[BLE_PDU_MAX_BYTES + BLE_CRC_BYTES];
     uint16_t raw_pdu_bytes;
 } ble_frame_t;
@@ -209,12 +210,9 @@ typedef struct
     uint8_t cand[BLE_CANDIDATE_MAX_BYTES];
     unsigned int cand_bits;
 
-    int is_data_candidate;
-    int header_decoded;
+    bool is_data_candidate;
+    bool header_decoded;
     unsigned int pdu_target_bits;   /* PDU+CRC bits once the header is known */
-
-    ble_frame_t last_frame;
-    int frame_ready;   /* transient: set while assembling a frame */
 
     /* Frames emitted by the decoder but not yet retrieved by the consumer.
      * A single push_bit may complete several candidates (a real packet
@@ -228,10 +226,16 @@ typedef struct
  * API
  * ---------------------------------------------------------------------------*/
 
-void ble_bitstream_decoder_init(ble_bitstream_decoder_t *proc,
-                                 uint8_t channel_index);
-ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *proc, uint8_t bit);
-int ble_bitstream_decoder_get_frame(ble_bitstream_decoder_t *proc, ble_frame_t *out);
+/** Reset @p dec for LE channel @p channel_index (whitening seed). */
+void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
+                                uint8_t channel_index);
+
+/** Push one demodulated bit. Returns BLE_VALID_PACKET while frames are
+ * queued for ble_bitstream_decoder_get_frame(). */
+ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *dec, uint8_t bit);
+
+/** Pop the oldest queued frame. Returns 0 on success, -1 when none. */
+int ble_bitstream_decoder_get_frame(ble_bitstream_decoder_t *dec, ble_frame_t *out);
 
 #ifdef __cplusplus
 }

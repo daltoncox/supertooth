@@ -14,18 +14,8 @@
 #include <time.h>
 
 #include "collector.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 typedef struct
 {
@@ -39,13 +29,6 @@ static void *submitter(void *arg)
     submit_arg_t *a = (submit_arg_t *)arg;
     a->result = collector_submit(a->c, &a->value);
     return NULL;
-}
-
-static void sleep_ms(long ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000L,
-                          .tv_nsec = (ms % 1000L) * 1000000L};
-    nanosleep(&ts, NULL);
 }
 
 int main(void)
@@ -83,7 +66,7 @@ int main(void)
         arg.value = 99;
         arg.result = -99;
         TEST_ASSERT(pthread_create(&th, NULL, submitter, &arg) == 0);
-        sleep_ms(50);
+        test_sleep_ms(50);
         /* Still blocked: nothing consumed, nothing dropped. */
         TEST_ASSERT(collector_count(&c) == 4u);
         TEST_ASSERT(collector_dropped(&c) == 0ul);
@@ -112,7 +95,7 @@ int main(void)
         arg.value = 7;
         arg.result = -99;
         TEST_ASSERT(pthread_create(&th, NULL, submitter, &arg) == 0);
-        sleep_ms(50);
+        test_sleep_ms(50);
         atomic_store_explicit(&shutdown, 1u, memory_order_release);
         collector_wake(&c);
         pthread_join(th, NULL);
@@ -121,12 +104,5 @@ int main(void)
         collector_destroy(&c);
     }
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_collector_blocking: %d failure(s)\n",
-                g_failures);
-        return 1;
-    }
-    printf("test_collector_blocking: ok\n");
-    return 0;
+    return test_finish("test_collector_blocking");
 }

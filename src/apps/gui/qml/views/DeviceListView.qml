@@ -1,6 +1,8 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+
+import Supertooth
 import QtGraphs
 
 Item {
@@ -21,7 +23,7 @@ Item {
     // re-sort (header click or the 1 Hz tick re-ordering volatile RSSI/rate)
     // keeps the same device highlighted instead of latching onto whichever
     // device lands at the old row number. deviceId 0 means "no selection".
-    property int selectedDeviceId: 0
+    property real selectedDeviceId: 0  // 64-bit entity id; exact as a double
 
     // Selectable chart time window (seconds). Defaults to 60s.
     property real chartRangeSec: 60.0
@@ -85,22 +87,8 @@ Item {
         return String(value)
     }
 
-    function colWidth(i) {
-        if (i === columns.count - 1) {
-            var s = 0
-            for (var k = 0; k < columns.count - 1; k++)
-                s += columns.get(k).width
-            return Math.max(minColWidth, tableWidth - s)
-        }
-        return columns.get(i).width
-    }
-
-    function colX(i) {
-        var x = 0
-        for (var k = 0; k < i; k++)
-            x += colWidth(k)
-        return x
-    }
+    function colWidth(i) { return headerRow.colWidth(i) }
+    function colX(i) { return headerRow.colX(i) }
 
     function loadDetail(idx) {
         if (!deviceModel || idx < 0) {
@@ -348,145 +336,17 @@ ListModel {
                 anchors.fill: parent
                 spacing: 0
 
-                Rectangle {
+                ResizableHeader {
                     id: headerRow
                     Layout.fillWidth: true
                     Layout.preferredHeight: 24
-                    color: "#2d2d2d"
-                    clip: true
-
-                    property int resizeIndex: -1
-                    property real startX: 0
-                    property var startWidths: []
-
-                    function boundaryX(i) {
-                        var x = 0
-                        for (var k = 0; k <= i; k++)
-                            x += colWidth(k)
-                        return x
-                    }
-
-                    function beginResize(mx) {
-                        var best = -1, bestDist = handleHit
-                        for (var i = 0; i < columns.count - 1; i++) {
-                            var d = Math.abs(mx - boundaryX(i))
-                            if (d < bestDist) { bestDist = d; best = i }
-                        }
-                        if (best >= 0) {
-                            resizeIndex = best
-                            startX = mx
-                            var w0 = columns.get(best).width
-                            var w1 = best < columns.count - 2 ? columns.get(best + 1).width : 0
-                            startWidths = [w0, w1]
-                        }
-                    }
-
-                    function applyResize(mx) {
-                        if (resizeIndex < 0) return
-                        var dx = mx - startX
-                        var w0 = startWidths[0]
-                        var newW = w0 + dx
-                        if (newW < minColWidth) { newW = minColWidth; dx = minColWidth - w0 }
-                        if (resizeIndex < columns.count - 2) {
-                            var w1 = startWidths[1]
-                            var newW1 = w1 - dx
-                            if (newW1 < minColWidth) { newW1 = minColWidth; dx = w1 - minColWidth; newW = w0 + dx }
-                            columns.setProperty(resizeIndex, "width", newW)
-                            columns.setProperty(resizeIndex + 1, "width", newW1)
-                        } else {
-                            if (newW > tableWidth - minColWidth) newW = tableWidth - minColWidth
-                            columns.setProperty(resizeIndex, "width", newW)
-                        }
-                    }
-
-                    Repeater {
-                        model: columns
-                        Rectangle {
-                            x: colX(index)
-                            width: colWidth(index)
-                            height: headerRow.height
-                            color: "transparent"
-
-                            // Active when this column is the proxy's current
-                            // sort target. Read straight off the proxy so the
-                            // indicator can never disagree with the row order.
-                            property bool isActiveSort: !!deviceModel
-                                        && model.role === deviceModel.sortRoleName
-
-                            Label {
-                                anchors.fill: parent
-                                text: model.title
-                                       + (parent.isActiveSort
-                                            ? (deviceModel.sortOrder === Qt.AscendingOrder ? " \u25B2" : " \u25BC")
-                                            : "")
-                                color: parent.isActiveSort ? "#ffffff" : "#cccccc"
-                                horizontalAlignment: model.hAlign
-                                verticalAlignment: Text.AlignVCenter
-                                font.bold: true
-                                leftPadding: 8
-                                rightPadding: 8
-                                elide: Text.ElideRight
-                                clip: true
-                            }
-                            Rectangle {
-                                visible: index < columns.count - 1
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.bottom: parent.bottom
-                                width: 1
-                                color: "#000000"
-                            }
-                        }
-                    }
-
-                    MouseArea {
-                        id: headerMA
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: headerRow.resizeIndex >= 0 ? Qt.SplitHCursor : (nearBoundary(mouseX) ? Qt.SplitHCursor : Qt.ArrowCursor)
-
-                        function nearBoundary(mx) {
-                            for (var i = 0; i < columns.count - 1; i++)
-                                if (Math.abs(mx - headerRow.boundaryX(i)) < handleHit) return true
-                            return false
-                        }
-
-                        // Resolve an x within the header to the column index
-                        // it lands on (or -1 if outside any column).
-                        function columnAt(mx) {
-                            var x = 0
-                            for (var i = 0; i < columns.count; i++) {
-                                x += colWidth(i)
-                                if (mx < x) return i
-                            }
-                            return columns.count > 0 ? columns.count - 1 : -1
-                        }
-
-                        // Distinguish a sort-click from a column-resize click.
-                        // resizeIndex === -1 after beginResize means the press
-                        // landed in column body (not a resize boundary); and
-                        // movedSincePress being false rules out a drag.
-                        property bool movedSincePress: false
-
-                        onPressed: function (mouse) {
-                            movedSincePress = false
-                            headerRow.beginResize(mouse.x)
-                        }
-                        onPositionChanged: function (mouse) {
-                            movedSincePress = true
-                            if (headerRow.resizeIndex >= 0)
-                                headerRow.applyResize(mouse.x)
-                        }
-                        onReleased: function (mouse) {
-                            // Only a clean click (no resize started, no drag)
-                            // re-targets the sort; the policy lives in
-                            // root.headerClicked() so this handler stays purely
-                            // about hit-testing plus click-vs-drag detection.
-                            if (headerRow.resizeIndex < 0 && !movedSincePress)
-                                root.headerClicked(columnAt(mouse.x))
-                            headerRow.resizeIndex = -1
-                        }
-                    }
+                    columnModel: columns
+                    tableWidth: root.tableWidth
+                    minColWidth: root.minColWidth
+                    handleHit: root.handleHit
+                    sortRole: deviceModel ? deviceModel.sortRoleName : ""
+                    sortAscending: !deviceModel || deviceModel.sortOrder === Qt.AscendingOrder
+                    onColumnClicked: function (index) { root.headerClicked(index) }
                 }
 
                 Rectangle {

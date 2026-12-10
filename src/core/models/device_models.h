@@ -9,8 +9,7 @@
  *
  *   - Devices    : a single observed radio entity (an LE advertiser, or a
  *                  BR/EDR connection member — central or a specific
- *                  peripheral slot). Standalone devices with no connection
- *                  (e.g. chipset inquiry hits) carry connection_id == 0.
+ *                  peripheral slot).
  *   - Connections: a network / link relationship (a BR/EDR connection
  *                  identified by LAP, or an LE connection identified by
  *                  access address).
@@ -91,21 +90,24 @@ typedef enum {
     uint64_t       first_seen_ms; /**< epoch ms, 0 = unknown */ \
     uint64_t       last_seen_ms;  /**< epoch ms, 0 = unknown */ \
     unsigned long  total_packets; /**< packets attributed to this entity */ \
-    unsigned int   packet_rate    /**< core-computed packets/sec window */
+    unsigned int   packet_rate    /**< packets in the last complete second */
 
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
  * ---------------------------------------------------------------------------*/
 
+/** bredr_device_snapshot_t.lt_addr of a piconet's central. */
+#define BREDR_DEVICE_LT_CENTRAL 255u
+
 typedef struct {
     ENTITY_COMMON_FIELDS;
 
-    uint8_t  lt_addr;       /**< 255 = central; 0..7 = peripheral slot */
+    uint8_t  lt_addr;       /**< BREDR_DEVICE_LT_CENTRAL, or 0..7 = peripheral */
     uint32_t lap;           /**< 24-bit Lower Address Part */
     uint8_t  uap;           /**< last recovered UAP (sticky on tracking loss) */
     int      uap_valid;
 
-    uint64_t connection_id; /**< owning connection (0 = standalone) */
+    uint64_t connection_id; /**< owning connection */
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -133,6 +135,15 @@ typedef struct {
 
     uint64_t central_device_id;     /**< linkage to member device */
     uint64_t peripheral_device_id[8]; /**< linkage to member devices */
+
+    /* Hop sequence (bredr_hop.h). */
+    int      hop_state;             /**< 0 idle, 1 searching, 2 full clock locked */
+    int      clk27_valid;           /**< nonzero once the full clock is locked */
+    uint32_t clk27_1;               /**< central CLK27-1 at the newest packet */
+    int      uap_from_hop;          /**< UAP chosen from hop evidence */
+    uint8_t  afh_map[79];           /**< per RF channel: 0 unknown, 1 used, 2 unused */
+    int      afh_used;              /**< channels known used */
+    int      afh_unused;            /**< channels known unused */
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -167,8 +178,8 @@ typedef struct {
     int      state;                /**< collecting / confirmed */
     unsigned int candidate_count;  /**< distinct CRCInit candidates accumulated */
 
-    uint64_t device_id_central;    /**< linkage to advertiser device */
-    uint64_t device_id_peripheral; /**< linkage to advertiser device */
+    uint64_t device_id_central;    /**< CONNECT_IND initiator's device row */
+    uint64_t device_id_peripheral; /**< CONNECT_IND advertiser's device row */
 } ble_connection_snapshot_t;
 
 #ifdef __cplusplus

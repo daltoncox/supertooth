@@ -14,18 +14,8 @@
 #include <time.h>
 
 #include "sample_dispatcher.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 typedef struct
 {
@@ -58,13 +48,6 @@ static unsigned int reader_count(sample_reader_t *r)
     n = r->count;
     pthread_mutex_unlock(&r->mutex);
     return n;
-}
-
-static void sleep_ms(long ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000L,
-                          .tv_nsec = (ms % 1000L) * 1000000L};
-    nanosleep(&ts, NULL);
 }
 
 /* Multi-reader fan-out on a fresh dispatcher: one push reaches every
@@ -300,7 +283,7 @@ int main(void)
         extra->num_samples = 1u;
         arg.block = extra;
         TEST_ASSERT(pthread_create(&th, NULL, blocking_pusher, &arg) == 0);
-        sleep_ms(50);
+        test_sleep_ms(50);
         /* Still stalled: queue untouched, nothing dropped. */
         TEST_ASSERT(sample_dispatcher_total_dropped(dispatcher) == 0ul);
         {
@@ -343,7 +326,7 @@ int main(void)
         arg.delivered = 999u;
         atomic_store_explicit(&stop, 0u, memory_order_release);
         TEST_ASSERT(pthread_create(&th, NULL, blocking_acquirer, &arg) == 0);
-        sleep_ms(50);
+        test_sleep_ms(50);
         atomic_store_explicit(&stop, 1u, memory_order_release);
         pthread_join(th, NULL);
         TEST_ASSERT(arg.block == NULL); /* escaped, no block */
@@ -360,12 +343,5 @@ int main(void)
     test_multi_reader_fanout();
     test_pool_exhausted_null();
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_dispatcher_backpressure: %d failure(s)\n",
-                g_failures);
-        return 1;
-    }
-    printf("test_dispatcher_backpressure: ok\n");
-    return 0;
+    return test_finish("test_dispatcher_backpressure");
 }

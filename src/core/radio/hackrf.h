@@ -1,5 +1,5 @@
-#ifndef HACKRF_WRAPPER_H
-#define HACKRF_WRAPPER_H
+#ifndef HACKRF_RADIO_H
+#define HACKRF_RADIO_H
 
 #include <stddef.h>
 
@@ -8,6 +8,9 @@
 /* Length in hex chars (excluding NUL) of the device id reported by a
  * HackRF. See hackrf.c for where it comes from. */
 #define HACKRF_ID_LEN 16u
+
+/* HackRF One ADC ceiling. */
+#define HACKRF_MAX_SAMPLE_RATE_HZ 20000000u
 
 int hackrf_radio_open(void **out_device,
                        const char *device_id,
@@ -23,8 +26,6 @@ void hackrf_radio_close(void *device);
  * 2-20 MHz; the upper bound is the practical capture ceiling. @p device may
  * be NULL (the limit is hardware-wide, not per-unit).
  */
-int hackrf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz);
-
 /**
  * Enumerate connected HackRF devices by serial number.
  *
@@ -34,4 +35,4 @@ int hackrf_radio_get_max_sample_rate(void *device, uint32_t *out_rate_hz);
  */
 int hackrf_list_devices(char ***out_identifiers, size_t *out_count);
 
-#endif // HACKRF_WRAPPER_H
+#endif /* HACKRF_RADIO_H */

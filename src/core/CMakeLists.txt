@@ -109,7 +109,9 @@ set(CORE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/radio
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol/ble
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol/bredr
+    ${CMAKE_CURRENT_SOURCE_DIR}/protocol/common
     ${CMAKE_CURRENT_SOURCE_DIR}/service
+    ${CMAKE_CURRENT_SOURCE_DIR}/util
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
@@ -143,9 +145,13 @@ add_library(supertooth_core STATIC
     dsp/rssi_measurements.h
     dsp/channelizer_bank.c
     dsp/channelizer_bank.h
-    dsp/ddc_stage.c
-    dsp/ddc_stage.h
+    dsp/channelizer_slice.c
+    dsp/channelizer_slice.h
+    dsp/gfsk_demod.c
+    dsp/gfsk_demod.h
     models/receive_event_models.h
+    models/device_list.c
+    models/device_list.h
     models/phy.h
     models/rssi_tracker.c
     models/rssi_tracker.h
@@ -153,11 +159,14 @@ add_library(supertooth_core STATIC
     protocol/ble/ble_codec.c protocol/ble/ble_codec.h
     protocol/ble/ble_bitstream_decoder.c protocol/ble/ble_bitstream_decoder.h
     protocol/ble/ble_registry.c protocol/ble/ble_registry.h
-    protocol/ble/bt_assigned_numbers.c protocol/ble/bt_assigned_numbers.h
+    protocol/common/bt_assigned_numbers.c protocol/common/bt_assigned_numbers.h
+    protocol/common/bt_bits.h
+    protocol/common/registry_util.c protocol/common/registry_util.h
     protocol/bredr/bredr_display.c protocol/bredr/bredr_display.h
     protocol/bredr/bredr_codec.c protocol/bredr/bredr_codec.h
     protocol/bredr/bredr_bitstream_decoder.c protocol/bredr/bredr_bitstream_decoder.h
     protocol/bredr/bredr_link.c protocol/bredr/bredr_link.h
+    protocol/bredr/bredr_hop.c protocol/bredr/bredr_hop.h protocol/bredr/bredr_hop_link.c
     protocol/bredr/bredr_registry.c protocol/bredr/bredr_registry.h
     protocol/bredr/bredr_clock_recovery.c protocol/bredr/bredr_clock_recovery.h
     radio/radio_common.c radio/radio_common.h
@@ -167,14 +176,39 @@ add_library(supertooth_core STATIC
     service/ble_channel_processor.c service/ble_channel_processor.h
     service/bredr_channel_processor.c service/bredr_channel_processor.h
     service/channelizer_service.c service/channelizer_service.h
+    service/channelizer_service_internal.h
     service/collector.c service/collector.h
     service/session.c service/session.h
+    util/time_util.h
     ${CMAKE_CURRENT_BINARY_DIR}/version.c
 )
 
 target_link_libraries(supertooth_core
     Threads::Threads
 )
+
+# The demod's phase-step loop only vectorizes once the compiler may assume
+# finite, non-trapping float math (it only feeds a sign decision, so this is
+# safe). Kept to this one file; no reassociation (-ffast-math) anywhere.
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    set_source_files_properties(dsp/gfsk_demod.c PROPERTIES COMPILE_OPTIONS
+        "-fno-math-errno;-ffinite-math-only;-fno-signed-zeros;-fno-trapping-math")
+endif()
+
+# x86 ISA floor check (see cpu_check.c and SUPERTOOTH_X86_LEVEL). The CPU
+# feature builtin only understands the generic x86-64-vN levels, so a custom
+# -march value builds without the check. The -u forces the constructor's
+# object out of the static library into every executable.
+if(SUPERTOOTH_X86_MARCH MATCHES "^x86-64-v[234]$")
+    target_sources(supertooth_core PRIVATE cpu_check.c)
+    set_source_files_properties(cpu_check.c PROPERTIES COMPILE_DEFINITIONS
+        "SUPERTOOTH_X86_LEVEL_STR=\"${SUPERTOOTH_X86_MARCH}\"")
+    if(APPLE)
+        target_link_libraries(supertooth_core "-Wl,-u,_supertooth_cpu_check_linked")
+    else()
+        target_link_libraries(supertooth_core "-Wl,-u,supertooth_cpu_check_linked")
+    endif()
+endif()
 
 if(ENABLE_HACKRF)
     target_sources(supertooth_core PRIVATE

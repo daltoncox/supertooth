@@ -9,7 +9,6 @@
 #include <QPalette>
 #include <QLoggingCategory>
 #include <QIcon>
-#include "version.h"
 #include "backend_api.h"
 
 static void print_usage(const char *argv0)
@@ -33,7 +32,7 @@ int main(int argc, char *argv[])
         if (argv[i][0] != '-')
             continue;
         if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-V") == 0) {
-            printf("supertooth %s\n", supertooth_get_version());
+            printf("supertooth %s\n", backend_version());
             return 0;
         }
         if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -64,7 +63,7 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
 
-    app.setApplicationVersion(QString::fromUtf8(supertooth_get_version()));
+    app.setApplicationVersion(QString::fromUtf8(backend_version()));
     app.setWindowIcon(QIcon(":/assets/icons/Supertooth_Squircle_1024x1024.png"));
     QPalette darkPalette;
     darkPalette.setColor(QPalette::Window, QColor(45, 45, 45));

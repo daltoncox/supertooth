@@ -7,6 +7,12 @@
 #include <string.h>
 #include <time.h>
 
+/* Frames encoded/decoded per stdio call (stack scratch, so concurrent
+ * readers/writers don't share a buffer). */
+#define WAV_IO_CHUNK_FRAMES 4096u
+/* Widest frame: stereo 32-bit (S32 or F32). */
+#define WAV_MAX_BYTES_PER_FRAME 8u
+
 #define WAV_CODEC_PCM 1u
 #define WAV_CODEC_FLOAT 3u
 
@@ -181,7 +187,6 @@ int wav_read_open(const char *path, wav_info_t *info, FILE **out_fp)
     info->sample_type = st;
     info->center_freq_hz = auxi_freq;
     info->total_frames = data_bytes / bytes_per_frame;
-    info->data_offset = data_off;
     info->bytes_per_frame = bytes_per_frame;
 
     if (fseek(fp, data_off, SEEK_SET) != 0)
@@ -236,7 +241,7 @@ static float complex wav_decode_frame(const uint8_t *p, wav_sample_type_t st)
 int wav_read_frames(FILE *fp, const wav_info_t *info,
                     float complex *out, size_t *inout_count)
 {
-    static uint8_t buf[32768u * 8u]; /* 32768 stereo f32 frames max */
+    uint8_t buf[WAV_IO_CHUNK_FRAMES * WAV_MAX_BYTES_PER_FRAME];
     size_t want, got, frames;
 
     if (!fp || !info || !out || !inout_count)
@@ -246,7 +251,7 @@ int wav_read_frames(FILE *fp, const wav_info_t *info,
     *inout_count = 0u;
     while (want > 0u)
     {
-        size_t chunk = want > 32768u ? 32768u : want;
+        size_t chunk = want > WAV_IO_CHUNK_FRAMES ? WAV_IO_CHUNK_FRAMES : want;
         size_t bytes = chunk * info->bytes_per_frame;
         got = fread(buf, 1, bytes, fp);
         frames = got / info->bytes_per_frame;
@@ -340,9 +345,7 @@ int wav_write_open(const char *path, uint32_t sample_rate_hz,
     }
 
     writer->fp = fp;
-    writer->sample_rate_hz = sample_rate_hz;
     writer->sample_type = sample_type;
-    writer->center_freq_hz = center_freq_hz;
     writer->bytes_per_frame = 2u * (bits / 8u);
     writer->riff_size_off = 4L;
     writer->data_size_off = (long)(sizeof(riff) + sizeof(fmt_hdr) +
@@ -361,22 +364,16 @@ static float wav_clamp(float v)
     return v;
 }
 
-int wav_write_frames(wav_writer_t *writer, const float complex *samples,
-                     size_t count)
+/* Encode @p count frames (<= WAV_IO_CHUNK_FRAMES) into @p p. */
+static void wav_encode_frames(wav_sample_type_t sample_type,
+                              const float complex *samples, size_t count,
+                              uint8_t *p)
 {
-    /* Stack scratch for one dispatcher block max, at the widest depth
-     * (stereo float32). Heap-free steady state. */
-    static uint8_t buf[SAMPLE_BLOCK_SAMPLE_CAPACITY * 8u];
-    uint8_t *p = buf;
-
-    if (!writer || !writer->fp || (!samples && count > 0u))
-        return -1;
-
     for (size_t n = 0u; n < count; n++)
     {
         float i = wav_clamp(crealf(samples[n]));
         float q = wav_clamp(cimagf(samples[n]));
-        switch (writer->sample_type)
+        switch (sample_type)
         {
         case WAV_SAMP_U8:
             /* Inverse of the SDR++ reader mapping. */
@@ -410,9 +407,27 @@ int wav_write_frames(wav_writer_t *writer, const float complex *samples,
         }
     }
 
-    size_t bytes = count * writer->bytes_per_frame;
-    if (bytes > 0u && fwrite(buf, 1, bytes, writer->fp) != bytes)
+}
+
+int wav_write_frames(wav_writer_t *writer, const float complex *samples,
+                     size_t count)
+{
+    uint8_t buf[WAV_IO_CHUNK_FRAMES * WAV_MAX_BYTES_PER_FRAME];
+
+    if (!writer || !writer->fp || (!samples && count > 0u))
         return -1;
+
+    for (size_t done = 0u; done < count;)
+    {
+        size_t n = count - done;
+        if (n > WAV_IO_CHUNK_FRAMES)
+            n = WAV_IO_CHUNK_FRAMES;
+        wav_encode_frames(writer->sample_type, samples + done, n, buf);
+        size_t bytes = n * writer->bytes_per_frame;
+        if (fwrite(buf, 1, bytes, writer->fp) != bytes)
+            return -1;
+        done += n;
+    }
     writer->frames_written += (uint64_t)count;
     return 0;
 }

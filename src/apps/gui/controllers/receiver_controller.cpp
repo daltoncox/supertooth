@@ -1,6 +1,5 @@
 #include "receiver_controller.h"
 
-#include "bredr_bitstream_decoder.h"
 
 #include <QByteArray>
 #include <QDebug>
@@ -58,26 +57,72 @@ void ReceiverController::setRunning(bool running)
     emit runningChanged();
 }
 
-bool ReceiverController::start(int inputType, const QString &deviceId,
-                                int sessionType, bool enforceCrc,
-                                int channelCount, int bottomChannel,
-                                int bleChannel, int acErrors,
-                                int hackrfLna, int hackrfVga, int hackrfAmp,
-                                int bladerfGain)
+namespace {
+
+/** Parsed start() configuration (see ReceiverController::start). */
+struct RunConfig
 {
+    int inputType;
+    QString deviceId;
+    int sessionType;
+    unsigned int channelCount;
+    unsigned int bottomChannel;
+    bool enableLe;
+    bool enforceCrc;
+    unsigned int acErrors;
+    bool fullClockSolving;
+    backend_gain_t gain;
+};
+
+RunConfig parseRunConfig(const QVariantMap &c)
+{
+    RunConfig r;
+    r.inputType = c.value("inputType", BACKEND_INPUT_HACKRF).toInt();
+    r.deviceId = c.value("deviceId").toString();
+    r.sessionType = c.value("sessionType", BACKEND_SESSION_HYBRID).toInt();
+    r.channelCount = (unsigned int)qMax(1, c.value("channelCount", 1).toInt());
+    r.bottomChannel = (unsigned int)qMax(0, c.value("bottomChannel", 0).toInt());
+    r.enableLe = c.value("enableLe", true).toBool();
+    r.enforceCrc = c.value("enforceCrc", true).toBool();
+    r.acErrors = (unsigned int)qMax(0, c.value("acErrors", 0).toInt());
+    r.fullClockSolving = c.value("fullClockSolving", true).toBool();
+    r.gain.hackrf_lna = c.value("hackrfLna", 24).toInt();
+    r.gain.hackrf_vga = c.value("hackrfVga", 18).toInt();
+    r.gain.hackrf_amp = c.value("hackrfAmp", false).toBool() ? 1 : 0;
+    r.gain.bladerf_gain_db = c.value("bladerfGain", 30).toInt();
+    return r;
+}
+
+const char *sessionTypeName(int sessionType)
+{
+    switch (sessionType)
+    {
+    case BACKEND_SESSION_BLE:   return "ble";
+    case BACKEND_SESSION_BREDR: return "bredr";
+    default:                    return "hybrid";
+    }
+}
+
+} // namespace
+
+bool ReceiverController::start(const QVariantMap &config)
+{
+    const RunConfig cfg = parseRunConfig(config);
+
     qCInfo(lcSession).nospace().noquote()
-        << "start() requested: inputType=" << inputType
-        << " deviceId=\"" << deviceId << "\""
-        << " sessionType=" << sessionType
-        << " enforceCrc=" << enforceCrc
-        << " channelCount=" << channelCount
-        << " bottomChannel=" << bottomChannel
-        << " bleChannel=" << bleChannel
-        << " acErrors=" << acErrors
-        << " lna=" << hackrfLna
-        << " vga=" << hackrfVga
-        << " amp=" << hackrfAmp
-        << " bladerfGain=" << bladerfGain
+        << "start() requested: mode=" << sessionTypeName(cfg.sessionType)
+        << " inputType=" << cfg.inputType
+        << " device=\"" << (cfg.deviceId.isEmpty() ? QString("<default>") : cfg.deviceId) << "\""
+        << " channels=" << cfg.channelCount
+        << " bottom=" << cfg.bottomChannel
+        << " enableLe=" << cfg.enableLe
+        << " enforceCrc=" << cfg.enforceCrc
+        << " acErrors=" << cfg.acErrors
+        << " fullClockSolving=" << cfg.fullClockSolving
+        << " lna=" << cfg.gain.hackrf_lna
+        << " vga=" << cfg.gain.hackrf_vga
+        << " amp=" << cfg.gain.hackrf_amp
+        << " bladerfGain=" << cfg.gain.bladerf_gain_db
         << " running=" << m_running;
 
     if (m_running)
@@ -99,23 +144,23 @@ bool ReceiverController::start(int inputType, const QString &deviceId,
         }
     }
 
-    if (inputType == BACKEND_INPUT_FILE)
+    if (cfg.inputType == BACKEND_INPUT_FILE)
     {
         qCWarning(lcSession) << "start() aborted: file replay not supported";
         emit errorOccurred(tr("File replay is not yet supported."));
         return false;
     }
 
-    if (deviceId.isEmpty() && backend_get_default_device(nullptr, 0u, nullptr, 0u) != 0)
+    if (cfg.deviceId.isEmpty() &&
+        backend_get_default_device(nullptr, 0u, nullptr, 0u) != 0)
     {
         qCWarning(lcSession) << "start() aborted: no devices found";
         emit errorOccurred(tr("No devices found."));
         return false;
     }
 
-    /* Apply the global access-code error tolerance before streaming begins.
-     * The BR/EDR bitstream decoder is the sole access-code acceptance gate. */
-    bredr_bitstream_decoder_set_global_max_ac_errors((uint8_t)acErrors);
+    backend_session_set_ac_errors(m_session, cfg.acErrors);
+    backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
 
     /* A prior run's worker is always joined and released by onFinish() before
      * running() flips back to false, so nothing should be pending here. Guard
@@ -126,87 +171,41 @@ bool ReceiverController::start(int inputType, const QString &deviceId,
         m_thread->join();
     m_thread.reset();
 
-    QString idStr = deviceId;
     backend_session_t *session = m_session;
     ReceiverController *self = this;
 
-    const char *modeName =
-        (sessionType == BACKEND_SESSION_BLE)    ? "ble"
-        : (sessionType == BACKEND_SESSION_BREDR) ? "bredr"
-        : "hybrid";
-    qCInfo(lcSession).nospace()
-        << "spawning receiver worker thread (mode=" << modeName
-        << ", device=" << (idStr.isEmpty() ? QString("<default>") : idStr)
-        << ", channels=" << channelCount
-        << ", bottom=" << bottomChannel
-        << ", bleCh=" << bleChannel
-        << ", lna=" << hackrfLna
-        << ", vga=" << hackrfVga
-        << ", amp=" << hackrfAmp
-        << ", bladerfGain=" << bladerfGain << ")";
+    /* No stopped-callback is registered: running() stays true until
+     * onFinish() runs (queued only after session_run() has torn the radio
+     * down), so a new start() can never race a still-finishing worker. */
+    m_thread = std::make_unique<std::thread>([session, cfg, self]() {
+        const QByteArray idBytes = cfg.deviceId.toUtf8();
+        const char *idPtr = idBytes.isEmpty() ? nullptr : idBytes.constData();
+        int result;
 
-    backend_gain_t gain;
-    gain.hackrf_lna = hackrfLna;
-    gain.hackrf_vga = hackrfVga;
-    gain.hackrf_amp = hackrfAmp ? 1 : 0;
-    gain.bladerf_gain_db = bladerfGain;
-
-    m_thread = std::make_unique<std::thread>(
-        [session, sessionType, inputType, idStr, enforceCrc,
-         channelCount, bottomChannel, bleChannel, gain, self]() {
-            QByteArray idBytes = idStr.toUtf8();
-            const char *idPtr = idBytes.isEmpty() ? nullptr
-                                                  : idBytes.constData();
-            /* Note: no stopped-callback is registered. running() stays true
-             * until onFinish() runs (which is queued only after session_run()
-             * has torn the radio down), so a new start() can never race a
-             * still-finishing worker/session. */
-            int result;
-            if (sessionType == BACKEND_SESSION_BLE)
-            {
-                /* LE-window session: channelCount/bottomChannel arrive in
-                 * LE RF units (count 1..10, bottom 0..39). */
-                qCInfo(lcSession) << "worker: entering backend_session_run_ble";
-                result = backend_session_run_ble(session,
-                                                 (unsigned int)bottomChannel,
-                                                 (unsigned int)channelCount,
-                                                 inputType, idPtr,
-                                                 enforceCrc ? 1 : 0,
-                                                 &gain,
-                                                 &rowTrampoline, self);
-                qCInfo(lcSession) << "worker: backend_session_run_ble returned"
-                                  << result;
-            }
-            else if (sessionType == BACKEND_SESSION_BREDR)
-            {
-                qCInfo(lcSession) << "worker: entering backend_session_run_bredr";
-                result = backend_session_run_bredr(session,
-                                                   (unsigned int)channelCount,
-                                                   (unsigned int)bottomChannel,
-                                                   inputType, idPtr,
-                                                   &gain,
-                                                   &rowTrampoline, self);
-                qCInfo(lcSession) << "worker: backend_session_run_bredr returned"
-                                  << result;
-            }
-            else
-            {
-                qCInfo(lcSession) << "worker: entering backend_session_run_hybrid";
-                result = backend_session_run_hybrid(session,
-                                                    (unsigned int)channelCount,
-                                                    (unsigned int)bottomChannel,
-                                                    (uint8_t)bleChannel,
-                                                    inputType, idPtr,
-                                                    enforceCrc ? 1 : 0,
-                                                    &gain,
-                                                    &rowTrampoline, self);
-                qCInfo(lcSession) << "worker: backend_session_run_hybrid returned"
-                                  << result;
-            }
-            QMetaObject::invokeMethod(self, [self, result]() {
-                self->onFinish(result);
-            }, Qt::QueuedConnection);
-        });
+        qCInfo(lcSession) << "worker: running" << sessionTypeName(cfg.sessionType)
+                          << "session";
+        if (cfg.sessionType == BACKEND_SESSION_BLE)
+            result = backend_session_run_ble(session, cfg.bottomChannel,
+                                             cfg.channelCount, cfg.inputType,
+                                             idPtr, cfg.enforceCrc ? 1 : 0,
+                                             &cfg.gain, &rowTrampoline, self);
+        else if (cfg.sessionType == BACKEND_SESSION_BREDR)
+            result = backend_session_run_bredr(session, cfg.channelCount,
+                                               cfg.bottomChannel, cfg.inputType,
+                                               idPtr, &cfg.gain,
+                                               &rowTrampoline, self);
+        else
+            result = backend_session_run_hybrid(session, cfg.channelCount,
+                                                cfg.bottomChannel,
+                                                cfg.enableLe ? 1 : 0,
+                                                cfg.inputType, idPtr,
+                                                cfg.enforceCrc ? 1 : 0,
+                                                &cfg.gain, &rowTrampoline, self);
+        qCInfo(lcSession) << "worker: session returned" << result;
+        QMetaObject::invokeMethod(self, [self, result]() {
+            self->onFinish(result);
+        }, Qt::QueuedConnection);
+    });
 
     setRunning(true);
     m_poll.start();
@@ -328,7 +327,9 @@ void ReceiverController::pollDevices()
     {
         const backend_entity_t *e = &buf[i];
         QVariantMap m;
-        m.insert(QStringLiteral("id"), (int)e->id);
+        m.insert(QStringLiteral("id"), (qint64)e->id);
+        m.insert(QStringLiteral("kind"), e->kind);
+        m.insert(QStringLiteral("inquiry"), e->inquiry != 0);
         m.insert(QStringLiteral("proto"), QString::fromUtf8(e->proto));
         m.insert(QStringLiteral("device"), QString::fromUtf8(e->device));
         m.insert(QStringLiteral("addr"), QString::fromUtf8(e->addr));
@@ -351,6 +352,12 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("crcInitCandidates"), (int)e->crc_init_candidates);
         m.insert(QStringLiteral("groupId"), (qulonglong)e->group_id);
         m.insert(QStringLiteral("ltSlot"), (int)e->lt_slot);
+        m.insert(QStringLiteral("bredrClock"), QString::fromUtf8(e->bredr_clock));
+        m.insert(QStringLiteral("bredrClockValid"), e->bredr_clock_valid ? true : false);
+        m.insert(QStringLiteral("bredrUapFromHop"), e->bredr_uap_from_hop ? true : false);
+        m.insert(QStringLiteral("afhMap"), QString::fromUtf8(e->afh_map));
+        m.insert(QStringLiteral("afhUsed"), (int)e->afh_used);
+        m.insert(QStringLiteral("afhUnused"), (int)e->afh_unused);
         list.append(m);
     }
     emit devicesUpdated(list);

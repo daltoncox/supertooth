@@ -2,6 +2,13 @@ cmake_minimum_required(VERSION 3.16)
 
 project(supertooth C CXX)
 
+# ISO C11 (atomics), no GNU dialect; POSIX + BSD/XSI extras (clock_gettime,
+# strdup, M_PI, ...) come from the feature-test macro instead.
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+add_compile_definitions($<$<COMPILE_LANGUAGE:C>:_DEFAULT_SOURCE>)
+
 # Default to an optimized build when the user doesn't specify one explicitly
 # (e.g. plain `cmake ..` previously meant unoptimized -O0). Single-config
 # generators only; multi-config generators (Visual Studio, Xcode) and explicit
@@ -17,23 +24,27 @@ option(ENABLE_BLADERF "Enable bladeRF radio backend" OFF)
 option(SUPERTOOTH_PORTABLE "Portable binary: vendored liquid-dsp without AVX512/AMX codegen (keeps AVX2 and below). CI release enables this." OFF)
 option(SUPERTOOTH_USE_SYSTEM_LIQUID "Link system liquid-dsp instead of the FetchContent-vendored static build" OFF)
 
-enable_testing()
-
-# Non-portable (default/dev) builds tune for the build machine. Checked per
-# language; MSVC and older compilers simply fail the check and skip it.
-if(NOT SUPERTOOTH_PORTABLE)
-    include(CheckCCompilerFlag)
-    include(CheckCXXCompilerFlag)
-    check_c_compiler_flag(-march=native SUPERTOOTH_HAVE_MARCH_NATIVE_C)
-    check_cxx_compiler_flag(-march=native SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-    mark_as_advanced(SUPERTOOTH_HAVE_MARCH_NATIVE_C SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-    if(SUPERTOOTH_HAVE_MARCH_NATIVE_C)
-        add_compile_options($<$<COMPILE_LANGUAGE:C>:-march=native>)
-    endif()
-    if(SUPERTOOTH_HAVE_MARCH_NATIVE_CXX)
-        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
-    endif()
+# x86-64 ISA baseline. x86 builds require AVX2 (x86-64-v3: AVX2, FMA, BMI2):
+# compiling everything for it measured 11-15% less CPU than generic x86-64,
+# while AVX-512 (x86-64-v4) measured no further gain, so there is no runtime
+# ISA dispatch. src/core/cpu_check.c exits with a clear message on CPUs below
+# the level. Set to "" for a generic x86-64 build. Non-x86 targets (arm64,
+# Apple Silicon) are unaffected: NEON is their architectural baseline.
+set(SUPERTOOTH_X86_LEVEL "x86-64-v3" CACHE STRING
+    "x86-64 -march level for all code (empty = compiler default)")
+set(SUPERTOOTH_X86_MARCH "")  # the level actually applied, if any
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND
+   SUPERTOOTH_X86_LEVEL AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options(-march=${SUPERTOOTH_X86_LEVEL})
+    set(SUPERTOOTH_X86_MARCH "${SUPERTOOTH_X86_LEVEL}")
 endif()
+
+# Warnings for all C code (the Qt/C++ side keeps Qt's defaults).
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_compile_options($<$<COMPILE_LANGUAGE:C>:-Wall> $<$<COMPILE_LANGUAGE:C>:-Wextra>)
+endif()
+
+enable_testing()
 
 # ---------------------------------------------------------------------------
 # liquid-dsp (statically vendored via FetchContent)

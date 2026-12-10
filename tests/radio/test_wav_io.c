@@ -15,18 +15,8 @@
 #include <unistd.h>
 
 #include "wav.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
+#include "test_util.h"
 
 static void make_tone(float complex *out, size_t n)
 {
@@ -240,16 +230,16 @@ int main(void)
 {
     char tmp[256];
 
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_s16_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_s16");
     round_trip(WAV_SAMP_S16, tmp);
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_f32_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_f32");
     round_trip(WAV_SAMP_F32, tmp);
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_u8_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_u8");
     round_trip(WAV_SAMP_U8, tmp);
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_s32_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_s32");
     round_trip(WAV_SAMP_S32, tmp);
 
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_noauxi_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_noauxi");
     no_auxi_file(tmp);
 
     /* Self-describing filename round trip. */
@@ -292,16 +282,10 @@ int main(void)
                                                  NULL, 0u) != 0);
     }
 
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_reject_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_reject");
     test_reject_paths(tmp);
-    snprintf(tmp, sizeof(tmp), "/tmp/test_wav_chunks_%d.wav", (int)getpid());
+    test_tmp_path(tmp, sizeof(tmp), "test_wav_chunks");
     test_chunk_skipping(tmp);
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_wav_io: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_wav_io: ok\n");
-    return 0;
+    return test_finish("test_wav_io");
 }

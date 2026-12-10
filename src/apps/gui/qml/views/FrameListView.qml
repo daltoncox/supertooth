@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
+import Supertooth
+
 Item {
     id: root
 
@@ -15,22 +17,8 @@ Item {
     readonly property int minColWidth: 20
     readonly property int handleHit: 6
 
-    function colWidth(i) {
-        if (i === columns.count - 1) {
-            var s = 0
-            for (var k = 0; k < columns.count - 1; k++)
-                s += columns.get(k).width
-            return Math.max(minColWidth, tableWidth - s)
-        }
-        return columns.get(i).width
-    }
-
-    function colX(i) {
-        var x = 0
-        for (var k = 0; k < i; k++)
-            x += colWidth(k)
-        return x
-    }
+    function colWidth(i) { return headerRow.colWidth(i) }
+    function colX(i) { return headerRow.colX(i) }
 
     function loadDetail(no) {
         if (!frameModel || no < 0) {
@@ -151,108 +139,14 @@ Item {
                 anchors.fill: parent
                 spacing: 0
 
-                Rectangle {
+                ResizableHeader {
                     id: headerRow
                     Layout.fillWidth: true
                     Layout.preferredHeight: 24
-                    color: "#2d2d2d"
-                    clip: true
-
-                    property int resizeIndex: -1
-                    property real startX: 0
-                    property var startWidths: []
-
-                    function boundaryX(i) {
-                        var x = 0
-                        for (var k = 0; k <= i; k++)
-                            x += colWidth(k)
-                        return x
-                    }
-
-                    function beginResize(mx) {
-                        var best = -1, bestDist = handleHit
-                        for (var i = 0; i < columns.count - 1; i++) {
-                            var d = Math.abs(mx - boundaryX(i))
-                            if (d < bestDist) { bestDist = d; best = i }
-                        }
-                        if (best >= 0) {
-                            resizeIndex = best
-                            startX = mx
-                            var w0 = columns.get(best).width
-                            var w1 = best < columns.count - 2 ? columns.get(best + 1).width : 0
-                            startWidths = [w0, w1]
-                        }
-                    }
-
-                    function applyResize(mx) {
-                        if (resizeIndex < 0) return
-                        var dx = mx - startX
-                        var w0 = startWidths[0]
-                        var newW = w0 + dx
-                        if (newW < minColWidth) { newW = minColWidth; dx = minColWidth - w0 }
-                        if (resizeIndex < columns.count - 2) {
-                            var w1 = startWidths[1]
-                            var newW1 = w1 - dx
-                            if (newW1 < minColWidth) { newW1 = minColWidth; dx = w1 - minColWidth; newW = w0 + dx }
-                            columns.setProperty(resizeIndex, "width", newW)
-                            columns.setProperty(resizeIndex + 1, "width", newW1)
-                        } else {
-                            if (newW > tableWidth - minColWidth) newW = tableWidth - minColWidth
-                            columns.setProperty(resizeIndex, "width", newW)
-                        }
-                    }
-
-                    Repeater {
-                        model: columns
-                        Rectangle {
-                            x: colX(index)
-                            width: colWidth(index)
-                            height: headerRow.height
-                            color: "transparent"
-                            Label {
-                                anchors.fill: parent
-                                text: model.title
-                                color: "#cccccc"
-                                horizontalAlignment: model.hAlign
-                                verticalAlignment: Text.AlignVCenter
-                                font.bold: true
-                                leftPadding: 8
-                                rightPadding: 8
-                                elide: Text.ElideRight
-                                clip: true
-                            }
-                            Rectangle {
-                                visible: index < columns.count - 1
-                                anchors.right: parent.right
-                                anchors.top: parent.top
-                                anchors.bottom: parent.bottom
-                                width: 1
-                                color: "#000000"
-                            }
-                        }
-                    }
-
-                    MouseArea {
-                        id: headerMA
-                        anchors.fill: parent
-                        hoverEnabled: true
-                        cursorShape: headerRow.resizeIndex >= 0 ? Qt.SplitHCursor : (nearBoundary(mouseX) ? Qt.SplitHCursor : Qt.ArrowCursor)
-
-                        function nearBoundary(mx) {
-                            for (var i = 0; i < columns.count - 1; i++)
-                                if (Math.abs(mx - headerRow.boundaryX(i)) < handleHit) return true
-                            return false
-                        }
-
-                        onPressed: function (mouse) {
-                            headerRow.beginResize(mouse.x)
-                        }
-                        onPositionChanged: function (mouse) {
-                            if (headerRow.resizeIndex >= 0)
-                                headerRow.applyResize(mouse.x)
-                        }
-                        onReleased: headerRow.resizeIndex = -1
-                    }
+                    columnModel: columns
+                    tableWidth: root.tableWidth
+                    minColWidth: root.minColWidth
+                    handleHit: root.handleHit
                 }
 
                 Rectangle {

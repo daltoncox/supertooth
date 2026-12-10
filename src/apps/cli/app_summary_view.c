@@ -23,6 +23,7 @@
 #include "ble_display.h"
 #include "bredr_bitstream_decoder.h"
 #include "bredr_codec.h"
+#include "bredr_display.h"
 
 /* Fixed column widths (data width, excluding the separating space). */
 #define SUM_NO_W    6u
@@ -34,6 +35,10 @@
 #define SUM_SRC_W   17u
 #define SUM_DST_W   17u
 #define SUM_TYPE_W  14u
+#define SUM_CLK_W   10u
+
+/* Clock column enabled (set once by the header, before any row). */
+static bool s_clock_column;
 
 static void fmt_time(const rx_metadata_t *meta, char *out, size_t n)
 {
@@ -110,20 +115,29 @@ static void print_row(unsigned long no,
                       const char *time_s, const char *rssi_s,
                       const char *proto, unsigned int ch,
                       const char *addr, const char *src,
-                      const char *dst, const char *type)
+                      const char *dst, const char *type, const char *clk)
 {
     /* Precision caps (%.Ns) truncate over-long fields so each packet stays
      * on exactly one line. */
-    printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s\n",
-           no, time_s, rssi_s, proto, ch, addr, src, dst, type);
+    if (s_clock_column)
+        printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s %-10.10s\n",
+               no, time_s, rssi_s, proto, ch, addr, src, dst, type, clk ? clk : "--");
+    else
+        printf("%-6lu %-12.12s %-6.6s %-8.8s %-3u %-20.20s %-17.17s %-17.17s %-14.14s\n",
+               no, time_s, rssi_s, proto, ch, addr, src, dst, type);
 }
 
-void app_summary_view_print_header(void)
+void app_summary_view_print_header(bool clock_column)
 {
-    printf("%-6s %-12s %-6s %-8s %-3s %-20s %-17s %-17s %-14s\n",
+    s_clock_column = clock_column;
+    printf("%-6s %-12s %-6s %-8s %-3s %-20s %-17s %-17s %-14s",
            "No.", "Time", "RSSI", "Protocol", "Ch",
            "Address", "Source", "Destination", "Type");
-    printf("------ ------------ ------ -------- --- -------------------- ----------------- ----------------- --------------\n");
+    if (clock_column)
+        printf(" %-10s", "Clock");
+    printf("\n");
+    printf("------ ------------ ------ -------- --- -------------------- ----------------- ----------------- --------------%s\n",
+           clock_column ? " ----------" : "");
 }
 
 void app_summary_view_print_ble_decode_fail(unsigned long packet_no,
@@ -137,7 +151,7 @@ void app_summary_view_print_ble_decode_fail(unsigned long packet_no,
     snprintf(addr, sizeof(addr), "0x%08" PRIX32, event->frame.access_address);
 
     print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-              addr, "--", "--", "DECODE_FAIL");
+              addr, "--", "--", "DECODE_FAIL", NULL);
 }
 
 void app_summary_view_print_ble(unsigned long packet_no,
@@ -161,7 +175,7 @@ void app_summary_view_print_ble(unsigned long packet_no,
     if (!pkt.is_adv_pdu)
     {
         print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-                  addr, "--", "--", "LL_DATA");
+                  addr, "--", "--", "LL_DATA", NULL);
         return;
     }
 
@@ -170,7 +184,7 @@ void app_summary_view_print_ble(unsigned long packet_no,
     ble_src_dst(&pkt.pdu.adv, src, sizeof(src), dst, sizeof(dst));
 
     print_row(packet_no, time_s, rssi_s, "LE", m->channel_index,
-              addr, src, dst, type);
+              addr, src, dst, type, NULL);
 }
 
 void app_summary_view_print_bredr(unsigned long packet_no,
@@ -181,63 +195,32 @@ void app_summary_view_print_bredr(unsigned long packet_no,
     const rx_metadata_t *m = &event->meta;
     char time_s[32], rssi_s[16], addr[32];
     char src[32], dst[32], type[32];
-    uint32_t lap = frame->lap & 0xFFFFFFu;
+    uint32_t lap = frame->lap & BREDR_LAP_MASK;
 
     fmt_time(m, time_s, sizeof(time_s));
     fmt_rssi(m->rssi_dbr, rssi_s, sizeof(rssi_s));
 
-    if (connection && connection->uap_valid)
-        snprintf(addr, sizeof(addr), "0x%02X%06" PRIX32, connection->uap, lap);
-    else
-        snprintf(addr, sizeof(addr), "0x??%06" PRIX32, lap);
+    bredr_format_bdaddr(addr, sizeof(addr), lap,
+                        connection ? connection->uap : 0u,
+                        connection && connection->uap_valid);
 
     snprintf(src, sizeof(src), "--");
     snprintf(dst, sizeof(dst), "--");
     snprintf(type, sizeof(type), "--");
 
-    /* Attempt a header decode when UAP + CLK context is available (mirrors
-     * backend_api.c bredr_packet_trampoline). */
-    uint8_t uap = 0u, clk1_6 = 0u;
-    int have_ctx = 0;
-    if (connection && connection->uap_valid)
-        uap = connection->uap;
-    if (connection && connection->clk_known && m->radio_sample_rate_hz != 0u)
-        clk1_6 = connection->central_clk_1_6;
-    have_ctx = (connection && connection->uap_valid && connection->clk_known &&
-                m->radio_sample_rate_hz != 0u);
-
     bredr_packet_t pkt;
-    memset(&pkt, 0, sizeof(pkt));
-    int decode_ok = 0;
-    if (have_ctx)
-        decode_ok = bredr_decode_frame(frame, uap, clk1_6, &pkt);
-
-    if (decode_ok > 0)
+    if (bredr_decode_with_connection(frame, connection, m, &pkt) == 0)
     {
-        snprintf(type, sizeof(type), "%s",
-                 bredr_packet_type_name(pkt.header.type));
-        unsigned int lt_addr = pkt.header.lt_addr & 0x07u;
-        char peer[32];
-        if (lt_addr == 0u)
-            snprintf(peer, sizeof(peer), "Broadcast");
-        else
-            snprintf(peer, sizeof(peer), "LT_ADDR %u", lt_addr);
-
-        if ((clk1_6 & 0x1u) == 0u)
-        {
-            snprintf(src, sizeof(src), "Central");
-            snprintf(dst, sizeof(dst), "%s", peer);
-        }
-        else
-        {
-            snprintf(src, sizeof(src), "%s", peer);
-            snprintf(dst, sizeof(dst), "Central");
-        }
+        snprintf(type, sizeof(type), "%s", bredr_packet_type_name(pkt.header.type));
+        bredr_format_direction(&pkt.header, connection->central_clk_1_6,
+                               src, sizeof(src), dst, sizeof(dst));
     }
-
-    if (lap == 0x9E8B33u || lap == 0x9E8B00u)
+    char clk[16] = "--";
+    if (bredr_lap_is_inquiry(lap))
         snprintf(type, sizeof(type), "INQUIRY");
+    else if (connection)
+        bredr_format_clock(connection, clk, sizeof(clk));
 
     print_row(packet_no, time_s, rssi_s, "BR/EDR", m->channel_index,
-              addr, src, dst, type);
+              addr, src, dst, type, clk);
 }

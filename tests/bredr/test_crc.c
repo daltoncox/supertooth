@@ -19,18 +19,7 @@
 #include <string.h>
 
 #include "bredr_codec.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                                              \
-    do                                                                                                \
-    {                                                                                                 \
-        if (!(cond))                                                                                  \
-        {                                                                                             \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);                  \
-            g_failures++;                                                                             \
-        }                                                                                             \
-    } while (0)
+#include "test_assert.h"
 
 int main(void)
 {
@@ -57,12 +46,5 @@ int main(void)
     uint16_t crc_other_uap = bredr_payload_crc(data, sizeof(data) * 8u, 0x00u);
     TEST_ASSERT(crc_other_uap != expected_crc);
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_crc: %d assertion(s) failed\n", g_failures);
-        return 1;
-    }
-
-    puts("test_crc: BT spec payload CRC (UAP=0x47) matches 0x6DD2");
-    return 0;
+    return test_finish("test_crc");
 }

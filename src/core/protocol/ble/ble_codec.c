@@ -5,10 +5,12 @@
 
 #include "ble_codec.h"
 
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "bt_assigned_numbers.h"
+#include "bt_bits.h"
 
 static void ble_copy_address(ble_address_t *out,
                              const uint8_t *src,
@@ -101,10 +103,10 @@ static void ble_decode_data_pdu(ble_data_pdu_t *out,
                                 unsigned int payload_len)
 {
     uint8_t b0 = dewhitened[0];
-    out->llid = b0 & 0x03u;
-    out->nesn = (uint8_t)((b0 >> 2u) & 0x01u);
-    out->sn = (uint8_t)((b0 >> 3u) & 0x01u);
-    out->md = (uint8_t)((b0 >> 4u) & 0x01u);
+    out->llid = b0 & BLE_DATA_HDR_LLID_MASK;
+    out->nesn = (b0 & BLE_DATA_HDR_NESN) ? 1u : 0u;
+    out->sn = (b0 & BLE_DATA_HDR_SN) ? 1u : 0u;
+    out->md = (b0 & BLE_DATA_HDR_MD) ? 1u : 0u;
 
     if (payload_len > sizeof(out->payload))
         payload_len = sizeof(out->payload);
@@ -130,17 +132,9 @@ void ble_dewhiten(uint8_t *data, unsigned int length_bytes, uint8_t channel_inde
     }
 }
 
-uint8_t ble_bit_reverse_byte(uint8_t b)
-{
-    b = (uint8_t)(((b & 0xF0u) >> 4u) | ((b & 0x0Fu) << 4u));
-    b = (uint8_t)(((b & 0xCCu) >> 2u) | ((b & 0x33u) << 2u));
-    b = (uint8_t)(((b & 0xAAu) >> 1u) | ((b & 0x55u) << 1u));
-    return b;
-}
-
 uint32_t ble_crc_calc(const uint8_t *data, unsigned int len, uint32_t init)
 {
-    uint32_t crc = init & 0xFFFFFFu;
+    uint32_t crc = init & BLE_CRC_MASK;
 
     for (unsigned int i = 0; i < len; i++)
     {
@@ -148,9 +142,9 @@ uint32_t ble_crc_calc(const uint8_t *data, unsigned int len, uint32_t init)
         {
             uint8_t d = (uint8_t)((data[i] >> bit) & 1u);
             uint8_t fb = (uint8_t)(((crc >> 23u) ^ d) & 1u);
-            crc = (crc << 1u) & 0xFFFFFFu;
+            crc = (crc << 1u) & BLE_CRC_MASK;
             if (fb)
-                crc ^= 0x65Bu;
+                crc ^= BLE_CRC_POLY;
         }
     }
 
@@ -165,11 +159,11 @@ unsigned int ble_payload_length_from_header(const uint8_t header[2])
     return payload_len;
 }
 
-uint32_t ble_extract_crc(const uint8_t *crc_bytes)
+uint32_t ble_extract_crc(const uint8_t crc_bytes[3])
 {
-    return ((uint32_t)ble_bit_reverse_byte(crc_bytes[0]) << 16u) |
-           ((uint32_t)ble_bit_reverse_byte(crc_bytes[1]) << 8u) |
-           (uint32_t)ble_bit_reverse_byte(crc_bytes[2]);
+    return ((uint32_t)bt_reverse8(crc_bytes[0]) << 16u) |
+           ((uint32_t)bt_reverse8(crc_bytes[1]) << 8u) |
+           (uint32_t)bt_reverse8(crc_bytes[2]);
 }
 
 /* ---------------------------------------------------------------------------
@@ -183,7 +177,7 @@ uint32_t ble_extract_crc(const uint8_t *crc_bytes)
  * ---------------------------------------------------------------------------*/
 
 static uint32_t s_t16_inv_rows[24];
-static int s_t16_ready = 0;
+static pthread_once_t s_t16_once = PTHREAD_ONCE_INIT;
 
 static uint8_t ble_parity32(uint32_t v)
 {
@@ -194,11 +188,8 @@ static uint8_t ble_parity32(uint32_t v)
     return (uint8_t)((0x6996u >> v) & 1u);
 }
 
-void ble_crc_tables_init(void)
+static void ble_crc_tables_build(void)
 {
-    if (s_t16_ready)
-        return;
-
     static const uint8_t zero2[2] = {0u, 0u};
     uint32_t left[24];   /* rows of T (bit k of row r: coeff of init bit k
                             in crc bit r) */
@@ -223,7 +214,7 @@ void ble_crc_tables_init(void)
         while (pivot < 24u && !((left[pivot] >> col) & 1u))
             pivot++;
         if (pivot >= 24u)
-            return;   /* singular (cannot happen for this LFSR) */
+            return;   /* singular: cannot happen for this LFSR */
         if (pivot != col)
         {
             uint32_t tmp;
@@ -241,22 +232,20 @@ void ble_crc_tables_init(void)
     }
 
     memcpy(s_t16_inv_rows, right, sizeof(s_t16_inv_rows));
-    s_t16_ready = 1;
 }
 
 uint32_t ble_crc_reverse_init_len2(const uint8_t header[2], uint32_t rx_crc)
 {
-    if (!s_t16_ready)
-        ble_crc_tables_init();
-    if (!s_t16_ready || !header)
+    if (!header)
         return 0u;
+    pthread_once(&s_t16_once, ble_crc_tables_build);
 
-    uint32_t y = (rx_crc ^ ble_crc_calc(header, 2u, 0u)) & 0xFFFFFFu;
+    uint32_t y = (rx_crc ^ ble_crc_calc(header, 2u, 0u)) & BLE_CRC_MASK;
     uint32_t init = 0u;
     for (unsigned int r = 0; r < 24u; r++)
         if (ble_parity32(s_t16_inv_rows[r] & y))
             init |= 1u << r;
-    return init & 0xFFFFFFu;
+    return init;
 }
 
 int ble_connect_ind_parse(const uint8_t ll_data[BLE_CONNECT_IND_DATA_MAX_BYTES],
@@ -266,21 +255,13 @@ int ble_connect_ind_parse(const uint8_t ll_data[BLE_CONNECT_IND_DATA_MAX_BYTES],
         return -1;
 
     memset(out, 0, sizeof(*out));
-    out->access_address =
-        (uint32_t)ll_data[0] | ((uint32_t)ll_data[1] << 8u) |
-        ((uint32_t)ll_data[2] << 16u) | ((uint32_t)ll_data[3] << 24u);
-    out->crc_init =
-        ((uint32_t)ll_data[4] | ((uint32_t)ll_data[5] << 8u) |
-         ((uint32_t)ll_data[6] << 16u)) & 0xFFFFFFu;
+    out->access_address = bt_le32(&ll_data[0]);
+    out->crc_init = bt_le24(&ll_data[4]);
     out->window_size = ll_data[7];
-    out->window_offset = (uint16_t)((uint16_t)ll_data[8] |
-                                    ((uint16_t)ll_data[9] << 8u));
-    out->interval = (uint16_t)((uint16_t)ll_data[10] |
-                               ((uint16_t)ll_data[11] << 8u));
-    out->latency = (uint16_t)((uint16_t)ll_data[12] |
-                              ((uint16_t)ll_data[13] << 8u));
-    out->timeout = (uint16_t)((uint16_t)ll_data[14] |
-                              ((uint16_t)ll_data[15] << 8u));
+    out->window_offset = bt_le16(&ll_data[8]);
+    out->interval = bt_le16(&ll_data[10]);
+    out->latency = bt_le16(&ll_data[12]);
+    out->timeout = bt_le16(&ll_data[14]);
     memcpy(out->channel_map, &ll_data[16], sizeof(out->channel_map));
     out->hop_increment = ll_data[21] & 0x1Fu;
     out->sleep_clock_accuracy = (uint8_t)((ll_data[21] >> 5u) & 0x07u);
@@ -313,8 +294,8 @@ int ble_decode_frame(const ble_frame_t *frame,
 
     if (frame->kind == BLE_FRAME_DATA)
     {
-        /* Data frames are CRC-gated by the framer: trust the stamp and the
-         * confirmed per-connection CRCInit it used. */
+        /* Data frames are CRC-gated by the registry: trust its stamp and
+         * the confirmed per-connection CRCInit it recorded. */
         out->is_adv_pdu = 0u;
         out->crc_init = frame->crc_init;
         out->crc_ok = frame->crc_ok;
@@ -324,16 +305,16 @@ int ble_decode_frame(const ble_frame_t *frame,
 
     out->is_adv_pdu = 1u;
     out->crc_init = BLE_CRC_INIT_ADV;
-    out->pdu.adv.pdu_type = dewhitened[0] & 0x0Fu;
+    out->pdu.adv.pdu_type = dewhitened[0] & BLE_ADV_HDR_TYPE_MASK;
     out->pdu.adv.tx_addr_kind =
-        (dewhitened[0] & 0x40u) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+        (dewhitened[0] & BLE_ADV_HDR_TXADD) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
     out->pdu.adv.rx_addr_kind =
-        (dewhitened[0] & 0x80u) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
+        (dewhitened[0] & BLE_ADV_HDR_RXADD) ? BLE_ADDR_RANDOM : BLE_ADDR_PUBLIC;
     out->pdu.adv.payload_len = (uint8_t)payload_len;
 
     uint32_t computed_crc =
         ble_crc_calc(dewhitened, 2u + payload_len, BLE_CRC_INIT_ADV);
-    out->crc_ok = (computed_crc == (out->crc & 0xFFFFFFu)) ? 1u : 0u;
+    out->crc_ok = (computed_crc == (out->crc & BLE_CRC_MASK)) ? 1u : 0u;
 
     const uint8_t *payload = &dewhitened[2];
     switch (out->pdu.adv.pdu_type)
@@ -382,39 +363,51 @@ int ble_verify_crc(const ble_packet_t *pkt)
     return pkt ? (pkt->crc_ok ? 1 : 0) : 0;
 }
 
-uint8_t ble_rf_to_le_channel(unsigned int rf_channel_index)
-{
-    if (rf_channel_index == 0u)   return 37u;
-    if (rf_channel_index == 12u)  return 38u;
-    if (rf_channel_index >= 39u)  return 39u;
-    if (rf_channel_index < 12u)   return (uint8_t)(rf_channel_index - 1u);
-    return (uint8_t)(rf_channel_index - 2u);
-}
-
 /* ---------------------------------------------------------------------------
  * Advertising PDU access helpers
  * ---------------------------------------------------------------------------*/
 
-void ble_addr_bytes_to_u64(const uint8_t a[BLE_ADDR_LEN], uint64_t *out)
+uint64_t ble_addr_to_u64(const uint8_t a[BLE_ADDR_LEN])
 {
     uint64_t v = 0;
-    for (int i = 0; i < (int)BLE_ADDR_LEN; i++)
-        v |= (uint64_t)a[i] << (8 * i);
-    *out = v;
+    for (unsigned int i = 0; i < BLE_ADDR_LEN; i++)
+        v |= (uint64_t)a[i] << (8u * i);
+    return v;
 }
 
-const uint8_t *ble_adv_addr_bytes(const ble_adv_pdu_t *adv)
+void ble_format_addr(char out[BLE_ADDR_STR_LEN], const uint8_t addr[BLE_ADDR_LEN])
+{
+    snprintf(out, BLE_ADDR_STR_LEN, "%02X:%02X:%02X:%02X:%02X:%02X",
+             addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+}
+
+const char *ble_addr_subtype_name(const ble_address_t *addr)
+{
+    if (!addr)
+        return "";
+    if (addr->kind == BLE_ADDR_PUBLIC)
+        return "PUBLIC";
+    switch ((addr->addr[5] >> 6) & 0x03u)
+    {
+    case 0x03u: return "STATIC";
+    case 0x02u: return "RESERVED";
+    case 0x01u: return "RESOLVABLE";
+    default:    return "NONRESOLVABLE";
+    }
+}
+
+const ble_address_t *ble_advertiser_addr(const ble_adv_pdu_t *adv)
 {
     if (!adv)
         return NULL;
     switch (adv->pdu_type) {
-        case BLE_PDU_ADV_IND:         return adv->payload.adv_ind.adv_addr.addr;
-        case BLE_PDU_ADV_NONCONN_IND: return adv->payload.adv_nonconn_ind.adv_addr.addr;
-        case BLE_PDU_ADV_SCAN_IND:    return adv->payload.adv_scan_ind.adv_addr.addr;
-        case BLE_PDU_SCAN_RSP:        return adv->payload.scan_rsp.adv_addr.addr;
-        case BLE_PDU_ADV_DIRECT_IND:  return adv->payload.adv_direct_ind.adv_addr.addr;
-        case BLE_PDU_SCAN_REQ:        return adv->payload.scan_req.adv_addr.addr;
-        case BLE_PDU_CONNECT_IND:     return adv->payload.connect_ind.adv_addr.addr;
+        case BLE_PDU_ADV_IND:         return &adv->payload.adv_ind.adv_addr;
+        case BLE_PDU_ADV_NONCONN_IND: return &adv->payload.adv_nonconn_ind.adv_addr;
+        case BLE_PDU_ADV_SCAN_IND:    return &adv->payload.adv_scan_ind.adv_addr;
+        case BLE_PDU_SCAN_RSP:        return &adv->payload.scan_rsp.adv_addr;
+        case BLE_PDU_ADV_DIRECT_IND:  return &adv->payload.adv_direct_ind.adv_addr;
+        case BLE_PDU_SCAN_REQ:        return &adv->payload.scan_req.adv_addr;
+        case BLE_PDU_CONNECT_IND:     return &adv->payload.connect_ind.adv_addr;
         default:                      return NULL;
     }
 }
@@ -432,35 +425,62 @@ const uint8_t *ble_adv_data_bytes(const ble_adv_pdu_t *adv, unsigned int *len_ou
     }
 }
 
+bool ble_ad_next(const uint8_t *data, unsigned int len, unsigned int *pos,
+                 ble_ad_struct_t *out)
+{
+    if (!data || !pos || !out || *pos + 1u >= len)
+        return false;
+    unsigned int ad_len = data[*pos];
+    if (ad_len == 0u || *pos + 1u + ad_len > len)
+        return false;
+    out->type = data[*pos + 1u];
+    out->data = &data[*pos + 2u];
+    out->len = ad_len - 1u;
+    *pos += 1u + ad_len;
+    return true;
+}
+
+unsigned int ble_ad_uuid_list_width(uint8_t type)
+{
+    switch (type)
+    {
+    case BLE_AD_UUID16_INCOMPLETE:
+    case BLE_AD_UUID16_COMPLETE:
+    case BLE_AD_SOLICIT_UUID16:
+        return 2u;
+    case BLE_AD_UUID32_INCOMPLETE:
+    case BLE_AD_UUID32_COMPLETE:
+    case BLE_AD_SOLICIT_UUID32:
+        return 4u;
+    case BLE_AD_UUID128_INCOMPLETE:
+    case BLE_AD_UUID128_COMPLETE:
+    case BLE_AD_SOLICIT_UUID128:
+        return 16u;
+    default:
+        return 0u;
+    }
+}
+
 void ble_adv_parse_name_manuf(const uint8_t *data, unsigned int len,
                               char *name_out, size_t name_cap,
                               char *manuf_out, size_t manuf_cap)
 {
     if (name_cap)  name_out[0] = '\0';
     if (manuf_cap) manuf_out[0] = '\0';
-    if (!data || len == 0) return;
 
-    unsigned int i = 0;
-    while (i + 1 < len) {
-        uint8_t ad_len = data[i];
-        if (ad_len == 0) break;
-        if (i + 1 + ad_len > len) break;
-        uint8_t type = data[i + 1];
-        const uint8_t *ad = data + i + 2;
-        uint8_t ad_dlen = (uint8_t)(ad_len - 1);
-        if (type == 0x08 || type == 0x09) {
-            size_t n = ad_dlen < name_cap - 1 ? ad_dlen : name_cap - 1;
-            memcpy(name_out, ad, n);
+    unsigned int pos = 0u;
+    ble_ad_struct_t ad;
+    while (ble_ad_next(data, len, &pos, &ad)) {
+        if ((ad.type == BLE_AD_NAME_SHORT || ad.type == BLE_AD_NAME_COMPLETE) &&
+            name_cap) {
+            size_t n = ad.len < name_cap - 1 ? ad.len : name_cap - 1;
+            memcpy(name_out, ad.data, n);
             name_out[n] = '\0';
-        } else if (type == 0xFF && ad_dlen >= 2) {
-            uint16_t cid = (uint16_t)ad[0] | ((uint16_t)ad[1] << 8);
-            const char *mn = bt_assigned_company_name(cid);
-            if (mn) {
-                strncpy(manuf_out, mn, manuf_cap - 1);
-                manuf_out[manuf_cap - 1] = '\0';
-            }
+        } else if (ad.type == BLE_AD_MANUFACTURER && ad.len >= 2 && manuf_cap) {
+            const char *mn = bt_assigned_company_name(bt_le16(ad.data));
+            if (mn)
+                snprintf(manuf_out, manuf_cap, "%s", mn);
         }
-        i += 1u + ad_len;
     }
 }
 
@@ -480,7 +500,7 @@ static int ble_uuid128_base_alias(const uint8_t u[16], uint16_t *alias_out)
         u[14] != 0x00 || u[15] != 0x00)
         return 0;
     if (alias_out)
-        *alias_out = (uint16_t)u[12] | ((uint16_t)u[13] << 8u);
+        *alias_out = bt_le16(&u[12]);
     return 1;
 }
 
@@ -517,139 +537,119 @@ static void ble_info_add_uuid128(ble_adv_info_t *out, const uint8_t u[16])
         memcpy(out->uuid128[out->uuid128_count++], u, 16);
 }
 
+/* Add every UUID of a @p width-byte UUID list. */
+static void ble_info_add_uuid_list(ble_adv_info_t *out, const ble_ad_struct_t *ad,
+                                   unsigned int width)
+{
+    for (unsigned int k = 0; k + width <= ad->len; k += width)
+    {
+        if (width == 2u)
+            ble_info_add_uuid16(out, bt_le16(ad->data + k));
+        else if (width == 4u)
+            ble_info_add_uuid32(out, bt_le32(ad->data + k));
+        else
+            ble_info_add_uuid128(out, ad->data + k);
+    }
+}
+
 void ble_adv_parse_info(const uint8_t *data, unsigned int len,
                         ble_adv_info_t *out)
 {
     if (!out)
         return;
     memset(out, 0, sizeof(*out));
-    if (!data || len == 0)
-        return;
 
-    unsigned int i = 0;
-    while (i + 1 < len) {
-        uint8_t ad_len = data[i];
-        if (ad_len == 0)
-            break;
-        if (i + 1 + ad_len > len)
-            break;
-        uint8_t type = data[i + 1];
-        const uint8_t *ad = data + i + 2;
-        unsigned int ad_dlen = (unsigned int)ad_len - 1u;
-        switch (type) {
-        case 0x01: /* Flags */
-            if (ad_dlen >= 1) {
-                out->flags = ad[0];
+    unsigned int pos = 0u;
+    ble_ad_struct_t ad;
+    while (ble_ad_next(data, len, &pos, &ad)) {
+        const uint8_t *d = ad.data;
+        unsigned int width = ble_ad_uuid_list_width(ad.type);
+        if (width) {
+            switch (ad.type) {
+            case BLE_AD_UUID16_INCOMPLETE:
+            case BLE_AD_UUID32_INCOMPLETE:
+            case BLE_AD_UUID128_INCOMPLETE:
+                out->has_incomplete_list = 1;
+                break;
+            case BLE_AD_UUID16_COMPLETE:
+            case BLE_AD_UUID32_COMPLETE:
+            case BLE_AD_UUID128_COMPLETE:
+                out->has_complete_list = 1;
+                break;
+            default:
+                out->has_solicitation = 1;
+                break;
+            }
+            ble_info_add_uuid_list(out, &ad, width);
+            continue;
+        }
+        switch (ad.type) {
+        case BLE_AD_FLAGS:
+            if (ad.len >= 1) {
+                out->flags = d[0];
                 out->has_flags = 1;
             }
             break;
-        case 0x02: /* Incomplete 16-bit UUIDs */
-            out->has_incomplete_list = 1;
-            for (unsigned int k = 0; k + 1 < ad_dlen; k += 2)
-                ble_info_add_uuid16(out, (uint16_t)ad[k] | ((uint16_t)ad[k + 1] << 8u));
-            break;
-        case 0x03: /* Complete 16-bit UUIDs */
-            out->has_complete_list = 1;
-            for (unsigned int k = 0; k + 1 < ad_dlen; k += 2)
-                ble_info_add_uuid16(out, (uint16_t)ad[k] | ((uint16_t)ad[k + 1] << 8u));
-            break;
-        case 0x04:
-        case 0x05:
-            if (type == 0x04) out->has_incomplete_list = 1;
-            else out->has_complete_list = 1;
-            for (unsigned int k = 0; k + 3 < ad_dlen; k += 4) {
-                uint32_t u = (uint32_t)ad[k] | ((uint32_t)ad[k + 1] << 8u) |
-                             ((uint32_t)ad[k + 2] << 16u) | ((uint32_t)ad[k + 3] << 24u);
-                ble_info_add_uuid32(out, u);
-            }
-            break;
-        case 0x06:
-        case 0x07:
-            if (type == 0x06) out->has_incomplete_list = 1;
-            else out->has_complete_list = 1;
-            for (unsigned int k = 0; k + 15 < ad_dlen; k += 16)
-                ble_info_add_uuid128(out, ad + k);
-            break;
-        case 0x0A: /* Tx Power */
-            if (ad_dlen >= 1) {
-                out->tx_power = (int8_t)ad[0];
+        case BLE_AD_TX_POWER:
+            if (ad.len >= 1) {
+                out->tx_power = (int8_t)d[0];
                 out->has_tx_power = 1;
             }
             break;
-        case 0x0D: /* Class of Device */
-            if (ad_dlen >= 3) {
-                out->cod = (uint32_t)ad[0] | ((uint32_t)ad[1] << 8u) |
-                           ((uint32_t)ad[2] << 16u);
+        case BLE_AD_CLASS_OF_DEVICE:
+            if (ad.len >= 3) {
+                out->cod = bt_le24(d);
                 out->has_cod = 1;
             }
             break;
-        case 0x12: /* Peripheral Connection Interval Range */
-            if (ad_dlen >= 4) {
-                out->conn_interval_min = (uint16_t)ad[0] | ((uint16_t)ad[1] << 8u);
-                out->conn_interval_max = (uint16_t)ad[2] | ((uint16_t)ad[3] << 8u);
+        case BLE_AD_CONN_INTERVAL:
+            if (ad.len >= 4) {
+                out->conn_interval_min = bt_le16(d);
+                out->conn_interval_max = bt_le16(d + 2);
                 out->has_conn_interval = 1;
             }
             break;
-        case 0x14: /* 16-bit Solicitation */
-            out->has_solicitation = 1;
-            for (unsigned int k = 0; k + 1 < ad_dlen; k += 2)
-                ble_info_add_uuid16(out, (uint16_t)ad[k] | ((uint16_t)ad[k + 1] << 8u));
-            break;
-        case 0x1F: /* 32-bit Solicitation */
-            out->has_solicitation = 1;
-            for (unsigned int k = 0; k + 3 < ad_dlen; k += 4) {
-                uint32_t u = (uint32_t)ad[k] | ((uint32_t)ad[k + 1] << 8u) |
-                             ((uint32_t)ad[k + 2] << 16u) | ((uint32_t)ad[k + 3] << 24u);
-                ble_info_add_uuid32(out, u);
-            }
-            break;
-        case 0x15: /* 128-bit Solicitation */
-            out->has_solicitation = 1;
-            for (unsigned int k = 0; k + 15 < ad_dlen; k += 16)
-                ble_info_add_uuid128(out, ad + k);
-            break;
-        case 0x16: /* Service Data 16-bit */
-            if (ad_dlen >= 2) {
+        case BLE_AD_SERVICE_DATA16:
+            if (ad.len >= 2) {
                 out->has_service_data = 1;
-                ble_info_add_uuid16(out, (uint16_t)ad[0] | ((uint16_t)ad[1] << 8u));
+                ble_info_add_uuid16(out, bt_le16(d));
             }
             break;
-        case 0x20: /* Service Data 32-bit */
-            if (ad_dlen >= 4) {
+        case BLE_AD_SERVICE_DATA32:
+            if (ad.len >= 4) {
                 out->has_service_data = 1;
-                ble_info_add_uuid32(out, (uint32_t)ad[0] | ((uint32_t)ad[1] << 8u) |
-                                          ((uint32_t)ad[2] << 16u) | ((uint32_t)ad[3] << 24u));
+                ble_info_add_uuid32(out, bt_le32(d));
             }
             break;
-        case 0x21: /* Service Data 128-bit */
-            if (ad_dlen >= 16) {
+        case BLE_AD_SERVICE_DATA128:
+            if (ad.len >= 16) {
                 out->has_service_data = 1;
-                ble_info_add_uuid128(out, ad);
+                ble_info_add_uuid128(out, d);
             }
             break;
-        case 0x19: /* Appearance */
-            if (ad_dlen >= 2) {
-                out->appearance = (uint16_t)ad[0] | ((uint16_t)ad[1] << 8u);
+        case BLE_AD_APPEARANCE:
+            if (ad.len >= 2) {
+                out->appearance = bt_le16(d);
                 out->has_appearance = 1;
             }
             break;
-        case 0x1A: /* Advertising Interval */
-            if (ad_dlen >= 2) {
-                out->adv_interval = (uint16_t)ad[0] | ((uint16_t)ad[1] << 8u);
+        case BLE_AD_ADV_INTERVAL:
+            if (ad.len >= 2) {
+                out->adv_interval = bt_le16(d);
                 out->has_adv_interval = 1;
             }
             break;
-        case 0x1C: /* LE Role */
-            if (ad_dlen >= 1) {
-                out->le_role = ad[0];
+        case BLE_AD_LE_ROLE:
+            if (ad.len >= 1) {
+                out->le_role = d[0];
                 out->has_le_role = 1;
             }
             break;
-        case 0x24: /* URI */
-            if (ad_dlen > 0) {
-                size_t n = ad_dlen < sizeof(out->uri) - 1 ? ad_dlen : sizeof(out->uri) - 1;
+        case BLE_AD_URI:
+            if (ad.len > 0) {
+                size_t n = ad.len < sizeof(out->uri) - 1 ? ad.len : sizeof(out->uri) - 1;
                 for (size_t k = 0; k < n; k++) {
-                    char c = (char)ad[k];
+                    char c = (char)d[k];
                     out->uri[k] = (c >= 0x20 && c < 0x7f) ? c : '.';
                 }
                 out->uri[n] = '\0';
@@ -658,7 +658,6 @@ void ble_adv_parse_info(const uint8_t *data, unsigned int len,
         default:
             break;
         }
-        i += 1u + ad_len;
     }
 }
 
@@ -715,6 +714,16 @@ void ble_adv_info_merge(ble_adv_info_t *dst, const ble_adv_info_t *src)
     }
 }
 
+/* Append ", item" (or "item" first) to @p out at *pos, truncating at cap. */
+static void list_append(char *out, size_t cap, size_t *pos, const char *item)
+{
+    if (*pos >= cap)
+        return;
+    int w = snprintf(out + *pos, cap - *pos, "%s%s", *pos ? ", " : "", item);
+    if (w > 0)
+        *pos += (size_t)w;
+}
+
 void ble_adv_info_format_services(const ble_adv_info_t *info,
                                   char *out, size_t cap)
 {
@@ -732,49 +741,30 @@ void ble_adv_info_format_services(const ble_adv_info_t *info,
             snprintf(item, sizeof(item), "%s (0x%04X)", nm, u);
         else
             snprintf(item, sizeof(item), "0x%04X", u);
-        int w = snprintf(out + pos, pos < cap ? cap - pos : 0u,
-                         "%s%s", pos ? ", " : "", item);
-        if (w > 0)
-            pos += (size_t)w;
-        if (pos >= cap)
-            break;
+        list_append(out, cap, &pos, item);
     }
     for (unsigned int i = 0; i < info->service32_count; i++) {
-        char item[32];
+        char item[16];
         snprintf(item, sizeof(item), "0x%08X", info->service_uuids32[i]);
-        int w = snprintf(out + pos, pos < cap ? cap - pos : 0u,
-                         "%s%s", pos ? ", " : "", item);
-        if (w > 0)
-            pos += (size_t)w;
-        if (pos >= cap)
-            break;
+        list_append(out, cap, &pos, item);
     }
     if (info->uuid128_total > 0) {
-        char item[64];
+        char item[96];
+        int n;
         if (info->uuid128_total > info->uuid128_count)
-            snprintf(item, sizeof(item), "+%u custom 128-bit",
-                     info->uuid128_total - info->uuid128_count);
+            n = snprintf(item, sizeof(item), "+%u custom 128-bit",
+                         info->uuid128_total - info->uuid128_count);
         else
-            snprintf(item, sizeof(item), "%u custom 128-bit",
-                     info->uuid128_total);
-        /* If we stored the first 128-bit UUIDs, show the first in full. */
-        char first[40] = "";
-        if (info->uuid128_count > 0) {
-            const uint8_t *u = info->uuid128[0];
-            snprintf(first, sizeof(first),
-                     "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                     u[15], u[14], u[13], u[12], u[11], u[10], u[9], u[8],
-                     u[7], u[6], u[5], u[4], u[3], u[2], u[1], u[0]);
+            n = snprintf(item, sizeof(item), "%u custom 128-bit",
+                         info->uuid128_total);
+        /* Show the first stored 128-bit UUID in full. */
+        if (info->uuid128_count > 0 && n > 0 && (size_t)n < sizeof(item)) {
+            char first[BT_UUID128_STR_LEN];
+            bt_format_uuid128(info->uuid128[0], first);
+            snprintf(item + n, sizeof(item) - (size_t)n, " [%s%s]", first,
+                     info->uuid128_total > 1 ? ", ..." : "");
         }
-        int w;
-        if (first[0])
-            w = snprintf(out + pos, pos < cap ? cap - pos : 0u,
-                         "%s%s [%s%s]", pos ? ", " : "", item, first,
-                         info->uuid128_total > 1 ? ", ...]" : "");        else
-            w = snprintf(out + pos, pos < cap ? cap - pos : 0u,
-                         "%s%s", pos ? ", " : "", item);
-        if (w > 0)
-            pos += (size_t)w;
+        list_append(out, cap, &pos, item);
     }
 }
 
@@ -784,21 +774,13 @@ void ble_adv_flags_format(uint8_t flags, char *out, size_t cap)
         return;
     out[0] = '\0';
     size_t pos = 0u;
-#define FLAG_APPEND(bit, label)                                              \
-    do {                                                                     \
-        if ((flags >> (bit)) & 1u) {                                         \
-            int w = snprintf(out + pos, pos < cap ? cap - pos : 0u,          \
-                             "%s%s", pos ? ", " : "", (label));              \
-            if (w > 0)                                                       \
-                pos += (size_t)w;                                            \
-        }                                                                    \
-    } while (0)
-    FLAG_APPEND(0, "LE-LimitedDisc");
-    FLAG_APPEND(1, "LE-GeneralDisc");
-    FLAG_APPEND(2, "BR/EDR-NotSupp");
-    FLAG_APPEND(3, "Simul-LE/BR-Ctrl");
-    FLAG_APPEND(4, "Simul-LE/BR-Host");
-#undef FLAG_APPEND
+    static const char *const names[] = {
+        "LE-LimitedDisc", "LE-GeneralDisc", "BR/EDR-NotSupp",
+        "Simul-LE/BR-Ctrl", "Simul-LE/BR-Host",
+    };
+    for (unsigned int bit = 0; bit < sizeof(names) / sizeof(names[0]); bit++)
+        if ((flags >> bit) & 1u)
+            list_append(out, cap, &pos, names[bit]);
     if (!out[0])
         snprintf(out, cap, "0x%02X", flags);
 }

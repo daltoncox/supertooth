@@ -5,8 +5,8 @@
  * Covers sample_reader_configure_view() validation plus the single stream
  * function sample_reader_next():
  *  - raw mode hands out pool block pointers directly (zero copy);
- *  - view mode gathers blk[bin + k*M] stepping k by stride, bit-exact
- *    against the historical manual loop, flooring ragged tails;
+ *  - view mode reads channel-major blocks: stride 1 returns the channel's
+ *    row in place (zero copy), stride > 1 gathers every stride-th frame;
  *  - held blocks auto-release on the next call and on destroy (pool
  *    quiesces); double-configure and bad args are rejected.
  */
@@ -19,18 +19,7 @@
 #include <string.h>
 
 #include "sample_dispatcher.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                              \
-    do                                                                                 \
-    {                                                                                  \
-        if (!(cond))                                                                   \
-        {                                                                              \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
-            g_failures++;                                                              \
-        }                                                                              \
-    } while (0)
+#include "test_assert.h"
 
 #define M_LANE 20u
 #define STRIDE 2u
@@ -102,8 +91,46 @@ static void test_raw_zero_copy(void)
     free(d);
 }
 
-/* View mode: gathered stream matches the historical manual loop exactly,
- * including the ragged-tail floor. */
+/* Stride-1 view: the channel's row is returned in place (zero copy). */
+static void test_view_zero_copy(void)
+{
+    sample_dispatcher_t *d = make_dispatcher();
+    TEST_ASSERT(d != NULL);
+    if (!d)
+        return;
+
+    sample_reader_t r;
+    memset(&r, 0, sizeof(r));
+    TEST_ASSERT(sample_reader_init(&r, d) == 0);
+
+    const unsigned int BIN = 7u, FRAMES = 6u;
+    TEST_ASSERT(sample_reader_configure_view(&r, BIN, M_LANE, 1u, M_LANE / 2u,
+                                             2000000u, 2402000000u,
+                                             0.0f) == 0);
+    TEST_ASSERT(r.view_scratch == NULL); /* stride 1 never copies */
+
+    /* Channel-major block: channel b's frames at samples[b*FRAMES + f]. */
+    TEST_ASSERT(push_indexed(d, FRAMES * M_LANE, 42ull) == 0);
+
+    _Atomic unsigned int stop = 0u;
+    const float complex *s = NULL;
+    unsigned int count = 0u;
+    uint64_t base = 0u;
+    TEST_ASSERT(sample_reader_next(&r, &stop, &s, &count, &base) == 0);
+    TEST_ASSERT(base == 42ull);
+    TEST_ASSERT(count == FRAMES);
+    TEST_ASSERT(s == &d->blocks[0].samples[BIN * FRAMES]);
+    for (unsigned int f = 0u; f < FRAMES; f++)
+        TEST_ASSERT(crealf(s[f]) == (float)(BIN * FRAMES + f));
+
+    sample_reader_release_held(&r);
+    TEST_ASSERT(sample_dispatcher_all_free(d));
+    sample_reader_destroy(&r);
+    sample_dispatcher_destroy(d);
+    free(d);
+}
+
+/* Stride-2 view: every other frame of the channel's row, gathered. */
 static void test_view_gather(void)
 {
     sample_dispatcher_t *d = make_dispatcher();
@@ -115,7 +142,7 @@ static void test_view_gather(void)
     memset(&r, 0, sizeof(r));
     TEST_ASSERT(sample_reader_init(&r, d) == 0);
 
-    const unsigned int BIN = 7u;
+    const unsigned int BIN = 7u, FRAMES = 6u;
     TEST_ASSERT(sample_reader_configure_view(&r, BIN, M_LANE, STRIDE,
                                              10u * M_LANE / 2u, 2000000u,
                                              2402000000u, 20.0f) == 0);
@@ -130,9 +157,7 @@ static void test_view_gather(void)
     TEST_ASSERT(r.view_center_hz == 2402000000u);
     TEST_ASSERT(r.view_rssi_cal_db == 20.0f);
 
-    /* Ragged block: not a multiple of M (plus a strided remainder). */
-    const unsigned int N = 3u * M_LANE + 5u;
-    TEST_ASSERT(push_indexed(d, N, 1000000ull) == 0);
+    TEST_ASSERT(push_indexed(d, FRAMES * M_LANE, 1000000ull) == 0);
 
     _Atomic unsigned int stop = 0u;
     const float complex *s = NULL;
@@ -140,26 +165,10 @@ static void test_view_gather(void)
     uint64_t base = 0u;
     TEST_ASSERT(sample_reader_next(&r, &stop, &s, &count, &base) == 0);
     TEST_ASSERT(base == 1000000ull);
-    /* frames = floor(65/20) = 3; k = 0, 2 → 2 samples. */
-    TEST_ASSERT(count == 2u);
-    TEST_ASSERT(s != d->blocks[0].samples); /* the one (owned) copy */
-    TEST_ASSERT(crealf(s[0]) == (float)(BIN + 0u * M_LANE));
-    TEST_ASSERT(crealf(s[1]) == (float)(BIN + 2u * M_LANE));
-
-    /* Reference: the exact historical manual loop. */
-    {
-        sample_block_t *b = &d->blocks[0];
-        unsigned int frames = b->num_samples / M_LANE;
-        unsigned int k = 0u;
-        for (unsigned int f = 0u; f < frames; f += STRIDE)
-        {
-            TEST_ASSERT(k < count);
-            TEST_ASSERT(crealf(s[k]) ==
-                        crealf(b->samples[BIN + (size_t)f * M_LANE]));
-            k++;
-        }
-        TEST_ASSERT(k == count);
-    }
+    TEST_ASSERT(count == FRAMES / STRIDE);
+    TEST_ASSERT(s == r.view_scratch); /* the one (owned) copy */
+    for (unsigned int k = 0u; k < count; k++)
+        TEST_ASSERT(crealf(s[k]) == (float)(BIN * FRAMES + k * STRIDE));
 
     sample_reader_destroy(&r);
     TEST_ASSERT(sample_dispatcher_all_free(d));
@@ -239,15 +248,10 @@ static void test_bad_args(void)
 int main(void)
 {
     test_raw_zero_copy();
+    test_view_zero_copy();
     test_view_gather();
     test_held_auto_release();
     test_bad_args();
 
-    if (g_failures)
-    {
-        fprintf(stderr, "test_reader_view: %d failure(s)\n", g_failures);
-        return 1;
-    }
-    printf("test_reader_view: ok\n");
-    return 0;
+    return test_finish("test_reader_view");
 }

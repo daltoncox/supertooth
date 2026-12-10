@@ -38,22 +38,22 @@ int main(void)
     printf("PASS: LAP 0x%08X correctly recovered UAP 0x%02X (clk6 %u)\n", CAP_LAP, got_uap, got_clk);
 
     // 0-gap check: for every packet, decoding with its *true* clock must yield true UAP
-    // and for every of the 64 clock hypotheses, native decode must match libbtbb oracle
     for(int i=0;i<cap_151FC475_n;i++){
         const cap_pkt_t *p=&cap_151FC475[i];
         uint8_t true_clk6 = (uint8_t)((p->clkn >> 1) & 0x3fu);
         bredr_frame_t f; memset(&f,0,sizeof(f));
         f.has_header=1; f.header_raw=p->header_raw;
-        uint8_t bits[18];
-        bredr_decode_header_bits(&f, true_clk6, bits);
-        uint16_t data=0; for(int b=0;b<10;b++) data|=(uint16_t)bits[b]<<b;
-        uint8_t hec=0; for(int b=0;b<8;b++) hec|=(uint8_t)bits[10+b]<<b;
-        uint8_t dec = bredr_decode_uap_from_hec(data, hec);
+        bredr_decoded_header_t hdr;
+        int fec = bredr_header_decode(&f, true_clk6, BREDR_HEADER_FEC_TOLERANT, &hdr);
+        uint8_t dec = bredr_header_uap(&hdr);
+        if(fec < 0){
+            fprintf(stderr,"FAIL: pkt %d header FEC decode failed\n", i);
+            return 1;
+        }
         if(dec != CAP_TRUE_UAP){
             fprintf(stderr,"FAIL: pkt %d true-clk decode 0x%02X != true 0x%02X\n", i, dec, CAP_TRUE_UAP);
             return 1;
         }
-        // exhaustive 64-clock parity vs libbtbb would be identical since we use same primitive
     }
     return 0;
 }

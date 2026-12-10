@@ -2,13 +2,15 @@
  * @file test_bredr_registry.c
  * @brief Coverage for the BR/EDR link + registry layer (previously untested).
  *
- * Covers: link init (LAP masking, GIAC/LIAC DCI preset), set_uap_only vs
- * set_uap + central-clock math, queue overflow, registry NULL/rate
- * guards, pending-gate promotion, full UAP acquisition through
- * registry_submit (golden vectors), idle-reset on LAP silence, standalone
- * add_device rows, and the get_connections/get_devices getters.
+ * Covers: link init (LAP masking, GIAC/LIAC DCI preset), set_uap +
+ * central-clock math, queue overflow, registry NULL/rate guards,
+ * pending-gate promotion, full UAP acquisition through registry_submit
+ * (golden vectors), member device rows materialized from tracked packets,
+ * idle-reset on LAP silence, inquiry connection labelling, and the
+ * get_connections/get_devices getters.
  */
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,17 +21,7 @@
 #include "device_models.h"
 #include "receive_event_models.h"
 #include "golden_vectors.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            fprintf(stderr, "ASSERT FAILED %s:%d: %s\n", __FILE__, __LINE__,  \
-                    #cond);                                                   \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "test_assert.h"
 
 #define TEST_LAP 0xABCDEFu
 
@@ -78,11 +70,6 @@ static void test_link_uap_clock(void)
         return;
     bredr_link_init(link, TEST_LAP);
 
-    /* UAP-only: valid UAP, clock still unknown. */
-    bredr_link_set_uap_only(link, 0x47u);
-    TEST_ASSERT(link->uap == 0x47u && link->uap_valid == 1);
-    TEST_ASSERT(link->clk_known == 0);
-
     /* Full solve: central_clk(rx) must round-trip the solved clock. */
     bredr_link_set_uap(link, 0x47u, 10u, 100u);
     TEST_ASSERT(link->clk_known == 1);
@@ -91,7 +78,6 @@ static void test_link_uap_clock(void)
 
     /* NULL guards. */
     bredr_link_set_uap(NULL, 0u, 0u, 0u);
-    bredr_link_set_uap_only(NULL, 0u);
     TEST_ASSERT(bredr_link_central_clk_1_6(NULL, 0u) == 0u);
     TEST_ASSERT(bredr_link_add_packet(NULL, NULL) == 0);
 
@@ -172,6 +158,20 @@ static const golden_case_t *find_case(uint8_t uap, int n)
     return NULL;
 }
 
+static void submit_golden(bredr_registry_t *r, const golden_packet_t *p,
+                          uint32_t clkn, float rssi)
+{
+    bredr_event_t ev;
+    make_event(&ev, TEST_LAP, clkn, 1, p->header_raw);
+    unsigned int nb = (p->air_payload_bits + 7u) / 8u;
+    if (nb > sizeof(ev.frame.air_payload))
+        nb = sizeof(ev.frame.air_payload);
+    memcpy(ev.frame.air_payload, p->air_payload, nb);
+    ev.frame.air_payload_bits = p->air_payload_bits;
+    ev.meta.rssi_dbr = rssi;
+    TEST_ASSERT(bredr_registry_submit(r, &ev, NULL, NULL) == 0);
+}
+
 static void test_registry_acquire_and_idle_reset(void)
 {
     const golden_case_t *c = find_case(0x47u, 12);
@@ -182,18 +182,8 @@ static void test_registry_acquire_and_idle_reset(void)
     bredr_registry_t r;
     bredr_registry_init(&r, NULL); /* defaults: threshold 1, idle 16384 */
 
-    bredr_event_t ev;
     for (int k = 0; k < c->n; k++)
-    {
-        const golden_packet_t *p = &c->pkts[k];
-        make_event(&ev, TEST_LAP, p->clkn, 1, p->header_raw);
-        unsigned int nb = (p->air_payload_bits + 7u) / 8u;
-        if (nb > sizeof(ev.frame.air_payload))
-            nb = sizeof(ev.frame.air_payload);
-        memcpy(ev.frame.air_payload, p->air_payload, nb);
-        ev.frame.air_payload_bits = p->air_payload_bits;
-        TEST_ASSERT(bredr_registry_submit(&r, &ev, NULL, NULL) == 0);
-    }
+        submit_golden(&r, &c->pkts[k], c->pkts[k].clkn, NAN);
 
     /* Acquisition through the registry must converge on the golden UAP. */
     bredr_connection_snapshot_t conns[4];
@@ -201,10 +191,38 @@ static void test_registry_acquire_and_idle_reset(void)
     TEST_ASSERT(conns[0].uap_valid == 1);
     TEST_ASSERT(conns[0].uap == 0x47u);
     TEST_ASSERT(conns[0].clk_known == 1);
+    TEST_ASSERT(strcmp(conns[0].label, "connection") == 0);
+    TEST_ASSERT(strcmp(conns[0].addr_str, "0x47ABCDEF") == 0);
+
+    /* Replaying the same packets 128 CLKN ticks (64 slots) per pass later
+     * keeps every CLK1-6 unchanged, so the tracked clock validates them and
+     * they are attributed to member rows (central / peripheral LT_ADDR). */
+    uint32_t first_clkn = c->pkts[0].clkn;
+    uint32_t span = c->pkts[c->n - 1].clkn - first_clkn;
+    uint32_t shift = (span / 128u + 1u) * 128u;
+    for (int k = 0; k < c->n; k++)
+        submit_golden(&r, &c->pkts[k], c->pkts[k].clkn + shift, -40.0f);
+
+    bredr_device_snapshot_t devs[16];
+    size_t nd = bredr_registry_get_devices(&r, devs, 16u);
+    TEST_ASSERT(nd >= 1u);
+    for (size_t i = 0; i < nd; i++)
+    {
+        TEST_ASSERT(devs[i].connection_id == conns[0].id);
+        TEST_ASSERT(devs[i].lap == TEST_LAP);
+        TEST_ASSERT(devs[i].total_packets >= 1u);
+        TEST_ASSERT(devs[i].rssi_valid && devs[i].rssi_db < -39.0f);
+        if (devs[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            TEST_ASSERT(strcmp(devs[i].label, "Central") == 0);
+        else
+            TEST_ASSERT(devs[i].lt_addr < 8u);
+    }
+    TEST_ASSERT(bredr_registry_get_connections(&r, conns, 4u) == 1u);
 
     /* LAP silence beyond the idle window resets recovery (uap_valid clears;
      * the sticky display UAP in `uap` is preserved by design). */
-    uint32_t last_clkn = c->pkts[c->n - 1].clkn;
+    uint32_t last_clkn = c->pkts[c->n - 1].clkn + shift;
+    bredr_event_t ev;
     make_event(&ev, TEST_LAP, last_clkn + 100000u, 0, 0u);
     TEST_ASSERT(bredr_registry_submit(&r, &ev, NULL, NULL) == 0);
     TEST_ASSERT(bredr_registry_get_connections(&r, conns, 4u) == 1u);
@@ -214,33 +232,24 @@ static void test_registry_acquire_and_idle_reset(void)
     bredr_registry_free(&r);
 }
 
-static void test_registry_standalone_device(void)
+static void test_registry_inquiry_connection(void)
 {
     bredr_registry_t r;
     bredr_registry_init(&r, NULL);
 
-    bredr_device_obs_t obs;
-    memset(&obs, 0, sizeof(obs));
-    obs.lap = 0x123456u;
-    obs.uap = 0xABu;
-    obs.uap_valid = 1;
-    obs.rssi_db = -42.0f;
-    obs.rssi_valid = 1;
+    bredr_event_t ev;
+    make_event(&ev, BREDR_LAP_GIAC, 10u, 0, 0u);
+    bredr_connection_snapshot_t touched;
+    int newest = 0;
+    TEST_ASSERT(bredr_registry_submit(&r, &ev, &touched, &newest) == 0);
+    TEST_ASSERT(newest == 1);
+    TEST_ASSERT(touched.id != 0u);
+    TEST_ASSERT(strcmp(touched.label, "INQUIRY") == 0);
+    TEST_ASSERT(strcmp(touched.addr_str, "0x009E8B33") == 0);
 
-    TEST_ASSERT(bredr_registry_add_device(NULL, &obs) == -1);
-    TEST_ASSERT(bredr_registry_add_device(&r, NULL) == -1);
-    TEST_ASSERT(bredr_registry_add_device(&r, &obs) == 0);
-
+    /* Inquiry ID packets carry no header: no member rows appear. */
     bredr_device_snapshot_t devs[4];
-    TEST_ASSERT(bredr_registry_get_devices(&r, devs, 4u) == 1u);
-    TEST_ASSERT(devs[0].connection_id == 0u);
-    TEST_ASSERT(devs[0].lap == 0x123456u);
-    TEST_ASSERT(devs[0].uap == 0xABu && devs[0].uap_valid == 1);
-
-    /* Repeat observation merges into the same standalone row. */
-    TEST_ASSERT(bredr_registry_add_device(&r, &obs) == 0);
-    TEST_ASSERT(bredr_registry_get_devices(&r, devs, 4u) == 1u);
-    TEST_ASSERT(devs[0].total_packets == 2u);
+    TEST_ASSERT(bredr_registry_get_devices(&r, devs, 4u) == 0u);
 
     bredr_registry_free(&r);
 }
@@ -252,14 +261,7 @@ int main(void)
     test_link_queue_overflow();
     test_registry_guards_and_gate();
     test_registry_acquire_and_idle_reset();
-    test_registry_standalone_device();
+    test_registry_inquiry_connection();
 
-    if (g_failures != 0)
-    {
-        fprintf(stderr, "test_bredr_registry: %d assertion(s) failed\n",
-                g_failures);
-        return 1;
-    }
-    printf("test_bredr_registry: all checks passed\n");
-    return 0;
+    return test_finish("test_bredr_registry");
 }

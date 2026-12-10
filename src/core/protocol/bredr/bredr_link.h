@@ -1,297 +1,284 @@
 /**
  * @file bredr_link.h
- * @brief BR/EDR connection link — per-connection packet queue, clock
- *        tracking, and per-device RSSI accumulation.
+ * @brief BR/EDR link: per-LAP packet history, clock tracking and per-role
+ *        RSSI.
  *
- * Overview
- * --------
- * A `bredr_link_t` is the DSP state for a single observed Bluetooth
- * connection, identified by its 24-bit LAP.  It maintains a circular ring
- * buffer of the 128 most recently received BR/EDR events.
+ * A bredr_link_t is the state for one observed piconet, identified by its
+ * 24-bit LAP. It keeps a ring buffer of the BREDR_LINK_QUEUE_SIZE most recent
+ * events (in start-sample order) and the UAP/clock recovery state.
  *
- * UAP and initial clock resolution is performed natively by the recovery
- * module (bredr_clock_recovery.c) operating directly on these fields.  Once
- * the UAP and an initial CLK1-6 value are known, the recovery module calls
- * `bredr_link_set_uap()` to transition the link into clock-tracking
- * mode.  In this mode every subsequent header packet is used to verify and —
- * if necessary — correct the clock by checking the HEC with the known UAP and
- * trying the tracked clock offset and its ±1, ±2 neighbours to absorb drift.
+ * Recovery (bredr_clock_recovery.c) solves the UAP and an initial CLK1-6 and
+ * calls bredr_link_set_uap(), which switches the link to clock tracking. The
+ * link stores no absolute central clock, only clock_offset: the central
+ * CLK1-6 of a packet is (rx_clk_1600 + clock_offset) mod 64. With the clock
+ * known, packets are attributed by slot parity (CLK1): even = central,
+ * odd = the peripheral addressed by LT_ADDR.
  *
- * The link does not store an absolute central clock; instead it keeps a
- * single `clock_offset` such that the central CLK1-6 at any received packet is
- * `(rx_clk_1600 + clock_offset) mod 64`.  Once the clock is established,
- * incoming packets are tagged as central or peripheral transmissions using
- * slot parity (CLK1): even slot = central, odd slot = peripheral. Per-role
- * RSSI is tracked as an exponentially averaged value by default
- * (configurable, including disabled mode).
+ * A link is about 60 KB (the ring buffer dominates): allocate it on the heap.
  *
- * Memory notes
- * ------------
- * Each `bredr_link_t` is approximately 60 KB in size (128-packet ring
- * buffer dominates).  Always allocate links on the heap; never declare
- * them as local variables.  The registry manages allocation automatically.
- *
- * Bluetooth Core Specification references
- * ----------------------------------------
- * - Vol 2, Part B, §7.4   — HEC LFSR
- * - Vol 2, Part B, §6.3   — Access code and LAP
- * - Vol 2, Part B, §1.2   — Bluetooth clock (CLK / CLKN)
+ * Core Spec: Vol 2 Part B 1.2 (clock), 6.3 (access code), 7.4 (HEC).
  */
 
 #ifndef BREDR_LINK_H
 #define BREDR_LINK_H
 
-#include <stdint.h>
+#include "packet_rate.h"
 #include <stddef.h>
+#include <stdint.h>
 
-#include "receive_event_models.h"
 #include "bredr_bitstream_decoder.h"
+#include "bredr_hop.h"
+#include "bt_bits.h"
+#include "receive_event_models.h"
 #include "rssi_tracker.h"
 
 #ifdef __cplusplus
-extern "C"
-{
+extern "C" {
 #endif
 
-/* ---------------------------------------------------------------------------
- * Constants
- * ---------------------------------------------------------------------------*/
-
-/** Number of packets retained in each connection link's ring buffer. */
+/** Packets retained in each link's ring buffer. */
 #define BREDR_LINK_QUEUE_SIZE 128u
 
-/** Number of CLK1-6 candidates tracked during UAP/clock acquisition. */
+/** CLK1-6 candidates tracked during acquisition. */
 #define BREDR_CLK6_CANDIDATES 64
 
-    /* ---------------------------------------------------------------------------
-     * bredr_link_t
-     * ---------------------------------------------------------------------------*/
+/** Highest clock-tracking confidence (see tracking_state). */
+#define BREDR_TRACKING_MAX 5
 
-    /**
-     * @brief State for a single observed BR/EDR connection.
-     *
-     * Identified by its 24-bit LAP.  All memory is owned by this struct; heap-
-     * allocate via `malloc(sizeof(...))` or through a `bredr_registry_t`.
-     */
-    typedef struct
-    {
-        /* -- Identity (info) --------------------------------------------------- */
+/** Receiver slot clock: 625 us/tick. */
+#define BREDR_SLOT_CLOCK_HZ 1600u
+/** Receiver native clock CLKN: 312.5 us/tick. */
+#define BREDR_CLKN_HZ 3200u
 
-        /** 24-bit Lower Address Part. */
-        uint32_t lap;
+/** A clock followed across solve windows. */
+typedef struct
+{
+    uint32_t base; /**< CLK27-1 = base + p */
+    int chain;     /**< consecutive windows it was near-best in */
+    long hits;     /**< its basic hits over the chain */
+    long rival;    /**< best rival hypothesis' hits over the same windows */
+} bredr_hop_track_t;
 
-        /** 8-bit Upper Address Part.  Retains the last recovered value even
-         *  after tracking is lost; check uap_valid before treating it as
-         *  current. */
-        uint8_t uap;
+#define BREDR_HOP_TRACKS BREDR_HOP_TOP
 
-        /** Non-zero while the UAP is currently valid (tentative during
-         *  recovery, then confirmed). Cleared on tracking loss without
-         *  clearing uap, so device rows can keep displaying the last
-         *  known value. */
-        int uap_valid;
+/** One hop-search hypothesis: a UAP and the offset from link slots to its
+ * piconet slot count (p = link slot + off; 0 for the tracked clock, whose
+ * offset is applied when the packet is recorded), with the clocks it is
+ * following. */
+typedef struct
+{
+    uint8_t uap;
+    uint8_t off;
+    int ntrack;
+    bredr_hop_track_t track[BREDR_HOP_TRACKS];
+} bredr_hop_hyp_t;
 
-        /* -- Clock tracking (valid once uap_valid && clk_known) ---------------- */
+typedef struct
+{
+    /* -- Identity ---------------------------------------------------------- */
 
-        /** Non-zero once CLK1-6 has been established via bredr_link_set_uap(). */
-        int clk_known;
+    uint32_t lap;
 
-        /**
-         * Offset between the connection's central clock and the receiver clock.
-         * The central CLK1-6 of any received packet is:
-         *   (rx_clk_1600 + clock_offset) mod 64.
-         * Tracking tries this offset first; a neighbouring offset (±1, ±2)
-         * that validates is only a drift *suspicion* (see drift_candidate)
-         * and is applied to clock_offset once a second consecutive packet
-         * confirms the same delta.
-         */
-        int clock_offset;
+    /** Last recovered UAP; kept after tracking is lost so device rows can
+     * still show it. Check uap_valid before treating it as current. */
+    uint8_t uap;
+    int uap_valid;
 
-        /**
-         * Unconfirmed clock-drift delta (0 when none is pending).
-         *
-         * When the tracked clock_offset misses but a neighbour (+1, -1, +2
-         * or -2) validates, the delta is parked here WITHOUT touching
-         * clock_offset or tracking_state: a single glitch packet must move
-         * neither.  The next packet is still tried against the original
-         * clock_offset first.  Only when it misses again with the SAME
-         * delta is the drift confirmed (clock_offset updated); a base hit
-         * or a conflicting delta clears the suspicion, and a packet that
-         * matches nothing clears it and decays tracking_state as before.
-         */
-        int drift_candidate;
+    /* -- Clock tracking (valid once uap_valid && clk_known) ---------------- */
 
-        /**
-         * Clock tracking confidence:
-         *  -1: no clock lock has ever been attained
-         *   0: clock lock was lost; reacquisition required
-         *   1..5: lock confidence, where 5 is strongest
-         */
-        int tracking_state;
+    int clk_known;
 
-        /* -- Recovery: UAP / CLK1-6 acquisition working state ------------------ */
+    /** Central CLK1-6 of any packet = (link slot + clock_offset) mod 64,
+     * where the link slot is bredr_link_slot(). */
+    int clock_offset;
 
-        /**
-         * Per CLK1-6 index (0–63): the tentative UAP recovered for that clock
-         * candidate, or -1 if the candidate has been pruned.  Managed by the
-         * recovery module (bredr_clock_recovery.c) while acquiring the UAP.
-         */
-        int recovery_candidates[BREDR_CLK6_CANDIDATES];
+    /** Unconfirmed drift delta (+-1/+-2), 0 when none is pending. A
+     * neighbouring offset that validates is only parked here; a second
+     * consecutive packet with the same delta applies it to clock_offset. */
+    int drift_candidate;
 
-        /** clkn>>1 of the first packet fed to acquisition (anchors candidate clocks). */
-        uint32_t recovery_first_pkt_time;
+    /** -1: never locked; 0: lock lost, reacquire; 1..BREDR_TRACKING_MAX:
+     * lock confidence. */
+    int tracking_state;
 
-        /** Non-zero once at least one packet has been fed to acquisition. */
-        int recovery_got_first_packet;
+    /* -- Acquisition working state (bredr_clock_recovery.c) ---------------- */
 
-        /**
-         * Per CLK1-6 candidate slot (0–63): bitmask of LT_ADDRs (bits 1–7) seen
-         * carrying an eSCO (EV4/EV5) payload, or an ACL (DM/DH/DV) payload,
-         * under that candidate's clock.  Bluetooth dedicates an eSCO-assigned
-         * LT_ADDR to eSCO packets only; a candidate that decodes the same
-         * LT_ADDR as both is invalid and is pruned.
-         */
-        uint8_t recovery_esco_lt_mask[BREDR_CLK6_CANDIDATES];
-        uint8_t recovery_acl_lt_mask[BREDR_CLK6_CANDIDATES];
+    /** Per CLK1-6 candidate: its tentative UAP, or -1 once pruned. */
+    int recovery_candidates[BREDR_CLK6_CANDIDATES];
+    /** Link slot of the first acquisition packet (anchors the candidates). */
+    uint32_t recovery_first_pkt_time;
+    int recovery_got_first_packet;
 
-        /* -- Aggregate RSSI (used before tracking lock) ----------------------- */
+    /* -- RSSI -------------------------------------------------------------- */
 
-        /** RSSI tracker over the last ~1 s, aggregate (pre-track-lock). */
-        rssi_tracker_t combined_rssi_track;
+    /** All packets, used before the clock is tracked. */
+    rssi_tracker_t combined_rssi_track;
+    /** Central transmissions (CLK1 == 0). */
+    rssi_tracker_t central_rssi_track;
+    /** Peripheral transmissions by LT_ADDR (0 = broadcast/unaddressed). */
+    rssi_tracker_t peripheral_rssi_track[BREDR_LT_ADDR_COUNT];
 
-        /* -- Per-role RSSI (valid with active track + HEC-pass packet) -------- */
+    /* -- Packet history ---------------------------------------------------- */
 
-        /** RSSI tracker over the last ~1 s, central transmissions (CLK1 == 0). */
-        rssi_tracker_t central_rssi_track;
+    bredr_event_t queue[BREDR_LINK_QUEUE_SIZE];
+    unsigned int queue_head; /**< next slot to write */
+    unsigned int queue_fill; /**< packets stored (<= BREDR_LINK_QUEUE_SIZE) */
 
-        /**
-         * RSSI tracker over the last ~1 s for peripheral transmissions,
-         * indexed by LT_ADDR (0–7). Index 0 = broadcast / unaddressed frames
-         * from peripherals.
-         */
-        rssi_tracker_t peripheral_rssi_track[8];
+    unsigned long total_packets;
+    unsigned long central_pkts;
+    /** Roles heard on unambiguous slots (bit LT_ADDR for peripherals,
+     * BREDR_LINK_MEMBER_CENTRAL for the central); resolves the aliased
+     * CLK1-6 slots (see bredr_clk6_alias()). */
+    uint16_t members_seen;
+    unsigned long peripheral_pkts[BREDR_LT_ADDR_COUNT]; /**< by LT_ADDR */
+    /** Per-second packet rates (by rx_clk_1600 second) for the same three
+     * counters. */
+    packet_rate_t total_rate;
+    packet_rate_t central_rate;
+    packet_rate_t peripheral_rate[BREDR_LT_ADDR_COUNT];
 
-        /* -- Frames: ring buffer ---------------------------------------------- */
+    /** rx_clk_1600 of the first / newest packet. */
+    uint32_t first_seen;
+    uint32_t last_seen;
 
-        /** Circular queue of the 128 most recently received BR/EDR events. */
-        bredr_event_t queue[BREDR_LINK_QUEUE_SIZE];
+    /* -- Slot phase -------------------------------------------------------- */
 
-        /** Index of the next slot to overwrite (0 … QUEUE_SIZE-1). */
-        unsigned int queue_head;
+    /** Where this piconet's slot boundaries fall on the receiver's slot grid,
+     * in slots: packets start at receiver slot ~ k + slot_phase. Kept
+     * unwrapped (it may leave [0,1)) so the link slot count follows the
+     * piconet's slots continuously as the two clocks drift. */
+    double slot_phase;
+    int slot_phase_valid;
+    /** Link slot (bredr_link_slot()) of the newest packet. */
+    uint32_t last_slot;
 
-        /** Packets currently stored in the ring buffer (0 … QUEUE_SIZE). */
-        unsigned int queue_fill;
+    /* -- Hop sequence: full clock and AFH map (bredr_hop.h) ---------------- */
 
-        /** All-time count of packets received by this connection. */
-        unsigned long total_packets;
+    /** clock_offset without the mod 64: moves by the same drift deltas and
+     * re-acquisition picks the nearest equivalent, so the piconet slot
+     * count p = link slot + clock_offset_total stays continuous. */
+    int32_t clock_offset_total;
+    int hop_state;          /**< bredr_hop_state_t */
+    uint32_t hop_gen;       /**< bumped when queued windows become invalid */
+    int hop_job_pending;    /**< a window is being solved */
+    int hop_window_tracked; /**< current window: 1 tracked clock, 0 UAP candidates */
+    int hop_nobs;
+    bredr_hop_obs_t hop_obs[BREDR_HOP_WINDOW];
+    int hop_nhyp;
+    bredr_hop_hyp_t hop_hyp[BREDR_HOP_MAX_HYP];
+    /** LOCKED: CLK27-1 of piconet slot p is hop_base + p. */
+    uint32_t hop_base;
+    bredr_hop_addr_t hop_addr;
+    int hop_uap_solved; /**< the UAP was chosen by hop evidence */
+    /** LOCKED verification: packets and basic hits in the current window,
+     * and consecutive windows with (almost) no hits. */
+    int hop_ver_n, hop_ver_hits, hop_ver_bad;
+    /** LOCKED re-solve: windows skipped since the last one, and consecutive
+     * re-solves that did not find the locked clock among the near-best. */
+    int hop_recheck_skip, hop_recheck_bad;
+    uint32_t hop_last_central_p;
+    uint8_t hop_last_central_slots; /**< its length (0 = unknown) */
+    int hop_last_central_valid;
+    /** AFH evidence: link slot of the newest reading that the channel is
+     * used / unused (0 = none). */
+    uint32_t afh_used_at[BREDR_HOP_CHANNELS];
+    uint32_t afh_unused_at[BREDR_HOP_CHANNELS];
+} bredr_link_t;
 
-        /* -- Per-member packet counts (derived device rows) ------------------- */
+/** members_seen bit for the central (bits 0-7 are LT_ADDRs). */
+#define BREDR_LINK_MEMBER_CENTRAL (1u << 8)
 
-        /** Packets classified as central transmissions (CLK1 == 0). */
-        unsigned long central_pkts;
+/** Initialise a link for @p lap. Inquiry LAPs get the DCI as a known UAP. */
+void bredr_link_init(bredr_link_t *link, uint32_t lap);
 
-        /** Packets classified as peripheral transmissions, indexed by LT_ADDR (0–7). */
-        unsigned long peripheral_pkts[8];
+/**
+ * @brief Add a received event.
+ *
+ * Inserts it into the ring buffer in start-sample order (dropping the oldest
+ * when full). Only the newest packet drives recovery/tracking and RSSI:
+ * aggregate RSSI before the clock is tracked, per-role RSSI after (for
+ * packets whose HEC validates on an active track).
+ *
+ * @return 1 if the event is the newest in the buffer, 0 otherwise.
+ */
+int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event);
 
-        /* -- Timestamps (slot clock, 625 µs per tick / 1600 Hz) ----------------- */
+/**
+ * @brief Link slot of @p event: its receiver slot, rounded relative to the
+ * link's slot phase rather than to the receiver's own slot grid.
+ *
+ * Every clock computation for a link (acquisition, tracking, history,
+ * role attribution, display decode) uses this one mapping. Packets start
+ * close to the piconet's slot boundaries, so rounding at the phase keeps
+ * them ~half a slot from a rounding edge; rounding the plain receiver time
+ * flips a packet between neighbouring slots whenever the two clocks'
+ * relative phase drifts onto an edge. Before the first packet the phase is
+ * 0 (plain rounding).
+ */
+uint32_t bredr_link_slot(const bredr_link_t *link, const bredr_event_t *event);
 
-        /** rx_clk_1600 of the first packet ever added to this connection. */
-        uint32_t first_seen;
+/**
+ * @brief Record the solved UAP and CLK1-6 and start clock tracking.
+ *
+ * @param central_clk_1_6  Central CLK1-6 of the packet at link slot
+ *                         @p link_slot.
+ */
+void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
+                        uint8_t central_clk_1_6, uint32_t link_slot);
 
-        /** rx_clk_1600 of the most recently added packet. */
-        uint32_t last_seen;
+/** Central CLK1-6 at link slot @p link_slot (see bredr_link_slot()). */
+uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
+                                   uint32_t link_slot);
 
-    } bredr_link_t;
+/* ---- hop sequence (bredr_hop_link.c) ------------------------------------ */
 
-    /* ---------------------------------------------------------------------------
-     * bredr_link_t API
-     * ---------------------------------------------------------------------------*/
+/** AFH evidence older than this (link slots, ~30 s) no longer counts. */
+#define BREDR_AFH_MAX_AGE_SLOTS 48000u
 
-    /**
-     * @brief Initialise a connection link for a given LAP.
-     *
-     * For the GIAC and LIAC LAPs the UAP is pre-set to the well-known DCI value
-     * (0x00) and uap_valid is set.
-     *
-     * @param link  Must not be NULL.
-     * @param lap   24-bit Lower Address Part.
-     */
-    void bredr_link_init(bredr_link_t *link, uint32_t lap);
+/** Forget hop solving state (keeps AFH evidence). */
+void bredr_link_hop_reset(bredr_link_t *link);
 
-    /**
-    * @brief Add a received event to the connection link ring buffer.
-     *
-    * Copies the event into the ring buffer (overwriting the oldest entry once
-     * full) and updates first_seen and last_seen.
-     *
-     * If the link is in clock-tracking mode (uap_valid && clk_known) and the
-     * event carries a decoded header (has_header != 0), the central CLK1-6
-     * estimate is verified: the tracked offset is tried first, then its ±1,
-     * ±2 neighbours.  A neighbouring hit is only drift suspicion until a
-     * second consecutive packet confirms the same delta (see drift_candidate);
-     * only a packet matching no candidate decays tracking confidence.
-     *
-     * If event metadata includes a valid RSSI value and the clock is known,
-     * the latest role RSSI is updated: central (CLK1 == 0) or peripheral
-     * (CLK1 == 1, indexed by LT_ADDR).
-     *
-     * @param link  Must not be NULL and must have been initialised.
-     * @param event BR/EDR event to add. Must not be NULL.
-     */
-    int bredr_link_add_packet(bredr_link_t *link,
-                           const bredr_event_t *event);
+/**
+ * Feed the newest packet (after clock recovery has run on it) to hop
+ * analysis: verify it against a locked clock, or add it to the window being
+ * collected. @p lock_ok is bredr_recovery_process()'s result.
+ */
+void bredr_link_hop_observe(bredr_link_t *link, const bredr_event_t *event,
+                            uint32_t slot, int lock_ok);
 
-    /**
-     * @brief Record the UAP and initial CLK1-6, as solved by the recovery backend.
-     *
-     * Transitions the link into clock-tracking mode.  Subsequent calls to
-     * bredr_link_add_packet() will verify and maintain the CLK1-6 estimate
-     * using HEC checks.
-     *
-     * @param link          Must not be NULL.
-     * @param uap           Solved 8-bit Upper Address Part.
-     * @param central_clk_1_6  Central CLK1-6 value (0–63) valid at the packet
-     *                          whose rx_clk_1600 is given below.
-     * @param rx_clk_1600       rx_clk_1600 of the packet at which
-     *                          central_clk_1_6 is known-good.
-     */
-    void bredr_link_set_uap(bredr_link_t *link, uint8_t uap,
-                                uint8_t central_clk_1_6,
-                                uint32_t rx_clk_1600);
+/** Hand out a full window for solving (one at a time per link). Returns 1
+ * and fills @p job when one is ready. */
+int bredr_link_hop_take_job(bredr_link_t *link, bredr_hop_job_t *job);
 
-    /**
-     * @brief Record only UAP (clock still unknown).
-     *
-     * Use this when UAP is known but no packet has yet produced a validated
-     * CLK1-6 candidate. Clock tracking remains disabled until a successful
-     * HEC-based clock acquisition occurs.
-     */
-    void bredr_link_set_uap_only(bredr_link_t *link, uint8_t uap);
+/** Apply a solved window (stale windows are ignored). May lock the full
+ * clock, and for an unresolved UAP choose it and start clock tracking. */
+void bredr_link_hop_apply(bredr_link_t *link, const bredr_hop_job_t *job);
 
-    /**
-     * @brief Compute the central CLK1-6 for a packet received at rx_clk_1600.
-     *
-     * Uses the tracked clock_offset: central = (rx_clk_1600 + clock_offset) mod 64.
-     *
-     * @param link        Must not be NULL.
-     * @param rx_clk_1600 Receiver slot-clock timestamp (625 µs/tick, 1600 Hz).
-     * @return            Central CLK1-6 value (0–63).
-     */
-    uint8_t bredr_link_central_clk_1_6(const bredr_link_t *link,
-                                          uint32_t rx_clk_1600);
+/** CLK27-1 of the newest packet's slot; 0 if the full clock is not locked. */
+int bredr_link_clk27(const bredr_link_t *link, uint32_t *clk27_1);
 
-    /**
-     * @brief Convert a received event's start sample index to its rx_clk_1600
-     *        slot-clock timestamp (625 µs per tick, 1600 Hz).
-     */
-    uint32_t bredr_sample_to_rx_clk_1600(const bredr_event_t *event);
+/** AFH map as of the newest packet (BREDR_AFH_* per channel); returns the
+ * number of channels known to be used. Channels the receiver does not cover
+ * (@p visible[ch] == 0) are always BREDR_AFH_UNKNOWN: they cannot be heard,
+ * so nothing is reported about them. @p visible NULL = all channels. */
+int bredr_link_afh_map(const bredr_link_t *link,
+                       const uint8_t visible[BREDR_HOP_CHANNELS],
+                       uint8_t map[BREDR_HOP_CHANNELS]);
 
-    /**
-     * @brief Convert a received event's start sample index to its CLKN
-     *        timestamp (312.5 µs per tick, 3200 Hz).  CLKN = 2 * rx_clk_1600.
-     */
-    uint32_t bredr_sample_to_clkn(const bredr_event_t *event);
+/** Receiver slot clock (1600 Hz) at the start of @p event. */
+static inline uint32_t bredr_event_rx_clk_1600(const bredr_event_t *event)
+{
+    return bt_sample_to_ticks(event->meta.radio_start_sample_index,
+                              event->meta.radio_sample_rate_hz,
+                              BREDR_SLOT_CLOCK_HZ);
+}
 
+/** Receiver CLKN (3200 Hz) at the start of @p event. */
+static inline uint32_t bredr_event_clkn(const bredr_event_t *event)
+{
+    return bt_sample_to_ticks(event->meta.radio_start_sample_index,
+                              event->meta.radio_sample_rate_hz, BREDR_CLKN_HZ);
+}
 
 #ifdef __cplusplus
 }

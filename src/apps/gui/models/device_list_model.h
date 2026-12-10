@@ -6,11 +6,12 @@
 #include <QPointF>
 #include <QSet>
 #include <QString>
-#include <QTimer>
 #include <QVariantList>
 #include <QVector>
 
 #include <qqmlintegration.h>
+
+#include "backend_api.h"
 
 /**
  * @brief QML-facing list model backing the DeviceListView table.
@@ -76,8 +77,8 @@ public:
 
     Q_INVOKABLE void sortBy(const QString &roleName, Qt::SortOrder order);
 
-    Q_INVOKABLE int rowForDeviceId(int id) const;
-    Q_INVOKABLE int deviceIdAt(int row) const;
+    Q_INVOKABLE int rowForDeviceId(qint64 id) const;
+    Q_INVOKABLE qint64 deviceIdAt(int row) const;
 
     /// Sentinel for "no RSSI yet" (pinned to bottom of any RSSI sort).
     static constexpr double kRssiSentinel = -999.0;
@@ -103,7 +104,7 @@ signals:
 private:
     struct Row
     {
-        int id = 0;                     // stable per-session identity (from core)
+        qint64 id = 0;                  // stable per-session identity (backend entity id)
         QString proto;                  // "BR/EDR" / "LE"
         QString addr;                   // core addr_str
         QString device;                 // core label ("Central"/"LT_ADDR N"/...)
@@ -123,47 +124,51 @@ private:
         qint64 lastSeenMs = 0;
         qint64 firstSeenMs = 0;
         unsigned long packetsSeen = 0;
-        int lastRate = 0;               // packets/sec (poll delta)
+        int lastRate = 0;               // packets in the last complete second (core)
 
         uint32_t crcInit = 0;           // BLE connection CRCInit
         int crcInitConfirmed = 0;       // 0 while still unconfirmed
         int crcInitCandidates = 0;      // distinct CRCInit candidates accumulated
 
-        qulonglong groupId = 0;         // BR/EDR piconet linkage (0 = no group)
-        int ltSlot = -2;                // -1 = connection, 255 = central,
-                                        // 0..7 = peripheral, -2 = other
-        int isLastChild = 0;            // 1 when this member is the last child
-                                        // of its piconet group (└─ vs ├─)
-        int hasChildren = 0;            // 1 when a connection row has member
-                                        // rows broken out beneath it
+        QString bredrClock;             // BR/EDR piconet full clock ("--" if unknown)
+        int bredrClockValid = 0;
+        int bredrUapFromHop = 0;        // UAP chosen from hop evidence
+        QString afhMap;                 // 79 chars: '#' used, '.' unused, '?' unknown
+        int afhUsed = 0;
+        int afhUnused = 0;
+
+        // Kind, id, piconet linkage and tree flags for the shared
+        // device-list rules (backend_device_*).
+        backend_device_node_t node{};
 
         QVector<QPointF> avgSeries;     // (seconds, dB)
     };
 
-    static QString typeLabelFor(const QString &proto, const QString &device,
-                                const QString &addrType);
+    // Type/Identifier labels and the BR/EDR piconet tree (a connection with
+    // its Central / LT_ADDR members beneath it) follow the core rules shared
+    // with the CLI device table (backend_device_*).
+    static QString typeLabelFor(const Row &r);
     static QString identifierLabelFor(const Row &r);
-    // BR/EDR piconet tree helpers (hardcoded-expanded Option 2). A row is a
-    // group parent when it is a BR/EDR "connection" member-row source, and a
-    // group child when it carries a nonzero groupId with a member ltSlot.
-    // INQUIRY / standalone / LE rows are never grouped.
     static bool isPiconetConnection(const Row &r);
     static bool isPiconetMember(const Row &r);
     static int treeRank(const Row &r);
-    // Marks isLastChild for every member of each piconet group. Expects rows
-    // already in display order (connection first, then members).
+    // Rows must already be in display order.
     static void assignTreeFlags(QVector<Row> &rows);
     static QString formatLastSeen(qint64 ms);
     bool lessThan(const Row &a, const Row &b) const;
-    QVariant sortKey(const Row &r) const;
+    static Row parseRow(const QVariantMap &m);
+    QVector<Row> buildRows(const QVariantList &rows);
+    bool hasSameIds(const QVector<Row> &next) const;
+    void applySameIds(const QVector<Row> &next);
+    void applyMembershipChange(const QVector<Row> &next);
+    void emitAllRowsChanged();
     void maybeResort();
     void rebuildLookup();
 
     static constexpr int kMaxSeriesPoints = 600;   // ~600 s at 1 Hz
 
     QVector<Row> m_rows;
-    QHash<int, int> m_rowById;          // stable device id -> display row
-    QHash<int, qulonglong> m_prevPackets; // id -> last total_packets (for rate)
+    QHash<qint64, int> m_rowById;          // stable device id -> display row
 
     QString m_sortRoleName = QStringLiteral("identifier");
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;

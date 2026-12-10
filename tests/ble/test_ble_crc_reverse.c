@@ -8,16 +8,8 @@
 #include <stdint.h>
 
 #include "ble_codec.h"
-
-static int g_failures = 0;
-
-#define TEST_ASSERT(cond)                                                     \
-    do {                                                                      \
-        if (!(cond)) {                                                        \
-            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
+#include "bt_bits.h"
+#include "test_assert.h"
 
 static uint32_t prng_state = 0x12345678u;
 
@@ -33,8 +25,6 @@ static uint32_t prng(void)
 
 int main(void)
 {
-    ble_crc_tables_init();
-
     /* Fixed vectors. */
     {
         const uint8_t header[2] = {0x00u, 0x00u};
@@ -81,20 +71,14 @@ int main(void)
 
         uint32_t crc = ble_crc_calc(header, 2u, init);
         uint8_t air_crc[3];
-        air_crc[0] = ble_bit_reverse_byte((uint8_t)((crc >> 16u) & 0xFFu));
-        air_crc[1] = ble_bit_reverse_byte((uint8_t)((crc >> 8u) & 0xFFu));
-        air_crc[2] = ble_bit_reverse_byte((uint8_t)(crc & 0xFFu));
+        air_crc[0] = bt_reverse8((uint8_t)((crc >> 16u) & 0xFFu));
+        air_crc[1] = bt_reverse8((uint8_t)((crc >> 8u) & 0xFFu));
+        air_crc[2] = bt_reverse8((uint8_t)(crc & 0xFFu));
 
         uint32_t rx_crc = ble_extract_crc(air_crc);
         TEST_ASSERT(rx_crc == (crc & 0xFFFFFFu));
         TEST_ASSERT(ble_crc_reverse_init_len2(header, rx_crc) == init);
     }
 
-    if (g_failures)
-    {
-        printf("test_ble_crc_reverse: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_ble_crc_reverse: OK\n");
-    return 0;
+    return test_finish("test_ble_crc_reverse");
 }

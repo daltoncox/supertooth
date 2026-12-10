@@ -13,24 +13,16 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "channelizer_service_internal.h"
 #include "session.h"
+#include "test_assert.h"
 
-static int g_failures = 0;
-
-#define CHECK_U64(name, actual, expected)                                     \
-    do {                                                                      \
-        uint64_t a_ = (uint64_t)(actual), e_ = (uint64_t)(expected);          \
-        if (a_ != e_) {                                                       \
-            printf("FAIL %-34s expected %llu got %llu\n", name,               \
-                   (unsigned long long)e_, (unsigned long long)a_);           \
-            g_failures++;                                                     \
-        }                                                                     \
-    } while (0)
-
-static int make_session(session_t *s, unsigned int bottom, unsigned int count,
-                        session_protocol_ref_t ref, int enable_ble, int enable_bredr)
+static int make_device_session(session_t *s, radio_device_type_t device,
+                               unsigned int bottom, unsigned int count,
+                               session_protocol_ref_t ref, int enable_ble,
+                               int enable_bredr)
 {
-    session_config_t cfg = { .device_type = RADIO_DEVICE_HACKRF, .device_id = NULL, .debug = 0 };
+    session_config_t cfg = { .device_type = device, .device_id = NULL, .debug = 0 };
     if (session_init(s, &cfg) != 0)
         return -1;
     if (enable_ble)
@@ -44,6 +36,13 @@ static int make_session(session_t *s, unsigned int bottom, unsigned int count,
         session_enable_bredr(s, &bc, NULL, NULL);
     }
     return session_tune(s, ref, bottom, count);
+}
+
+static int make_session(session_t *s, unsigned int bottom, unsigned int count,
+                        session_protocol_ref_t ref, int enable_ble, int enable_bredr)
+{
+    return make_device_session(s, RADIO_DEVICE_HACKRF, bottom, count, ref,
+                               enable_ble, enable_bredr);
 }
 
 /* bladeRF-backed sessions for ceiling tests (80 Msps via 8-bit oversample).
@@ -54,20 +53,8 @@ static int make_bladerf_session(session_t *s, unsigned int bottom,
                                 session_protocol_ref_t ref, int enable_ble,
                                 int enable_bredr)
 {
-    session_config_t cfg = { .device_type = RADIO_DEVICE_BLADERF, .device_id = NULL, .debug = 0 };
-    if (session_init(s, &cfg) != 0)
-        return -1;
-    if (enable_ble)
-    {
-        session_ble_config_t bc = { .enforce_crc = 1u };
-        session_enable_ble(s, &bc, NULL, NULL);
-    }
-    if (enable_bredr)
-    {
-        session_bredr_config_t bc = { 0 };
-        session_enable_bredr(s, &bc, NULL, NULL);
-    }
-    return session_tune(s, ref, bottom, count);
+    return make_device_session(s, RADIO_DEVICE_BLADERF, bottom, count, ref,
+                               enable_ble, enable_bredr);
 }
 
 /* File-replay sessions see the generic 80 Msps ceiling (wideband tunes). */
@@ -75,20 +62,8 @@ static int make_file_session(session_t *s, unsigned int bottom,
                               unsigned int count, session_protocol_ref_t ref,
                               int enable_ble, int enable_bredr)
 {
-    session_config_t cfg = { .device_type = RADIO_DEVICE_FILE, .device_id = NULL, .debug = 0 };
-    if (session_init(s, &cfg) != 0)
-        return -1;
-    if (enable_ble)
-    {
-        session_ble_config_t bc = { .enforce_crc = 1u };
-        session_enable_ble(s, &bc, NULL, NULL);
-    }
-    if (enable_bredr)
-    {
-        session_bredr_config_t bc = { 0 };
-        session_enable_bredr(s, &bc, NULL, NULL);
-    }
-    return session_tune(s, ref, bottom, count);
+    return make_device_session(s, RADIO_DEVICE_FILE, bottom, count, ref,
+                               enable_ble, enable_bredr);
 }
 
 static void test_tune_layout(void)
@@ -188,16 +163,16 @@ static void test_processor_counts(void)
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
         CHECK_U64("hybrid bredr-ref bredr count", bredr_n, 20u);
         CHECK_U64("hybrid bredr-ref ble count", ble_n, 10u);
-        /* Shared topology: single-lane 1 MHz service, one RF reader total,
-         * BLE workers stride the 1 MHz lanes directly. */
-        CHECK_U64("hybrid shared K==1", s.chan_svc.K, 1u);
+        /* Shared topology: one 20-bin 1 MHz bank, one RF reader total,
+         * BLE workers stride the 1 MHz bins directly. */
+        CHECK_U64("hybrid shared M==20", s.chan_svc->M, 20u);
         CHECK_U64("hybrid shared grid 1MHz",
-                  s.chan_svc.grid_actual_hz, 1000000u);
+                  s.chan_svc->grid_actual_hz, 1000000u);
         CHECK_U64("hybrid shared single rf reader",
                   s.dispatcher->reader_count, 1u);
         for (size_t i = 0u; i < ble_n; i++)
             CHECK_U64("hybrid shared ble stride 1",
-                      s.ble_channels[i].reader.view_stride, 1u);
+                      s.ble_channels[i].rx.reader.view_stride, 1u);
         session_destroy(&s);
     }
 
@@ -287,11 +262,12 @@ static void test_processor_counts(void)
               session_tune(NULL, SESSION_REF_BLE, 0u, 2u), -1);
 }
 
-static void test_wideband_lanes(void)
+static void test_wideband_windows(void)
 {
-    /* Lane-split allowlist: even C<=20, else K=ceil(C/20) lanes with
-     * C%K==0 and even C/K<=20, plus 79 ("all": full 0..78 band at 80 Msps,
-     * LO 2441 MHz). 80 as a count is still rejected (band holds 79). */
+    /* Offered-width allowlist (UI policy, unchanged from the lane era): even
+     * C<=20, else C%K==0 with even C/K<=20 for K=ceil(C/20), plus 79
+     * ("all": full 0..78 band at 80 Msps, LO 2441 MHz). 80 as a count is
+     * still rejected (band holds 79). */
     static const unsigned int valid[] = {
         2u, 4u, 6u, 8u, 10u, 12u, 14u, 16u, 18u, 20u,
         24u, 28u, 32u, 36u, 40u, 42u, 48u, 54u, 60u, 64u, 72u,
@@ -312,7 +288,7 @@ static void test_wideband_lanes(void)
     CHECK_U64("bredr C=80 rejected",
               channelizer_service_valid_bredr_count(80u), 0u);
 
-    /* 40ch hybrid on file replay: K=2, M_lane=20, 40 BR/EDR + 20 BLE. */
+    /* 40ch hybrid on file replay: one M=40 bank, 40 BR/EDR + 20 BLE. */
     {
         session_t s;
         memset(&s, 0, sizeof(s));
@@ -321,21 +297,21 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("wideband 40ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("wideband 40ch K", s.chan_svc.K, 2u);
-        CHECK_U64("wideband 40ch M_lane", s.chan_svc.M_lane, 20u);
+        CHECK_U64("wideband 40ch M", s.chan_svc->M, 40u);
+        CHECK_U64("wideband 40ch workers >= 1", s.chan_svc->workers >= 1u, 1u);
         CHECK_U64("wideband 40ch bredr count", bredr_n, 40u);
         CHECK_U64("wideband 40ch ble count", ble_n, 20u);
-        CHECK_U64("wideband 40ch rf readers", s.dispatcher->reader_count, 2u);
+        CHECK_U64("wideband 40ch rf readers", s.dispatcher->reader_count, 1u);
         for (size_t i = 0u; i < bredr_n; i++)
         {
-            if (s.bredr_channels[i].reader.view_M != 20u ||
-                s.bredr_channels[i].reader.view_decimation != 20u)
+            if (s.bredr_channels[i].rx.reader.view_M != 40u ||
+                s.bredr_channels[i].rx.reader.view_decimation != 20u)
             {
                 printf("FAIL wideband 40ch bredr[%zu] M/decim\n", i);
                 g_failures++;
                 break;
             }
-            if (s.bredr_channels[i].reader.view_bin >= 20u)
+            if (s.bredr_channels[i].rx.reader.view_bin >= 40u)
             {
                 printf("FAIL wideband 40ch bredr[%zu] bin range\n", i);
                 g_failures++;
@@ -345,7 +321,7 @@ static void test_wideband_lanes(void)
         session_destroy(&s);
     }
 
-    /* 72ch hybrid on file replay: K=4, M_lane=18. */
+    /* 72ch hybrid on file replay: one M=72 bank. */
     {
         session_t s;
         memset(&s, 0, sizeof(s));
@@ -354,13 +330,12 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("wideband 72ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("wideband 72ch K", s.chan_svc.K, 4u);
-        CHECK_U64("wideband 72ch M_lane", s.chan_svc.M_lane, 18u);
+        CHECK_U64("wideband 72ch M", s.chan_svc->M, 72u);
         CHECK_U64("wideband 72ch bredr count", bredr_n, 72u);
         session_destroy(&s);
     }
 
-    /* "all" hybrid on file replay: 80 Msps, K=4, M_lane=20, LO 2441 MHz
+    /* "all" hybrid on file replay: 80 Msps, one M=80 bank, LO 2441 MHz
      * (whole MHz: no half-channel premix), 79 BR/EDR + 40 BLE. */
     {
         session_t s;
@@ -372,18 +347,16 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("all 79ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("all 79ch K", s.chan_svc.K, 4u);
-        CHECK_U64("all 79ch M_lane", s.chan_svc.M_lane, 20u);
-        CHECK_U64("all 79ch grid", s.chan_svc.grid_actual_hz, 1000000u);
+        CHECK_U64("all 79ch M", s.chan_svc->M, 80u);
+        CHECK_U64("all 79ch rf readers", s.dispatcher->reader_count, 1u);
+        CHECK_U64("all 79ch grid", s.chan_svc->grid_actual_hz, 1000000u);
         CHECK_U64("all 79ch bredr count", bredr_n, 79u);
         CHECK_U64("all 79ch ble count", ble_n, 40u);
-        CHECK_U64("all 79ch lo_eff == lo", s.chan_svc.lo_eff_hz,
+        CHECK_U64("all 79ch lo_eff == lo", s.chan_svc->lo_eff_hz,
                   s.lo_frequency_hz);
-        for (unsigned int k = 0u; k < s.chan_svc.K; k++)
-            CHECK_U64("all 79ch ddc shift whole-MHz",
-                      (uint64_t)((s.chan_svc.ddc[k].shift_hz % 1000000) +
-                                 1000000),
-                      1000000u);
+        for (unsigned int k = 0u; k < s.chan_svc->workers; k++)
+            CHECK_U64("all 79ch no premix",
+                      s.chan_svc->slice_dsp[k].shift_hz, 0u);
         session_destroy(&s);
     }
 
@@ -488,13 +461,13 @@ static void test_wideband_lanes(void)
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("ble wideband 40ch setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
-        CHECK_U64("ble wideband 40ch K", s.chan_svc.K, 4u);
+        CHECK_U64("ble wideband 40ch M", s.chan_svc->M, 40u);
         CHECK_U64("ble wideband 40ch grid 2MHz",
-                  s.chan_svc.grid_actual_hz, 2000000u);
+                  s.chan_svc->grid_actual_hz, 2000000u);
         CHECK_U64("ble wideband 40ch count", ble_n, 40u);
         for (size_t i = 0u; i < ble_n; i++)
             CHECK_U64("ble wideband stride 2",
-                      s.ble_channels[i].reader.view_stride, 2u);
+                      s.ble_channels[i].rx.reader.view_stride, 2u);
         session_destroy(&s);
     }
 
@@ -507,10 +480,10 @@ static void test_wideband_lanes(void)
         CHECK_U64("ble narrow stride setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
         CHECK_U64("ble narrow grid 2MHz",
-                  s.chan_svc.grid_actual_hz, 2000000u);
+                  s.chan_svc->grid_actual_hz, 2000000u);
         for (size_t i = 0u; i < ble_n; i++)
             CHECK_U64("ble narrow stride 2",
-                      s.ble_channels[i].reader.view_stride, 2u);
+                      s.ble_channels[i].rx.reader.view_stride, 2u);
         session_destroy(&s);
     }
 }
@@ -743,19 +716,89 @@ static void test_rf_mapping(void)
     CHECK_U64("rf24 not adv", ble_rf_is_advertising(24), 0);
 }
 
+/* session_compute_tune() reports exactly what session_tune() applies, and
+ * session_supported_counts() lists exactly the counts that validate. */
+static void test_compute_tune_and_counts(void)
+{
+    static const struct {
+        session_protocol_ref_t ref;
+        unsigned int bottom, count;
+        uint32_t lo_hz, rate_hz;
+    } cases[] = {
+        { SESSION_REF_BREDR, 0u, 20u, 2411500000u, 20000000u },
+        { SESSION_REF_BREDR, 0u, 2u,  2402500000u, 4000000u },  /* rate floor */
+        { SESSION_REF_BREDR, 0u, 79u, 2441000000u, 80000000u }, /* "all" */
+        { SESSION_REF_BLE,   0u, 1u,  2402000000u, 4000000u },
+        { SESSION_REF_BLE,   0u, 10u, 2411000000u, 20000000u },
+    };
+    for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++)
+    {
+        uint32_t lo = 0u, rate = 0u;
+        CHECK_TRUE("compute_tune ok",
+                   session_compute_tune(cases[i].ref, cases[i].bottom,
+                                        cases[i].count, &lo, &rate) ==
+                       SESSION_LAYOUT_OK);
+        CHECK_U64("compute_tune lo", lo, cases[i].lo_hz);
+        CHECK_U64("compute_tune rate", rate, cases[i].rate_hz);
+
+        session_t s;
+        memset(&s, 0, sizeof(s));
+        int ble = cases[i].ref == SESSION_REF_BLE;
+        CHECK_TRUE("compute_tune session",
+                   make_file_session(&s, cases[i].bottom, cases[i].count,
+                                     cases[i].ref, ble, !ble) == 0);
+        CHECK_U64("session lo matches", s.lo_frequency_hz, lo);
+        CHECK_U64("session rate matches", s.sample_rate_hz, rate);
+        session_destroy(&s);
+    }
+    uint32_t lo, rate;
+    CHECK_TRUE("compute_tune out of band",
+               session_compute_tune(SESSION_REF_BREDR, 70u, 10u, &lo, &rate) ==
+                   SESSION_LAYOUT_BAD_RANGE);
+
+    static const struct {
+        radio_device_type_t device;
+        session_protocol_ref_t ref;
+    } grids[] = {
+        { RADIO_DEVICE_HACKRF, SESSION_REF_BREDR },
+        { RADIO_DEVICE_HACKRF, SESSION_REF_BLE },
+        { RADIO_DEVICE_FILE,   SESSION_REF_BREDR },
+        { RADIO_DEVICE_FILE,   SESSION_REF_BLE },
+    };
+    for (size_t g = 0u; g < sizeof(grids) / sizeof(grids[0]); g++)
+    {
+        const int le = grids[g].ref == SESSION_REF_BLE;
+        unsigned int counts[BREDR_SESSION_MAX_CHANNELS];
+        size_t n = session_supported_counts(grids[g].device, grids[g].ref,
+                                            counts, BREDR_SESSION_MAX_CHANNELS);
+        CHECK_TRUE("supported counts nonempty", n > 0u);
+        size_t k = 0u;
+        for (unsigned int c = 1u; c <= BREDR_SESSION_MAX_CHANNELS; c++)
+        {
+            int offered = (le || (c & 1u) == 0u || c == BREDR_SESSION_MAX_CHANNELS) &&
+                          session_validate_layout(grids[g].device, le, !le,
+                                                  grids[g].ref, 0u, c) ==
+                              SESSION_LAYOUT_OK;
+            if (!offered)
+                continue;
+            CHECK_TRUE("supported count listed in order", k < n && counts[k] == c);
+            k++;
+        }
+        CHECK_U64("supported count total", n, k);
+        CHECK_U64("widest supported is the default", counts[n - 1u],
+                  le ? session_default_ble_count(grids[g].device)
+                     : session_default_bredr_count(grids[g].device));
+    }
+}
+
 int main(void)
 {
     test_tune_layout();
     test_processor_counts();
-    test_wideband_lanes();
+    test_wideband_windows();
     test_validate_layout();
     test_rf_mapping();
+    test_compute_tune_and_counts();
 
-    if (g_failures)
-    {
-        printf("test_channel_layout: %d FAILURES\n", g_failures);
-        return 1;
-    }
-    printf("test_channel_layout: OK\n");
-    return 0;
+    return test_finish("test_channel_layout");
 }

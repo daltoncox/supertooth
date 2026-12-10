@@ -18,10 +18,10 @@
 #define SAMPLE_BLOCK_RADIO_CHUNK_SAMPLES 65536u
 #define SAMPLE_READER_QUEUE_CAPACITY 8u
 /* Worst-case fan-out: 79 BR/EDR channel workers + 40 BLE channel workers
- * sharing partitioned output dispatchers in a full-span session, plus up to
- * 4 DDC readers broadcasting on the RF dispatcher. Headroom above the
- * maximum so a future channel never fails init silently. */
-#define SAMPLE_DISPATCHER_READER_CAPACITY 64u
+ * all reading the channelizer's single output dispatcher in a full-span
+ * session (the RF dispatcher has just the channelizer feeder). Headroom
+ * above the maximum so a future channel never fails init silently. */
+#define SAMPLE_DISPATCHER_READER_CAPACITY 128u
 #define SAMPLE_DISPATCHER_BLOCK_CAPACITY 64u
 
 typedef struct sample_block
@@ -29,7 +29,7 @@ typedef struct sample_block
     float complex samples[SAMPLE_BLOCK_SAMPLE_CAPACITY];
     unsigned int num_samples;
     uint64_t block_base_sample;
-    unsigned int refcount;
+    _Atomic unsigned int refcount;
 } sample_block_t;
 
 typedef struct
@@ -43,17 +43,19 @@ typedef struct
     unsigned long dropped_blocks;
 
     /* Optional channel view. view_stride == 0 means raw mode: next()
-     * hands out pool blocks directly (zero copy). Otherwise next() gathers
-     * blk[view_bin + k*view_M], stepping k by view_stride, into
-     * view_scratch (exactly one copy, owned here). */
-    unsigned int  view_bin;        /* element offset of this stream in a frame */
-    unsigned int  view_M;          /* elements per frame */
-    unsigned int  view_stride;     /* frames skipped per output sample; 0 = raw */
+     * hands out pool blocks directly (zero copy). Otherwise the blocks are
+     * channelizer output in channel-major layout -- frames = num_samples /
+     * view_M, channel b's frames contiguous at samples[b * frames] -- and
+     * next() returns bin view_bin's row: in place at stride 1 (zero copy),
+     * or every view_stride-th frame gathered into view_scratch. */
+    unsigned int  view_bin;        /* channel (row) index in the block */
+    unsigned int  view_M;          /* channels (rows) per block */
+    unsigned int  view_stride;     /* frames per output sample; 0 = raw */
     unsigned int  view_decimation; /* end-to-end RF->demod decimation */
-    unsigned int  view_rate_hz;    /* post-gather stream rate (2 Msps) */
+    unsigned int  view_rate_hz;    /* output stream rate (2 Msps) */
     uint32_t      view_center_hz;  /* RF centre of this stream */
     float         view_rssi_cal_db;
-    float complex *view_scratch;   /* gather buffer (view mode only) */
+    float complex *view_scratch;   /* gather buffer (stride > 1 only) */
     size_t         view_cap;
     sample_block_t *view_held;     /* checked-out block, auto-released */
 } sample_reader_t;
@@ -69,9 +71,19 @@ typedef struct
 
 void sample_block_release(sample_block_t *block);
 
+/** Take an additional reference on @p block (balanced by one
+ *  sample_block_release). Lets a consumer keep a block alive past the
+ *  reader's next() call, e.g. while a worker thread still reads it. */
+void sample_block_retain(sample_block_t *block);
+
 int sample_dispatcher_init(sample_dispatcher_t *dispatcher);
 void sample_dispatcher_destroy(sample_dispatcher_t *dispatcher);
-void sample_dispatcher_reset(sample_dispatcher_t *dispatcher);
+
+/** Heap-allocate and init a dispatcher into @p out. Returns 0 / -1. */
+int  sample_dispatcher_create(sample_dispatcher_t **out);
+/** Destroy and free a dispatcher made by sample_dispatcher_create(), then
+ *  NULL the caller's pointer. NULL-safe. */
+void sample_dispatcher_free(sample_dispatcher_t **dispatcher);
 void sample_dispatcher_note_drop(sample_dispatcher_t *dispatcher, int debug_enabled);
 sample_block_t *sample_dispatcher_acquire_block(sample_dispatcher_t *dispatcher);
 unsigned int sample_dispatcher_push_block(sample_dispatcher_t *dispatcher,
@@ -131,9 +143,10 @@ int sample_reader_wait_pop(sample_reader_t *reader,
                             sample_block_t **block);
 
 /**
- * Describe an already-registered reader as one strided stream (plain
- * scalars, so no service types cross into the radio layer). Copies the
- * view fields and sizes view_scratch = BLOCK_CAP/M/stride + 16.
+ * Describe an already-registered reader as one channel of channel-major
+ * blocks (plain scalars, so no service types cross into the radio layer).
+ * Copies the view fields; stride > 1 also allocates
+ * view_scratch = BLOCK_CAP/M/stride + 16.
  * Fails (-1, reader left raw) on bad args (NULL, M==0, stride==0,
  * bin>=M, decimation==0, rate==0) or double-configure.
  */
@@ -150,15 +163,24 @@ int sample_reader_configure_view(sample_reader_t *reader,
  * previously held block, wait_pops the next one and holds it (nonzero
  * return on shutdown/bad args; any held block is kept for destroy).
  *
- * Raw mode returns pool pointers directly (zero copy); view mode gathers
- * into the reader-owned scratch (one copy). Empty blocks are returned
- * as-is (count 0, caller continues). Output is valid until the next call
- * or destroy; single-thread owner only.
+ * Raw mode and stride-1 views return pointers into the pool block (zero
+ * copy); stride > 1 gathers into the reader-owned scratch. Empty blocks are
+ * returned as-is (count 0, caller continues). Output is valid until
+ * sample_reader_release_held(), the next call or destroy; single-thread
+ * owner only.
  */
 int sample_reader_next(sample_reader_t *reader,
                        const _Atomic unsigned int *shutdown,
                        const float complex **out_samples,
                        unsigned int *out_count,
                        uint64_t *out_base_radio);
+
+/**
+ * Release the block the last sample_reader_next() checked out (its samples
+ * become invalid). Optional: next() also does this. A thread that serves
+ * several readers must call it once done with each block, or every reader
+ * keeps its last block pinned until its next turn.
+ */
+void sample_reader_release_held(sample_reader_t *reader);
 
 #endif

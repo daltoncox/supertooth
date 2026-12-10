@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+#include <stdbool.h>
+
 #include "session.h"
 
 /**
@@ -22,8 +24,9 @@
 typedef struct app_device_view app_device_view_t;
 
 /* Start the background poller/printer. Returns NULL on allocation failure.
- * @p session must outlive the returned view. */
-app_device_view_t *app_device_view_start(session_t *session);
+ * @p session must outlive the returned view. @p piconet_columns adds the
+ * BR/EDR piconet Clock and AFH columns (the bredr mode). */
+app_device_view_t *app_device_view_start(session_t *session, bool piconet_columns);
 
 /* Stop the poller, join its thread, and (on a TTY) leave the cursor below
  * the final table so subsequent output (e.g. the session summary) follows
