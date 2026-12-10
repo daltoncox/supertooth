@@ -145,10 +145,50 @@ static void test_registry_learns_nap(void)
     bredr_registry_free(&reg);
 }
 
+/* A role switch on our adapter's piconet: the remote's FHS is sent with
+ * our access code and our UAP as CRC seed, but carries its own address.
+ * Read even before our LAP is promoted, and filed under the remote. */
+static void test_local_piconet_fhs(void)
+{
+    bredr_registry_t reg;
+    bredr_registry_config_t rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.promote_threshold = 100u; /* a short burst never promotes */
+    rc.hop_solver = BREDR_HOP_SOLVER_OFF;
+    bredr_registry_init(&reg, &rc);
+    bredr_local_adapter_t a;
+    memset(&a, 0, sizeof(a));
+    a.lap = 0xACE9C4u;
+    a.uap = 0xA9u;
+    bredr_registry_set_local_adapters(&reg, &a, 1);
+
+    CHECK_TRUE("remote NAP unknown", !bredr_registry_nap_known(&reg, LAP, UAP));
+    CHECK_TRUE("local NAP known", bredr_registry_nap_known(&reg, 0xACE9C4u, 0xA9u));
+
+    bredr_fhs_t in = sample();
+    bredr_event_t ev;
+    make_event(&ev, a.lap, 300u);
+    build_fhs_frame(&ev.frame, &in, a.uap, 33u);
+    ev.frame.lap = a.lap;
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_TRUE("learned from our piconet", bredr_registry_nap_known(&reg, LAP, UAP));
+    CHECK_TRUE("other UAP still unknown", !bredr_registry_nap_known(&reg, LAP, 0x47u));
+    CHECK_U64("our LAP not promoted", reg.conns_count, 0u);
+
+    /* The same frame on a non-local, unpromoted LAP is not decoded (its
+     * UAP is unknown). */
+    bredr_registry_free(&reg);
+    bredr_registry_init(&reg, &rc);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_TRUE("non-local candidate ignored", !bredr_registry_nap_known(&reg, LAP, UAP));
+    bredr_registry_free(&reg);
+}
+
 int main(void)
 {
     test_parse();
     test_extract();
     test_registry_learns_nap();
+    test_local_piconet_fhs();
     return test_finish("test_fhs");
 }

@@ -243,7 +243,8 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on);
  *  manufacturer and features (@p probe_extended; may show a polkit
  *  prompt). Both off by default. */
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
-                                     int probe_extended, int hci_dev);
+                                     int probe_extended, int hci_dev,
+                                     const char *hci_addr);
 
 /** Status callback for the active-info adapter, invoked on the session
  *  worker thread when a run opens it: @p ok 1 = all requested probes on,

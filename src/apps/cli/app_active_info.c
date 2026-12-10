@@ -86,9 +86,13 @@ void app_active_info_print(FILE *out, uint32_t lap, uint8_t uap,
 {
     char features[1024];
 
-    fprintf(out, "[Active Info] Central 00:00:%02X:%02X:%02X:%02X (LAP %06" PRIX32 ")\n",
-            uap, (unsigned)((lap >> 16) & 0xFFu), (unsigned)((lap >> 8) & 0xFFu),
-            (unsigned)(lap & 0xFFu), lap);
+    /* Paging needs only LAP+UAP; the NAP is 00:00 unless the driver
+     * reported the full address. */
+    const unsigned int nap = ri->nap_valid ? ri->nap : 0u;
+    fprintf(out, "[Active Info] Central %02X:%02X:%02X:%02X:%02X:%02X (LAP %06" PRIX32 "%s)\n",
+            nap >> 8, nap & 0xFFu, uap, (unsigned)((lap >> 16) & 0xFFu),
+            (unsigned)((lap >> 8) & 0xFFu), (unsigned)(lap & 0xFFu), lap,
+            ri->nap_valid ? ", full address from HCI" : ", NAP unknown");
     if (ri->have & BREDR_REMOTE_HAVE_NAME)
         fprintf(out, "  Device Name  : %s\n", ri->name);
     if (ri->have & BREDR_REMOTE_HAVE_VERSION)

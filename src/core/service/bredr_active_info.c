@@ -16,6 +16,7 @@
 #include "hci_raw.h"
 
 #define DEFAULT_MAX_ATTEMPTS 8u
+#define DEFAULT_MAX_ROLE_SWITCH_ATTEMPTS 4u
 #define DEFAULT_STALE_MS 300000.0
 #define MAX_TARGETS 256u
 #define IDLE_WAIT_MS 1000.0
@@ -34,6 +35,8 @@ typedef struct {
     int state;            /* bredr_remote_info_state_t */
     int superseded;       /* a newer UAP took over this LAP */
     unsigned int attempts;
+    unsigned int rs_attempts; /* queries that ran role-switch cycles */
+    int nap_known;        /* last answer of cfg.nap_known */
     double next_ms;       /* earliest next query */
     double last_seen_ms;
     hci_remote_info_t info;
@@ -94,6 +97,7 @@ static const char *step_name(uint32_t step)
     case HCI_INFO_FEATURES: return "connect/features";
     case HCI_INFO_VERSION: return "version";
     case HCI_INFO_EXT_FEATURES: return "ext features";
+    case HCI_INFO_ROLE_SWITCH: return "role switch";
     default: return "query";
     }
 }
@@ -113,10 +117,21 @@ void bredr_active_info_to_remote(const hci_remote_info_t *src, int state,
     dst->manufacturer = src->manufacturer;
     memcpy(dst->features, src->features, sizeof(dst->features));
     dst->pages_valid = src->pages_valid;
+    if (src->full_addr_valid)
+    {
+        dst->nap = (uint16_t)(src->full_addr.b[4] | (src->full_addr.b[5] << 8));
+        dst->nap_valid = 1;
+    }
     dst->max_page = src->max_page;
     if (src->last_status != 0u)
         snprintf(dst->last_error, sizeof(dst->last_error), "%s: %s",
                  step_name(src->last_failed_step), hci_status_str(src->last_status));
+}
+
+static int nap_wanted(const bredr_active_info_t *s, const target_t *t)
+{
+    return s->cfg.nap_known && (s->cfg.allowed_steps & HCI_INFO_ROLE_SWITCH) &&
+           !t->nap_known && t->rs_attempts < s->cfg.max_role_switch_attempts;
 }
 
 static void publish(bredr_active_info_t *s, const target_t *t)
@@ -125,6 +140,9 @@ static void publish(bredr_active_info_t *s, const target_t *t)
         return;
     bredr_remote_info_t ri;
     bredr_active_info_to_remote(&t->info, t->state, t->attempts, &ri);
+    ri.nap_probes = t->rs_attempts;
+    ri.role_switches = t->info.role_switches;
+    ri.nap_wanted = nap_wanted(s, t) && t->state != BREDR_REMOTE_INFO_GAVE_UP;
     s->cfg.sink(s->cfg.sink_ctx, t->lap, t->uap, &ri);
 }
 
@@ -144,7 +162,18 @@ static void logf_line(bredr_active_info_t *s, const char *fmt, ...)
 
 static uint32_t wanted(const bredr_active_info_t *s, const target_t *t)
 {
-    return hci_info_missing(&t->info) & s->cfg.allowed_steps;
+    uint32_t w = hci_info_missing(&t->info) & s->cfg.allowed_steps;
+    if (nap_wanted(s, t))
+        w |= HCI_INFO_ROLE_SWITCH;
+    return w;
+}
+
+static target_t *find_target(bredr_active_info_t *s, uint32_t lap, uint8_t uap)
+{
+    for (size_t i = 0; i < s->count; i++)
+        if (s->targets[i].lap == lap && s->targets[i].uap == uap)
+            return &s->targets[i];
+    return NULL;
 }
 
 /* Due target with the earliest deadline, or NULL; *next_out = soonest
@@ -179,9 +208,31 @@ static void run_one(bredr_active_info_t *s, target_t *t)
 {
     const uint32_t lap = t->lap;
     const uint8_t uap = t->uap;
-    const uint32_t want = wanted(s, t);
-    hci_remote_info_t info = t->info;
     t->state = BREDR_REMOTE_INFO_QUERYING;
+
+    /* Refresh NAP knowledge first (registry call: not under our lock). An
+     * FHS caught after the previous attempt ends the role switching. */
+    if (s->cfg.nap_known && !t->nap_known)
+    {
+        pthread_mutex_unlock(&s->lock);
+        int known = s->cfg.nap_known(s->cfg.nap_known_ctx, lap, uap);
+        pthread_mutex_lock(&s->lock);
+        if (!(t = find_target(s, lap, uap)))
+            return;
+        t->nap_known = known;
+    }
+    const uint32_t want = wanted(s, t);
+    if (want == 0u)
+    {
+        t->state = BREDR_REMOTE_INFO_COMPLETE;
+        target_t done = *t;
+        pthread_mutex_unlock(&s->lock);
+        logf_line(s, "active info %06X: NAP learned, complete", (unsigned)lap);
+        publish(s, &done);
+        pthread_mutex_lock(&s->lock);
+        return;
+    }
+    hci_remote_info_t info = t->info;
     target_t snap = *t;
     pthread_mutex_unlock(&s->lock);
 
@@ -195,18 +246,26 @@ static void run_one(bredr_active_info_t *s, target_t *t)
 
     pthread_mutex_lock(&s->lock);
     /* The table may have grown (realloc): find the target again. */
-    t = NULL;
-    for (size_t i = 0; i < s->count; i++)
-        if (s->targets[i].lap == lap && s->targets[i].uap == uap)
-            t = &s->targets[i];
-    if (!t)
+    if (!(t = find_target(s, lap, uap)))
         return;
     t->info = info;
     t->attempts++;
+    if (want & HCI_INFO_ROLE_SWITCH)
+        t->rs_attempts++;
     const double now = now_ms(s);
-    if (wanted(s, t) == 0u)
+    /* Whether this attempt's FHS was caught is only known later (the SDR
+     * path lags): with only the NAP left, check again soon. */
+    const uint32_t left = wanted(s, t);
+    if (left == 0u)
         t->state = BREDR_REMOTE_INFO_COMPLETE;
-    else if (t->attempts >= s->cfg.max_attempts || s->stop)
+    else if (left == HCI_INFO_ROLE_SWITCH && (got & HCI_INFO_ROLE_SWITCH) && !s->stop)
+    {
+        t->state = BREDR_REMOTE_INFO_PENDING;
+        t->next_ms = now + bredr_active_info_backoff_ms(1u);
+    }
+    /* The NAP alone is bounded by its own cap (rs_attempts), not this one. */
+    else if (((left & ~HCI_INFO_ROLE_SWITCH) && t->attempts >= s->cfg.max_attempts) ||
+             s->stop)
         t->state = BREDR_REMOTE_INFO_GAVE_UP;
     else
     {
@@ -241,9 +300,21 @@ static void *worker_main(void *arg)
             run_one(s, t);
             continue;
         }
+        if (s->cfg.idle)
+        {
+            pthread_mutex_unlock(&s->lock);
+            s->cfg.idle(s->cfg.query_ctx);
+            pthread_mutex_lock(&s->lock);
+            if (s->stop)
+                break;
+            if (pick_due(s, now_ms(s), &next))
+                continue;
+        }
         double wait = next - now_ms(s);
         if (wait < 10.0)
             wait = 10.0;
+        if (s->cfg.idle && wait > IDLE_WAIT_MS)
+            wait = IDLE_WAIT_MS;
         struct timespec ts;
         clock_gettime(CLOCK_REALTIME, &ts);
         long long ns = (long long)ts.tv_nsec + (long long)(wait * 1e6);
@@ -267,7 +338,9 @@ bredr_active_info_t *bredr_active_info_create(const bredr_active_info_config_t *
         s->cfg.max_attempts = DEFAULT_MAX_ATTEMPTS;
     if (s->cfg.stale_ms <= 0.0)
         s->cfg.stale_ms = DEFAULT_STALE_MS;
-    s->cfg.allowed_steps &= HCI_INFO_ALL;
+    if (s->cfg.max_role_switch_attempts == 0u)
+        s->cfg.max_role_switch_attempts = DEFAULT_MAX_ROLE_SWITCH_ATTEMPTS;
+    s->cfg.allowed_steps &= HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
     s->targets = (target_t *)calloc(MAX_TARGETS, sizeof(target_t));
     if (!s->targets)
     {

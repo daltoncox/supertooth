@@ -59,6 +59,8 @@ public:
      *  - probeExtended  also read LMP version / manufacturer / features
      *                 (false; may show a polkit prompt)
      *  - hciDev       adapter index N of hciN for the probes (0)
+     *  - hciAddr      its address; preferred, since a USB adapter's index
+     *                 changes when the kernel resets it or it is replugged
      *  - hackrfLna, hackrfVga, hackrfAmp   HackRF gains (24, 18, false)
      *  - bladerfGain  bladeRF overall RX gain dB (30)
      * Gains are clamped to each device's grid by the backend.

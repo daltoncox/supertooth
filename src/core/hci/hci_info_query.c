@@ -24,6 +24,8 @@ void hci_query_opts_default(hci_query_opts_t *o)
     o->name_timeout_ms = 15000;
     o->conn_timeout_ms = 20000;
     o->cmd_timeout_ms = 10000;
+    o->role_switch_cycles = 3;
+    o->role_hold_ms = 200;
 }
 
 static int has_ext_pages(const hci_remote_info_t *info)
@@ -129,6 +131,29 @@ static int wait_for(int fd, const hci_query_opts_t *o, int timeout_ms,
     return 0;
 }
 
+/* An event address for our target (same LAP+UAP) with a NAP: the driver
+ * knows the full address. */
+static void note_addr(hci_remote_info_t *info, const hci_bdaddr_t *paged,
+                      const hci_event_t *ev)
+{
+    const uint8_t *b = ev->bdaddr.b;
+    if (ev->status == 0u && memcmp(b, paged->b, 4) == 0 && (b[4] | b[5]) != 0u &&
+        memcmp(b + 4, paged->b + 4, 2) != 0)
+    {
+        info->full_addr = ev->bdaddr;
+        info->full_addr_valid = 1u;
+    }
+}
+
+uint32_t hci_info_note_addr(hci_remote_info_t *info, const hci_bdaddr_t *paged,
+                            const hci_event_t *ev)
+{
+    if (!info || !paged || !ev)
+        return 0u;
+    note_addr(info, paged, ev);
+    return info->full_addr_valid;
+}
+
 static void note_failure(hci_remote_info_t *info, uint32_t step, uint8_t status)
 {
     info->last_status = status;
@@ -178,6 +203,8 @@ static uint8_t do_name(int fd, const hci_bdaddr_t *addr, const hci_query_opts_t 
     wait_spec_t w = {.code = HCI_EV_REMOTE_NAME, .by_addr = 1, .addr = *addr, .page = -1};
     uint8_t st = run_step(fd, o, HCI_OP_REMOTE_NAME_REQ, p, sizeof(p),
                           o->name_timeout_ms, &w, info, ev);
+    if (st == 0u)
+        note_addr(info, addr, ev);
     if (st == HCI_STATUS_LOCAL_TIMEOUT || (st == HCI_STATUS_LOCAL_IO && cancelled(o)))
         hci_command_sync(fd, HCI_OP_REMOTE_NAME_CANCEL, addr->b, 6, 1000, NULL);
     return st;
@@ -209,6 +236,88 @@ static int do_connect(int fd, const hci_bdaddr_t *addr, const hci_query_opts_t *
     return ev->status == 0u ? (int)ev->handle : -1;
 }
 
+static void sleep_ms(int ms)
+{
+    struct timespec ts = {ms / 1000, (long)(ms % 1000) * 1000000L};
+    nanosleep(&ts, NULL);
+}
+
+/* Our current role on @p handle (HCI_ROLE_*), or -1. */
+static int our_role(int fd, uint16_t handle, const hci_query_opts_t *o)
+{
+    uint8_t hp[2];
+    put16(hp, handle);
+    hci_event_t ev;
+    if (hci_command_sync(fd, HCI_OP_ROLE_DISCOVERY, hp, 2, o->cmd_timeout_ms, &ev) != 0u ||
+        ev.ret_len < 4u)
+        return -1;
+    return ev.ret[3];
+}
+
+/* Switch our role to @p role and wait for Role Change. 0 = switched. */
+static uint8_t switch_role(int fd, const hci_bdaddr_t *addr, uint8_t role,
+                           const hci_query_opts_t *o, hci_event_t *ev)
+{
+    uint8_t p[7];
+    memcpy(p, addr->b, 6);
+    p[6] = role;
+    uint8_t st = hci_command_sync(fd, HCI_OP_SWITCH_ROLE, p, sizeof(p), o->cmd_timeout_ms, ev);
+    if (st != 0u)
+        return st;
+    wait_spec_t w = {.code = HCI_EV_ROLE_CHANGE, .by_addr = 1, .addr = *addr, .page = -1};
+    int r = wait_for(fd, o, o->cmd_timeout_ms, &w, ev);
+    if (r < 0)
+        return HCI_STATUS_LOCAL_IO;
+    if (r == 0)
+        return HCI_STATUS_LOCAL_TIMEOUT;
+    if (ev->status != 0u)
+        return ev->status;
+    return ev->role == role ? 0u : HCI_STATUS_LOCAL_IO;
+}
+
+/* Role-switch cycles on @p handle: each switch that hands the remote the
+ * master role makes it send an FHS. Returns the number of such switches
+ * (a remote-initiated one found already in place counts once). */
+static unsigned int provoke_fhs(int fd, const hci_bdaddr_t *addr, uint16_t handle,
+                                const hci_query_opts_t *o, hci_remote_info_t *info)
+{
+    hci_event_t ev;
+    unsigned int provoked = 0u;
+    int role = our_role(fd, handle, o);
+    if (role == HCI_ROLE_PERIPHERAL)
+        provoked++; /* the remote already switched (and sent its FHS) */
+    for (int cycle = 0; cycle < o->role_switch_cycles && !cancelled(o); cycle++)
+    {
+        if (role == HCI_ROLE_PERIPHERAL)
+        {
+            if (provoked >= (unsigned int)o->role_switch_cycles)
+                break;
+            /* Take the master role back so the next switch sends another. */
+            sleep_ms(o->role_hold_ms);
+            uint8_t st = switch_role(fd, addr, HCI_ROLE_CENTRAL, o, &ev);
+            if (st != 0u)
+            {
+                note_failure(info, HCI_INFO_ROLE_SWITCH, st);
+                break;
+            }
+            role = HCI_ROLE_CENTRAL;
+        }
+        sleep_ms(o->role_hold_ms);
+        uint8_t st = switch_role(fd, addr, HCI_ROLE_PERIPHERAL, o, &ev);
+        if (st != 0u)
+        {
+            note_failure(info, HCI_INFO_ROLE_SWITCH, st);
+            break;
+        }
+        /* The remote just sent us its FHS: if the controller reports the
+         * address it learned there, that is the full one. */
+        note_addr(info, addr, &ev);
+        role = HCI_ROLE_PERIPHERAL;
+        provoked++;
+    }
+    return provoked;
+}
+
 uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
                         uint32_t want, int allow_acl,
                         const hci_query_opts_t *opts, hci_remote_info_t *info)
@@ -222,21 +331,25 @@ uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
         opts = &defaults;
     }
     const uint32_t before = info->done;
-    want &= ~info->done;
+    want &= ~info->done | HCI_INFO_ROLE_SWITCH;
+    uint32_t extra = 0u;
     hci_event_t ev;
     uint8_t st;
 
     /* ACL first when needed: the name request then rides the existing link
      * (no second page). */
     int handle = -1, created = 0;
-    if ((want & HCI_INFO_ACL_STEPS) != 0u)
+    if ((want & HCI_INFO_PRIVILEGED_STEPS) != 0u)
     {
         handle = hci_find_acl_handle(fd, dev_id, addr);
         if (handle < 0 && allow_acl && !cancelled(opts))
         {
             handle = do_connect(fd, addr, opts, &ev, &st);
             if (handle >= 0)
+            {
                 created = 1;
+                note_addr(info, addr, &ev);
+            }
             else
                 note_failure(info, HCI_INFO_FEATURES, st);
         }
@@ -296,6 +409,16 @@ uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
             }
         }
 
+        /* Only on a link this query owns: switching roles on someone
+         * else's connection (e.g. a paired headset) could disturb it. */
+        if ((want & HCI_INFO_ROLE_SWITCH) && created && !cancelled(opts))
+        {
+            unsigned int n = provoke_fhs(fd, addr, (uint16_t)handle, opts, info);
+            info->role_switches += n;
+            if (n > 0u)
+                extra |= HCI_INFO_ROLE_SWITCH;
+        }
+
         if (created)
         {
             uint8_t dp[3];
@@ -310,10 +433,11 @@ uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
             }
         }
     }
-    else if ((want & HCI_INFO_ACL_STEPS) != 0u && !allow_acl && info->last_status == 0u)
+    else if ((want & HCI_INFO_PRIVILEGED_STEPS) != 0u && !allow_acl &&
+             info->last_status == 0u)
     {
         note_failure(info, HCI_INFO_FEATURES, 0x0Cu); /* not permitted here */
     }
 
-    return info->done & ~before;
+    return (info->done & ~before) | extra;
 }

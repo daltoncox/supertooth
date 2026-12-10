@@ -74,6 +74,7 @@ struct RunConfig
     bool probeNames;
     bool probeExtended;
     int hciDev;
+    QString hciAddr;
     backend_gain_t gain;
 };
 
@@ -92,6 +93,7 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.probeNames = c.value("probeNames", false).toBool();
     r.probeExtended = c.value("probeExtended", false).toBool();
     r.hciDev = qMax(0, c.value("hciDev", 0).toInt());
+    r.hciAddr = c.value("hciAddr").toString();
     r.gain.hackrf_lna = c.value("hackrfLna", 24).toInt();
     r.gain.hackrf_vga = c.value("hackrfVga", 18).toInt();
     r.gain.hackrf_amp = c.value("hackrfAmp", false).toBool() ? 1 : 0;
@@ -170,7 +172,8 @@ bool ReceiverController::start(const QVariantMap &config)
     backend_session_set_ac_errors(m_session, cfg.acErrors);
     backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
     backend_session_set_active_info(m_session, cfg.probeNames ? 1 : 0,
-                                    cfg.probeExtended ? 1 : 0, cfg.hciDev);
+                                    cfg.probeExtended ? 1 : 0, cfg.hciDev,
+                                    cfg.hciAddr.toUtf8().constData());
     backend_session_set_status_cb(m_session, &statusTrampoline, this);
 
     /* A prior run's worker is always joined and released by onFinish() before

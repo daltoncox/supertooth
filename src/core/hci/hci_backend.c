@@ -29,6 +29,10 @@ extern char **environ;
 struct hci_backend {
     hci_backend_kind_t kind;
     int dev_id;
+    hci_bdaddr_t adapter;   /* follows the adapter across index changes */
+    int autosuspend;        /* USB autosuspend on: keep it awake */
+    int ka_fd;              /* keepalive socket (unprivileged) */
+    double last_activity_ms;
     int fd;           /* raw HCI socket (IN_PROCESS / NAME_ONLY) */
     int sock;         /* helper channel (HELPER) */
     int helper_dead;
@@ -56,7 +60,8 @@ uint32_t hci_backend_allowed_steps(const hci_backend_t *b)
 {
     if (!b)
         return 0u;
-    return b->kind == HCI_BACKEND_NAME_ONLY ? HCI_INFO_NAME : HCI_INFO_ALL;
+    return b->kind == HCI_BACKEND_NAME_ONLY ? HCI_INFO_NAME
+                                            : HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
 }
 
 #ifdef __linux__
@@ -288,6 +293,57 @@ static int spawn_helper(hci_backend_t *b, char *const argv[], int hello_timeout_
     return 0;
 }
 
+/* The adapter's index changed (kernel reset): follow it. 1 if it moved. */
+static int follow_adapter(hci_backend_t *b)
+{
+    int nd = hci_find_adapter(&b->adapter);
+    if (nd < 0 || nd == b->dev_id)
+        return 0;
+    b->dev_id = nd;
+    b->autosuspend = hci_adapter_autosuspend(nd, NULL, 0);
+    hci_close_dev(b->ka_fd);
+    b->ka_fd = -1;
+    if (b->kind != HCI_BACKEND_HELPER && b->fd >= 0)
+    {
+        hci_close_dev(b->fd);
+        b->fd = hci_open_dev(nd);
+    }
+    return 1;
+}
+
+int hci_backend_dev_id(const hci_backend_t *b)
+{
+    return b ? b->dev_id : -1;
+}
+
+void hci_backend_keepalive(hci_backend_t *b)
+{
+    if (!b || atomic_load(&b->cancel))
+        return;
+    follow_adapter(b);
+    const double now = mono_ms();
+    if (!b->autosuspend || now - b->last_activity_ms < 1000.0)
+        return;
+    b->last_activity_ms = now;
+    if (b->ka_fd < 0)
+        b->ka_fd = hci_open_dev(b->dev_id);
+    if (b->ka_fd >= 0 && hci_probe_adapter(b->ka_fd) != 0)
+    {
+        hci_close_dev(b->ka_fd);
+        b->ka_fd = -1;
+    }
+}
+
+/* Success: append the reset note (if any) to the status message. */
+static hci_backend_t *opened(hci_backend_t *b, char *msg, size_t msg_len,
+                             const char *note)
+{
+    size_t n = strlen(msg);
+    if (note[0] && n < msg_len)
+        snprintf(msg + n, msg_len - n, "%s", note);
+    return b;
+}
+
 /* Raw socket on the adapter, checked to answer. */
 static int open_raw(hci_backend_t *b, char *why, size_t why_len)
 {
@@ -340,11 +396,36 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
     hci_backend_t *b = (hci_backend_t *)calloc(1, sizeof(*b));
     if (!b)
         return NULL;
-    b->dev_id = dev_id;
+    b->adapter = ad->bdaddr;
     b->fd = -1;
+    b->ka_fd = -1;
     b->sock = -1;
     atomic_init(&b->cancel, 0);
     char why[160] = "";
+
+    /* Wake it first: a USB controller left in autosuspend may miss this
+     * command and get reset by the kernel under a new index (followed). */
+    char ctl[PATH_MAX];
+    const int was_auto = hci_adapter_autosuspend(dev_id, ctl, sizeof(ctl));
+    const int old_dev = dev_id;
+    int was_reset = 0;
+    int we = hci_wake_adapter(&dev_id, &b->adapter, &was_reset);
+    if (we != 0)
+    {
+        snprintf(msg, msg_len, "hci%d does not answer: %s", old_dev, strerror(we));
+        free(b);
+        return NULL;
+    }
+    b->dev_id = dev_id;
+    b->autosuspend = hci_adapter_autosuspend(dev_id, NULL, 0);
+    b->last_activity_ms = mono_ms();
+    char note[PATH_MAX + 200] = "";
+    if (was_reset)
+        snprintf(note, sizeof(note),
+                 "; it missed a command after USB autosuspend and the kernel reset "
+                 "it (hci%d -> hci%d). Supertooth keeps it awake from here; to stop "
+                 "the reset at start: echo on | sudo tee %s",
+                 old_dev, dev_id, was_auto ? ctl : "<usb device>/power/control");
 
     /* 1. Already privileged. */
     if (hci_have_net_raw())
@@ -354,7 +435,7 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
             b->kind = HCI_BACKEND_IN_PROCESS;
             snprintf(msg, msg_len, "hci%d: %s", dev_id,
                      hci_backend_kind_name(b->kind));
-            return b;
+            return opened(b, msg, msg_len, note);
         }
         snprintf(msg, msg_len, "%s", why);
         free(b);
@@ -373,7 +454,7 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
             b->kind = HCI_BACKEND_HELPER;
             snprintf(msg, msg_len, "hci%d: %s (%s)", dev_id,
                      hci_backend_kind_name(b->kind), helper);
-            return b;
+            return opened(b, msg, msg_len, note);
         }
         char pkexec[64];
         if (find_in_path("pkexec", pkexec, sizeof(pkexec)) == 0)
@@ -385,7 +466,7 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
                 b->kind = HCI_BACKEND_HELPER;
                 snprintf(msg, msg_len, "hci%d: %s via pkexec", dev_id,
                          hci_backend_kind_name(b->kind));
-                return b;
+                return opened(b, msg, msg_len, note);
             }
         }
         else
@@ -407,7 +488,7 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
         else
             snprintf(msg, msg_len, "hci%d: %s", dev_id,
                      hci_backend_kind_name(b->kind));
-        return b;
+        return opened(b, msg, msg_len, note);
     }
     if (!allow_elevation)
         snprintf(why, sizeof(why), "unprivileged");
@@ -424,6 +505,8 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
     want &= hci_backend_allowed_steps(b);
     if (want == 0u)
         return 0u;
+    follow_adapter(b);
+    b->last_activity_ms = mono_ms();
 
     if (b->kind == HCI_BACKEND_HELPER)
     {
@@ -433,6 +516,7 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
         memset(&req, 0, sizeof(req));
         req.magic = HCI_HELPER_MAGIC;
         req.addr = *addr;
+        req.dev_id = b->dev_id;
         req.want = want;
         req.info = *info;
         hci_helper_response_t resp;
@@ -477,6 +561,7 @@ void hci_backend_close(hci_backend_t *b)
         close(b->sock);
     }
     hci_close_dev(b->fd);
+    hci_close_dev(b->ka_fd);
     free(b);
 }
 
@@ -502,6 +587,8 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
 }
 
 void hci_backend_cancel(hci_backend_t *b) { (void)b; }
+void hci_backend_keepalive(hci_backend_t *b) { (void)b; }
+int hci_backend_dev_id(const hci_backend_t *b) { (void)b; return -1; }
 void hci_backend_close(hci_backend_t *b) { (void)b; }
 
 #endif

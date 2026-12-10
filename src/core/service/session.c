@@ -108,6 +108,11 @@ static uint32_t session_active_query(void *ctx, uint32_t lap, uint8_t uap,
     return hci_backend_query((hci_backend_t *)ctx, &addr, want, info);
 }
 
+static void session_active_idle(void *ctx)
+{
+    hci_backend_keepalive((hci_backend_t *)ctx);
+}
+
 static void session_active_cancel(void *ctx)
 {
     hci_backend_cancel((hci_backend_t *)ctx);
@@ -121,6 +126,11 @@ static void session_active_sink(void *ctx, uint32_t lap, uint8_t uap,
     if (bredr_registry_set_remote_info(&session->bredr_registry, lap, uap, info) == 0 &&
         session->remote_info_cb)
         session->remote_info_cb(lap, uap, info, session->remote_info_user);
+}
+
+static int session_nap_known(void *ctx, uint32_t lap, uint8_t uap)
+{
+    return bredr_registry_nap_known((bredr_registry_t *)ctx, lap, uap);
 }
 
 void session_set_bredr_remote_info_cb(session_t *session,
@@ -184,7 +194,7 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
     if (!session || session->active_info || probes == 0u)
         return -1;
     const uint32_t wanted = ((probes & SESSION_PROBE_NAMES) ? HCI_INFO_NAME : 0u) |
-                            ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_ACL_STEPS : 0u);
+                            ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_PRIVILEGED_STEPS : 0u);
     hci_backend_t *b = hci_backend_open(hci_dev, (probes & SESSION_PROBE_EXTENDED) != 0u,
                                         msg, msg_len);
     if (!b)
@@ -200,10 +210,13 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
     memset(&cfg, 0, sizeof(cfg));
     cfg.query = session_active_query;
     cfg.cancel = session_active_cancel;
+    cfg.idle = session_active_idle;
     cfg.query_ctx = b;
     cfg.allowed_steps = allowed;
     cfg.sink = session_active_sink;
     cfg.sink_ctx = session;
+    cfg.nap_known = session_nap_known;
+    cfg.nap_known_ctx = &session->bredr_registry;
     if (session->config.debug)
         cfg.log = session_active_log;
     session->active_info = bredr_active_info_create(&cfg);

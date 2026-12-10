@@ -62,6 +62,14 @@ typedef struct {
 
 #define BREDR_REGISTRY_MAX_LOCAL 8u
 
+/** UAPs confirmed by a successful page (name / connection) per LAP. */
+#define BREDR_REGISTRY_MAX_CONFIRMED 256u
+
+typedef struct {
+    uint32_t lap;
+    uint8_t uap;
+} bredr_confirmed_uap_t;
+
 /** Full addresses learned from FHS packets (ring; newest wins). */
 #define BREDR_REGISTRY_FHS_ADDRS 64u
 
@@ -88,6 +96,9 @@ typedef struct {
     uint8_t remote_uap;
     int has_remote;
     int local_idx; /**< index into local[] when a local adapter leads it, else -1 */
+    /** Ground-truth UAP (a local adapter's, or one a successful page
+     *  confirmed), enforced on every packet; -1 when none. */
+    int known_uap;
 } bredr_connection_t;
 
 /** Member row; presentation fields are resolved from the owning link at
@@ -125,6 +136,8 @@ typedef struct bredr_registry {
     uint8_t visible[BREDR_HOP_CHANNELS];
     bredr_local_adapter_t local[BREDR_REGISTRY_MAX_LOCAL];
     size_t local_count;
+    bredr_confirmed_uap_t confirmed[BREDR_REGISTRY_MAX_CONFIRMED];
+    size_t confirmed_count;
     bredr_fhs_addr_t fhs_addrs[BREDR_REGISTRY_FHS_ADDRS];
     size_t fhs_count, fhs_next;
     unsigned long hop_jobs;     /**< windows solved */
@@ -169,9 +182,22 @@ void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
 void bredr_registry_set_local_adapters(bredr_registry_t *r,
                                        const bredr_local_adapter_t *list, size_t n);
 
-/** Store active info for (@p lap, @p uap)'s central (replaces any earlier
- *  info). Returns 0, or -1 when no connection has that LAP or its UAP is
- *  no longer @p uap. */
+/** Whether the full BD_ADDR (NAP) of (@p lap, @p uap)'s central is known:
+ *  a local adapter's, or one carried by a decoded FHS. */
+int bredr_registry_nap_known(bredr_registry_t *r, uint32_t lap, uint8_t uap);
+
+/** Make @p uap ground truth for @p lap (see bredr_registry_set_remote_info). */
+void bredr_registry_confirm_uap(bredr_registry_t *r, uint32_t lap, uint8_t uap);
+
+/**
+ * Store active info for (@p lap, @p uap)'s central (replaces any earlier
+ * info). Info with anything collected (@p info->have) came from a page that
+ * only succeeds at the right UAP: @p uap becomes ground truth for @p lap
+ * and is enforced from then on, across tracking loss and recovery (the
+ * link is re-seeded with it). Info with nothing collected is refused once
+ * the link's UAP is no longer @p uap. Returns 0, or -1 when refused / no
+ * connection has that LAP.
+ */
 int bredr_registry_set_remote_info(bredr_registry_t *r, uint32_t lap, uint8_t uap,
                                    const bredr_remote_info_t *info);
 

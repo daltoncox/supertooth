@@ -6,6 +6,7 @@
 #include "hci_raw.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -138,6 +139,13 @@ int hci_parse_event(const uint8_t *pkt, size_t len, hci_event_t *ev)
         ev->lmp_version = p[3];
         ev->manufacturer = rd16(p + 4);
         ev->lmp_subversion = rd16(p + 6);
+        break;
+    case HCI_EV_ROLE_CHANGE:
+        if (plen < 8u)
+            return -1;
+        ev->status = p[0];
+        memcpy(ev->bdaddr.b, p + 1, 6);
+        ev->role = p[7];
         break;
     case HCI_EV_REMOTE_EXT_FEATURES:
         if (plen < 13u)
@@ -315,30 +323,154 @@ int hci_list_adapters(hci_adapter_t *out, size_t max)
     return (int)n;
 }
 
+/* mgmt (HCI_CHANNEL_CONTROL) Read Controller Information: answered by
+ * the kernel from its cache, so nothing reaches the controller (a
+ * command to a USB dongle stuck in autosuspend makes the kernel reset it).
+ * Allowed for unprivileged sockets. */
+#define ST_HCI_CHANNEL_CONTROL 3
+#define ST_HCI_DEV_NONE        0xFFFFu
+#define MGMT_OP_READ_INFO      0x0004u
+#define MGMT_EV_CMD_COMPLETE   0x0001u
+#define MGMT_EV_CMD_STATUS     0x0002u
+#define MGMT_INFO_NAME_OFF     20u  /* bdaddr6 ver1 manuf2 supp4 cur4 class3 */
+#define MGMT_INFO_NAME_LEN     249u
+
 int hci_read_local_name(int dev_id, char *out, size_t len)
 {
     if (!out || len == 0u)
         return -1;
     out[0] = '\0';
-    int fd = hci_open_dev(dev_id);
+    if (dev_id < 0 || dev_id >= 0xFFFF)
+        return -1;
+    int fd = socket(ST_AF_BLUETOOTH, SOCK_RAW | SOCK_CLOEXEC, ST_BTPROTO_HCI);
     if (fd < 0)
         return -1;
-    hci_event_t ev;
-    uint8_t st = hci_command_sync(fd, HCI_OP_READ_LOCAL_NAME, NULL, 0, 1000, &ev);
-    hci_close_dev(fd);
-    if (st != 0u || ev.ret_len < 2u)
-        return -1;
-    size_t n = ev.ret_len - 1u; /* NUL-padded name after the status byte */
-    if (n > HCI_NAME_MAX)
-        n = HCI_NAME_MAX;
-    size_t k = 0u;
-    while (k < n && k + 1u < len && ev.ret[1u + k] != 0u)
+    struct st_sockaddr_hci addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.hci_family = ST_AF_BLUETOOTH;
+    addr.hci_dev = ST_HCI_DEV_NONE;
+    addr.hci_channel = ST_HCI_CHANNEL_CONTROL;
+    int rc = -1;
+    uint8_t req[6] = {MGMT_OP_READ_INFO & 0xFFu, MGMT_OP_READ_INFO >> 8,
+                      (uint8_t)(dev_id & 0xFF), (uint8_t)(dev_id >> 8), 0u, 0u};
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        write(fd, req, sizeof(req)) != (ssize_t)sizeof(req))
+        goto done;
+    for (int tries = 0; tries < 16; tries++)
     {
-        out[k] = (char)ev.ret[1u + k];
-        k++;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN};
+        if (poll(&pfd, 1, 1000) <= 0)
+            break;
+        uint8_t buf[512];
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 9)
+            continue;
+        uint16_t ev = rd16(buf), index = rd16(buf + 2), op = rd16(buf + 6);
+        if (index != (uint16_t)dev_id || op != MGMT_OP_READ_INFO)
+            continue; /* unrelated event (index added, ...) */
+        if (ev == MGMT_EV_CMD_STATUS || buf[8] != 0u)
+            break;
+        if (ev != MGMT_EV_CMD_COMPLETE ||
+            (size_t)n < 9u + MGMT_INFO_NAME_OFF + MGMT_INFO_NAME_LEN)
+            break;
+        const uint8_t *name = buf + 9 + MGMT_INFO_NAME_OFF;
+        size_t k = 0u;
+        while (k < MGMT_INFO_NAME_LEN && k + 1u < len && name[k] != 0u)
+        {
+            out[k] = (char)name[k];
+            k++;
+        }
+        out[k] = '\0';
+        rc = 0;
+        break;
     }
-    out[k] = '\0';
-    return 0;
+done:
+    close(fd);
+    return rc;
+}
+
+int hci_find_adapter(const hci_bdaddr_t *addr)
+{
+    hci_adapter_t ads[HCI_MAX_ADAPTERS];
+    int n = addr ? hci_list_adapters(ads, HCI_MAX_ADAPTERS) : 0;
+    for (int i = 0; i < n; i++)
+        if (memcmp(ads[i].bdaddr.b, addr->b, 6) == 0)
+            return ads[i].dev_id;
+    return -1;
+}
+
+int hci_wait_adapter(const hci_bdaddr_t *addr, int timeout_ms)
+{
+    for (int waited = 0;; waited += 100)
+    {
+        hci_adapter_t ads[HCI_MAX_ADAPTERS];
+        int n = hci_list_adapters(ads, HCI_MAX_ADAPTERS);
+        for (int i = 0; i < n; i++)
+            if (ads[i].up && memcmp(ads[i].bdaddr.b, addr->b, 6) == 0)
+                return ads[i].dev_id;
+        if (waited >= timeout_ms)
+            return -1;
+        struct timespec ts = {0, 100 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+    }
+}
+
+int hci_adapter_autosuspend(int dev_id, char *control_path, size_t len)
+{
+    char link[64], real[PATH_MAX], path[PATH_MAX + 32];
+    snprintf(link, sizeof(link), "/sys/class/bluetooth/hci%d/device", dev_id);
+    if (!realpath(link, real))
+        return 0;
+    char *slash = strrchr(real, '/'); /* .../1-1/1-1:1.0 -> .../1-1 */
+    if (!slash)
+        return 0;
+    *slash = '\0';
+    snprintf(path, sizeof(path), "%s/idVendor", real);
+    if (access(path, F_OK) != 0)
+        return 0; /* not a USB device */
+    snprintf(path, sizeof(path), "%s/power/control", real);
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    char v[16] = "";
+    int ok = fgets(v, sizeof(v), f) != NULL;
+    fclose(f);
+    if (control_path && len)
+        snprintf(control_path, len, "%s", path);
+    return ok && strncmp(v, "auto", 4) == 0;
+}
+
+int hci_wake_adapter(int *dev_id, const hci_bdaddr_t *addr, int *was_reset)
+{
+    if (was_reset)
+        *was_reset = 0;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        int fd = hci_open_dev(*dev_id);
+        int e = fd < 0 ? (errno ? errno : ENODEV) : hci_probe_adapter(fd);
+        hci_close_dev(fd);
+        if (e == 0)
+            return 0;
+        if (!addr || attempt == 1)
+            return e;
+        /* No answer: the kernel resets such a controller after ~2 s and it
+         * comes back as a new hciN. Follow it by address. */
+        int nd = -1;
+        for (int waited = 0; waited < 10000 && nd < 0; waited += 500)
+        {
+            struct timespec ts = {0, 500 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+            int cand = hci_find_adapter(addr);
+            if (cand >= 0 && cand != *dev_id)
+                nd = hci_wait_adapter(addr, 5000);
+        }
+        if (nd < 0)
+            return e;
+        *dev_id = nd;
+        if (was_reset)
+            *was_reset = 1;
+    }
+    return EIO;
 }
 
 int hci_open_dev(int dev_id)
@@ -542,6 +674,36 @@ int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a)
 {
     (void)fd; (void)dev_id; (void)a;
     return -1;
+}
+
+int hci_find_adapter(const hci_bdaddr_t *addr)
+{
+    (void)addr;
+    return -1;
+}
+
+int hci_wait_adapter(const hci_bdaddr_t *addr, int timeout_ms)
+{
+    (void)addr;
+    (void)timeout_ms;
+    return -1;
+}
+
+int hci_adapter_autosuspend(int dev_id, char *control_path, size_t len)
+{
+    (void)dev_id;
+    if (control_path && len)
+        control_path[0] = '\0';
+    return 0;
+}
+
+int hci_wake_adapter(int *dev_id, const hci_bdaddr_t *addr, int *was_reset)
+{
+    (void)dev_id;
+    (void)addr;
+    if (was_reset)
+        *was_reset = 0;
+    return ENOSYS;
 }
 
 int hci_probe_adapter(int fd)

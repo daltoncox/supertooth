@@ -33,11 +33,27 @@ Rectangle {
     // Local adapters [{devId, name, addr, up, label}] (set by Main.qml from
     // ReceiverController.hciAdapters()); hciDev is the selected devId.
     property var hciAdapters: []
-    property int hciDev: hciAdapters.length > 0 ? hciAdapters[0].devId : 0
+    // The selection is kept by address: a USB adapter's hciN changes when
+    // the kernel resets it or it is replugged.
+    property string hciAddr: hciAdapters.length > 0 ? hciAdapters[0].addr : ""
+    readonly property int hciDev: {
+        for (var i = 0; i < hciAdapters.length; i++)
+            if (hciAdapters[i].addr === hciAddr)
+                return hciAdapters[i].devId
+        return hciAdapters.length > 0 ? hciAdapters[0].devId : 0
+    }
     // Last outcome of opening the adapter (shown under the switch).
     property string activeInfoMessage: ""
     property bool activeInfoOk: true
     signal refreshHciAdapters()
+    // After a refresh, keep the selected adapter if it is still there (by
+    // address); otherwise fall back to the first one.
+    onHciAdaptersChanged: {
+        for (var i = 0; i < hciAdapters.length; i++)
+            if (hciAdapters[i].addr === hciAddr)
+                return
+        hciAddr = hciAdapters.length > 0 ? hciAdapters[0].addr : ""
+    }
     // RX gains. HackRF: LNA 0,8,...,40 (default 24), VGA even 0-62
     // (default 18), AMP off by default. bladeRF: overall gain 0-60 dB
     // (default 30). Only the fields for the selected inputType are used.
@@ -159,6 +175,7 @@ Rectangle {
             probeNames: probeNames && hciAdapters.length > 0,
             probeExtended: probeExtended && hciAdapters.length > 0,
             hciDev: hciDev,
+            hciAddr: hciAddr,
             hackrfLna: hackrfLna,
             hackrfVga: hackrfVga,
             hackrfAmp: hackrfAmp,
@@ -577,29 +594,66 @@ Rectangle {
                         }
                     }
 
-                    LabeledComboBox {
-                        id: hciCombo
+                    // Adapter selector + refresh (re-enumerates hciN, e.g.
+                    // after plugging in a dongle), like the SDR device row.
+                    RowLayout {
                         Layout.fillWidth: true
                         Layout.topMargin: 6
-                        label: qsTr("Bluetooth Adapter")
-                        labelFill: "#252526"
-                        visible: root.hciAdapters.length > 0
-                        enabled: !root.running && root.anyProbe &&
-                                 root.sessionTypeIndex !== 1
-                        model: root.hciAdapters
-                        textRole: "label"
-                        valueRole: "devId"
+                        spacing: 6
 
-                        onActivated: function (index) {
-                            root.hciDev = root.hciAdapters[index].devId
+                        LabeledComboBox {
+                            id: hciCombo
+                            Layout.fillWidth: true
+                            label: qsTr("Bluetooth Adapter")
+                            labelFill: "#252526"
+                            visible: root.hciAdapters.length > 0
+                            enabled: !root.running && root.anyProbe &&
+                                     root.sessionTypeIndex !== 1
+                            model: root.hciAdapters
+                            textRole: "label"
+                            valueRole: "addr"
+                            currentIndex: {
+                                for (var i = 0; i < root.hciAdapters.length; i++)
+                                    if (root.hciAdapters[i].addr === root.hciAddr)
+                                        return i
+                                return 0
+                            }
+
+                            onActivated: function (index) {
+                                root.hciAddr = root.hciAdapters[index].addr
+                            }
                         }
-                    }
 
-                    Label {
-                        visible: root.hciAdapters.length === 0
-                        text: qsTr("No Bluetooth adapter found")
-                        color: "#9d9d9d"
-                        font.pixelSize: 11
+                        Label {
+                            Layout.fillWidth: true
+                            visible: root.hciAdapters.length === 0
+                            text: qsTr("No Bluetooth adapter found")
+                            color: "#9d9d9d"
+                            font.pixelSize: 11
+                        }
+
+                        Button {
+                            id: hciRefreshButton
+                            topInset: 0
+                            bottomInset: 0
+                            leftInset: 0
+                            rightInset: 0
+                            enabled: !root.running
+                            Layout.preferredWidth: 40
+                            Layout.preferredHeight: 40
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("Refresh Bluetooth adapters")
+
+                            Image {
+                                source: "/assets/images/refresh.svg"
+                                anchors.centerIn: parent
+                                width: 24
+                                height: 24
+                                opacity: hciRefreshButton.enabled ? 1.0 : 0.4
+                            }
+
+                            onClicked: root.refreshHciAdapters()
+                        }
                     }
 
                     Label {

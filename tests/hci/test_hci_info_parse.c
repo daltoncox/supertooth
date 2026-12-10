@@ -133,8 +133,49 @@ static void test_info_merge(void)
                (hci_info_missing(&plain) & (HCI_INFO_FEATURES | HCI_INFO_EXT_FEATURES)) == 0u);
 }
 
+static void test_role_change(void)
+{
+    /* Role Change: status 0, bdaddr 75:C4:1F:15:00:00 (LSB first), role 1. */
+    const unsigned char ok[] = {0x04, 0x12, 0x08, 0x00, 0x75, 0xC4, 0x1F, 0x15,
+                                0x00, 0x00, 0x01};
+    hci_event_t ev;
+    TEST_ASSERT(parse(ok, sizeof(ok), &ev) == 0);
+    CHECK_TRUE("role change fields", ev.code == HCI_EV_ROLE_CHANGE && ev.status == 0u &&
+                                         ev.bdaddr.b[0] == 0x75 && ev.bdaddr.b[3] == 0x15 &&
+                                         ev.role == HCI_ROLE_PERIPHERAL);
+    const unsigned char refused[] = {0x04, 0x12, 0x08, 0x21, 0x75, 0xC4, 0x1F, 0x15,
+                                     0x00, 0x00, 0x00};
+    TEST_ASSERT(parse(refused, sizeof(refused), &ev) == 0);
+    CHECK_TRUE("role change refused", ev.status == 0x21u && ev.role == HCI_ROLE_CENTRAL);
+    const unsigned char shortev[] = {0x04, 0x12, 0x07, 0x00, 0x75, 0xC4, 0x1F, 0x15,
+                                     0x00, 0x00};
+    CHECK_TRUE("short role change rejected", parse(shortev, sizeof(shortev), &ev) != 0);
+}
+
+static void test_full_addr(void)
+{
+    hci_bdaddr_t paged = hci_bdaddr_make(0x1FC475u, 0x15u, 0u);
+    hci_remote_info_t info;
+    memset(&info, 0, sizeof(info));
+    hci_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.bdaddr = paged; /* the usual: the controller echoes what we paged */
+    CHECK_TRUE("echo is not a full address", !hci_info_note_addr(&info, &paged, &ev));
+    ev.bdaddr = hci_bdaddr_make(0x1FC475u, 0x47u, 0x8C85u);
+    CHECK_TRUE("other UAP ignored", !hci_info_note_addr(&info, &paged, &ev));
+    ev.bdaddr = hci_bdaddr_make(0x1FC475u, 0x15u, 0x8C85u);
+    ev.status = 0x04u;
+    CHECK_TRUE("failed event ignored", !hci_info_note_addr(&info, &paged, &ev));
+    ev.status = 0u;
+    CHECK_TRUE("full address taken", hci_info_note_addr(&info, &paged, &ev) &&
+                                         info.full_addr.b[5] == 0x8C &&
+                                         info.full_addr.b[4] == 0x85);
+}
+
 int main(void)
 {
+    test_role_change();
+    test_full_addr();
     test_bdaddr();
     test_build_command();
     test_command_events();

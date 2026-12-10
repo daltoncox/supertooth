@@ -243,6 +243,45 @@ static int local_find(const bredr_registry_t *r, uint32_t lap)
     return -1;
 }
 
+/* Ground-truth UAP for @p lap: a local adapter's, else a confirmed one. */
+static int known_uap_for(const bredr_registry_t *r, uint32_t lap)
+{
+    int li = local_find(r, lap);
+    if (li >= 0)
+        return r->local[li].uap;
+    for (size_t i = 0; i < r->confirmed_count; i++)
+        if (r->confirmed[i].lap == lap)
+            return r->confirmed[i].uap;
+    return -1;
+}
+
+static void confirm_uap_locked(bredr_registry_t *r, uint32_t lap, uint8_t uap)
+{
+    size_t i = 0u;
+    while (i < r->confirmed_count && r->confirmed[i].lap != lap)
+        i++;
+    if (i == r->confirmed_count)
+    {
+        if (r->confirmed_count >= BREDR_REGISTRY_MAX_CONFIRMED)
+            return;
+        r->confirmed_count++;
+    }
+    r->confirmed[i].lap = lap;
+    r->confirmed[i].uap = uap;
+    for (size_t k = 0; k < r->conns_count; k++)
+        if (r->conns[k].link->lap == lap)
+            r->conns[k].known_uap = known_uap_for(r, lap);
+}
+
+void bredr_registry_confirm_uap(bredr_registry_t *r, uint32_t lap, uint8_t uap)
+{
+    if (!r)
+        return;
+    LOCK(r);
+    confirm_uap_locked(r, lap & BREDR_LAP_MASK, uap);
+    UNLOCK(r);
+}
+
 void bredr_registry_set_local_adapters(bredr_registry_t *r,
                                        const bredr_local_adapter_t *list, size_t n)
 {
@@ -258,19 +297,26 @@ void bredr_registry_set_local_adapters(bredr_registry_t *r,
         a->name[DEVICE_NAME_MAX - 1u] = '\0';
     }
     for (size_t i = 0; i < r->conns_count; i++)
+    {
         r->conns[i].local_idx = local_find(r, r->conns[i].link->lap);
+        r->conns[i].known_uap = known_uap_for(r, r->conns[i].link->lap);
+    }
     UNLOCK(r);
 }
 
 /* A local adapter's piconet: its UAP is known, so recovery only has to find
  * CLK1-6 (mismatching candidates are pruned). Re-applied after every reset,
  * which clears uap_valid. */
-static void seed_local_uap(const bredr_registry_t *r, bredr_connection_t *c)
+static void seed_known_uap(bredr_connection_t *c)
 {
-    if (c->local_idx < 0 || c->link->uap_valid)
+    bredr_link_t *p = c->link;
+    if (c->known_uap < 0 || (p->uap_valid && p->uap == (uint8_t)c->known_uap))
         return;
-    c->link->uap = r->local[c->local_idx].uap;
-    c->link->uap_valid = 1;
+    /* Recovery (or the hop solver) settled on another UAP: it is wrong. */
+    if (p->uap_valid)
+        bredr_recovery_reset(p);
+    p->uap = (uint8_t)c->known_uap;
+    p->uap_valid = 1;
 }
 
 /* Remember the sender address of an FHS (inquiry/page response, role
@@ -333,6 +379,7 @@ static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
     c->link = link;
     c->connection_id = r->next_id++;
     c->local_idx = local_find(r, link->lap);
+    c->known_uap = known_uap_for(r, link->lap);
     return c;
 }
 
@@ -362,13 +409,35 @@ static int remote_current(const bredr_connection_t *c)
     return c->has_remote && c->remote_uap == c->link->uap;
 }
 
+int bredr_registry_nap_known(bredr_registry_t *r, uint32_t lap, uint8_t uap)
+{
+    if (!r)
+        return 0;
+    lap &= BREDR_LAP_MASK;
+    LOCK(r);
+    int idx = local_find(r, lap);
+    int known = (idx >= 0 && r->local[idx].uap == uap) || fhs_find(r, lap, uap) != NULL;
+    const bredr_connection_t *c = known ? NULL : conn_find(r, lap);
+    if (c && c->has_remote && c->remote_uap == uap && c->remote.nap_valid)
+        known = 1;
+    UNLOCK(r);
+    return known;
+}
+
 int bredr_registry_set_remote_info(bredr_registry_t *r, uint32_t lap, uint8_t uap,
                                    const bredr_remote_info_t *info)
 {
     if (!r || !info)
         return -1;
     LOCK(r);
-    bredr_connection_t *c = conn_find(r, lap & BREDR_LAP_MASK);
+    lap &= BREDR_LAP_MASK;
+    /* A page succeeded at this UAP: ground truth, even if the link has
+     * since moved to another (it is forced back on its next packet). */
+    if (info->have != 0u)
+        confirm_uap_locked(r, lap, uap);
+    bredr_connection_t *c = conn_find(r, lap);
+    if (c && info->have != 0u)
+        seed_known_uap(c);
     /* Late results for a UAP the link has since abandoned are dropped. */
     if (c && c->link->uap != uap)
         c = NULL;
@@ -492,6 +561,14 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
     {
         if (registry_pending_bump(&r->pending, lap) < r->cfg.promote_threshold)
         {
+            /* Our own adapter's piconet: a role switch we requested makes
+             * the remote send its FHS here, often in a burst too short to
+             * promote the LAP. The UAP is known, so read it anyway. */
+            int li = local_find(r, lap);
+            bredr_fhs_t f;
+            if (li >= 0 && event->frame.air_payload_bits >= 240u &&
+                bredr_fhs_extract(&event->frame, r->local[li].uap, -1, &f) == 0)
+                fhs_learn(r, &f);
             UNLOCK(r);
             return 0;
         }
@@ -511,7 +588,7 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
             r->latest_rx_clk = rx_clk;
     }
 
-    seed_local_uap(r, c);
+    seed_known_uap(c);
     int is_newest = bredr_link_add_packet(c->link, event);
     if (is_newest_out)
         *is_newest_out = is_newest;
@@ -588,10 +665,16 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
         {
             snprintf(s->label, sizeof(s->label), "Central");
             const bredr_fhs_addr_t *fa = fhs_find(r, p->lap, p->uap);
+            /* Driver-reported addresses are ground truth; FHS last. */
             if (owner->local_idx >= 0 && r->local[owner->local_idx].uap == p->uap)
             {
                 s->nap = r->local[owner->local_idx].nap;
                 s->nap_source = BREDR_NAP_LOCAL;
+            }
+            else if (remote_current(owner) && owner->remote.nap_valid)
+            {
+                s->nap = owner->remote.nap;
+                s->nap_source = BREDR_NAP_HCI;
             }
             else if (fa)
             {

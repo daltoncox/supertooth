@@ -60,6 +60,16 @@ const char *hci_backend_kind_name(hci_backend_kind_t kind);
 uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
                            uint32_t want, hci_remote_info_t *info);
 
+/** Keep the adapter answering between queries: some USB controllers stop
+ *  answering after a long autosuspend and get reset by the kernel. Sends
+ *  a harmless command at most once a second while USB autosuspend is on,
+ *  and follows the adapter by address if its index changed. Call from the
+ *  thread that runs queries (not thread-safe against hci_backend_query). */
+void hci_backend_keepalive(hci_backend_t *b);
+
+/** The adapter's current index (follows kernel resets). */
+int hci_backend_dev_id(const hci_backend_t *b);
+
 /** Ask a running query to stop soon (thread-safe; idempotent). */
 void hci_backend_cancel(hci_backend_t *b);
 void hci_backend_close(hci_backend_t *b);
@@ -78,6 +88,7 @@ typedef struct {
     uint32_t magic;
     hci_bdaddr_t addr;
     uint8_t pad[2];
+    int32_t dev_id;          /**< adapter's current index (it can change) */
     uint32_t want;
     hci_remote_info_t info;  /**< state so far (merged into) */
 } hci_helper_request_t;

@@ -97,7 +97,7 @@ int main(int argc, char **argv)
         say_hello(EINVAL, "bad arguments");
         return 2;
     }
-    const int dev = hci_parse_dev(argv[1]);
+    int dev = hci_parse_dev(argv[1]);
 
     if (!hci_have_net_raw())
     {
@@ -139,10 +139,22 @@ int main(int argc, char **argv)
             break;
         if (req.magic != HCI_HELPER_MAGIC)
             break;
-        req.want &= HCI_INFO_ALL;
+        req.want &= HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
         req.info.name[HCI_NAME_MAX] = '\0';
         if (req.info.max_page >= 16u)
             req.info.max_page = 0u;
+
+        /* The kernel reset the adapter under a new index: follow it. */
+        if (req.dev_id >= 0 && req.dev_id != dev)
+        {
+            int nfd = hci_open_dev(req.dev_id);
+            if (nfd >= 0)
+            {
+                hci_close_dev(fd);
+                fd = nfd;
+                dev = req.dev_id;
+            }
+        }
 
         hci_helper_response_t resp;
         memset(&resp, 0, sizeof(resp));

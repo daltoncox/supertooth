@@ -40,6 +40,7 @@ struct backend_session
     int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
     unsigned int        probes;             /* SESSION_PROBE_* */
     int                 hci_dev;
+    char                hci_addr[18];  /* preferred: follows index changes */
     backend_status_fn   status_cb;
     void               *status_user;
 };
@@ -826,6 +827,15 @@ static void backend_fill_active_info(backend_entity_t *e, const bredr_remote_inf
                          ? states[ri->state] : "?";
     if (ri->state == BREDR_REMOTE_INFO_PENDING && ri->attempts > 0u)
         st = "retrying";
+    /* Identity done, only the NAP left: say what it is doing. */
+    char napst[64];
+    if (ri->nap_wanted && (ri->have & BREDR_REMOTE_HAVE_FEATURES) &&
+        ri->state != BREDR_REMOTE_INFO_COMPLETE)
+    {
+        snprintf(napst, sizeof(napst), "finding NAP via role switch (%u switch%s)",
+                 ri->role_switches, ri->role_switches == 1u ? "" : "es");
+        st = napst;
+    }
     if (ri->state != BREDR_REMOTE_INFO_COMPLETE && ri->last_error[0])
         snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s (%s)",
                  st, ri->attempts, ri->attempts == 1u ? "" : "s", ri->last_error);
@@ -872,13 +882,28 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 }
 
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
-                                     int probe_extended, int hci_dev)
+                                     int probe_extended, int hci_dev,
+                                     const char *hci_addr)
 {
     if (!session)
         return;
     session->probes = (probe_names ? SESSION_PROBE_NAMES : 0u) |
                       (probe_extended ? SESSION_PROBE_EXTENDED : 0u);
     session->hci_dev = hci_dev < 0 ? 0 : hci_dev;
+    snprintf(session->hci_addr, sizeof(session->hci_addr), "%s", hci_addr ? hci_addr : "");
+}
+
+/* "AA:BB:CC:DD:EE:FF" -> the adapter's current index, or -1. */
+static int backend_hci_dev_for_addr(const char *s)
+{
+    unsigned int v[6];
+    if (!s || sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &v[0], &v[1], &v[2], &v[3], &v[4],
+                     &v[5]) != 6)
+        return -1;
+    hci_bdaddr_t a;
+    for (int i = 0; i < 6; i++)
+        a.b[5 - i] = (uint8_t)v[i]; /* printed MSB first, stored LSB first */
+    return hci_find_adapter(&a);
 }
 
 void backend_session_set_status_cb(backend_session_t *session,
@@ -896,7 +921,12 @@ static void backend_enable_active_info(backend_session_t *bs)
 {
     if (!bs->probes)
         return;
-    char msg[320];
+    char msg[640];
+    /* Index from the address at start: a USB adapter reset by the kernel
+     * (or replugged) re-registers under a new hciN. */
+    int dev = backend_hci_dev_for_addr(bs->hci_addr);
+    if (dev >= 0)
+        bs->hci_dev = dev;
     int rc = session_enable_bredr_active_info(bs->session, bs->hci_dev, bs->probes,
                                               msg, sizeof(msg));
     if (bs->status_cb)

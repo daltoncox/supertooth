@@ -118,6 +118,11 @@ typedef struct {
     int          state;        /**< bredr_remote_info_state_t */
     unsigned int have;         /**< BREDR_REMOTE_HAVE_* collected */
     unsigned int attempts;     /**< queries run so far */
+    unsigned int nap_probes;   /**< role-switch queries run for the NAP */
+    unsigned int role_switches; /**< FHS-provoking switches so far */
+    int          nap_wanted;   /**< still provoking FHS for the NAP */
+    uint16_t     nap;          /**< NAP the HCI driver reported (ground truth) */
+    int          nap_valid;
     char         name[DEVICE_NAME_MAX];  /**< remote name (UTF-8) */
     uint8_t      lmp_version;  /**< valid with HAVE_VERSION */
     uint16_t     lmp_subversion;
@@ -132,6 +137,7 @@ typedef struct {
 #define BREDR_NAP_UNKNOWN 0 /**< not seen: paging uses 0x0000 */
 #define BREDR_NAP_LOCAL   1 /**< a local adapter's own address */
 #define BREDR_NAP_FHS     2 /**< from an FHS packet the device sent */
+#define BREDR_NAP_HCI     3 /**< reported by the Linux HCI driver (ground truth) */
 
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)

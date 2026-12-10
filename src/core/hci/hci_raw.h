@@ -40,6 +40,8 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 #define HCI_OP_READ_REMOTE_FEATURES 0x041Bu
 #define HCI_OP_READ_REMOTE_EXT_FEAT 0x041Cu
 #define HCI_OP_READ_REMOTE_VERSION  0x041Du
+#define HCI_OP_ROLE_DISCOVERY       0x0809u
+#define HCI_OP_SWITCH_ROLE          0x080Bu
 #define HCI_OP_READ_LOCAL_NAME      0x0C14u
 #define HCI_OP_READ_BD_ADDR         0x1009u
 
@@ -51,7 +53,12 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 #define HCI_EV_REMOTE_VERSION        0x0Cu
 #define HCI_EV_CMD_COMPLETE          0x0Eu
 #define HCI_EV_CMD_STATUS            0x0Fu
+#define HCI_EV_ROLE_CHANGE           0x12u
 #define HCI_EV_REMOTE_EXT_FEATURES   0x23u
+
+/* Role values (Switch Role / Role Change / Role Discovery). */
+#define HCI_ROLE_CENTRAL    0x00u
+#define HCI_ROLE_PERIPHERAL 0x01u
 
 /** HCI error code used when a wait times out locally (not a controller
  *  status; 0x22 is "LMP Response Timeout"). */
@@ -67,7 +74,8 @@ typedef struct {
     uint8_t status;
     uint16_t opcode; /**< CMD_STATUS / CMD_COMPLETE */
     uint16_t handle;
-    hci_bdaddr_t bdaddr;      /**< CONN_COMPLETE / REMOTE_NAME */
+    hci_bdaddr_t bdaddr;      /**< CONN_COMPLETE / REMOTE_NAME / ROLE_CHANGE */
+    uint8_t role;             /**< ROLE_CHANGE: our new HCI_ROLE_* */
     uint8_t link_type;        /**< CONN_COMPLETE */
     uint8_t page, max_page;   /**< REMOTE_EXT_FEATURES */
     uint8_t features[8];      /**< REMOTE_(EXT_)FEATURES */
@@ -104,9 +112,31 @@ typedef struct {
 int hci_list_adapters(hci_adapter_t *out, size_t max);
 
 /** Adapter hci@p dev_id's local (friendly) name, e.g. the hostname BlueZ
- *  sets. Read Local Name is allowed unprivileged. 0 on success, -1 when
- *  the adapter is down or does not answer (@p out left empty). */
+ *  sets, from the kernel's management interface (its cached copy: no
+ *  command reaches the controller). 0 on success, -1 otherwise (@p out
+ *  left empty). */
 int hci_read_local_name(int dev_id, char *out, size_t len);
+
+/** Current index of the adapter with address @p addr, or -1. Indexes are
+ *  not stable: a controller the kernel resets comes back as a new hciN. */
+int hci_find_adapter(const hci_bdaddr_t *addr);
+
+/** Wait up to @p timeout_ms for an up adapter with address @p addr;
+ *  returns its index or -1. */
+int hci_wait_adapter(const hci_bdaddr_t *addr, int timeout_ms);
+
+/** 1 when hci@p dev_id is a USB device with runtime autosuspend enabled
+ *  (power/control "auto"); its control file path goes to @p control_path. */
+int hci_adapter_autosuspend(int dev_id, char *control_path, size_t len);
+
+/**
+ * Make sure hci@p *dev_id answers (Read BD_ADDR, unprivileged). Some USB
+ * controllers (e.g. RTL8761B) miss the first command after a long USB
+ * autosuspend; the kernel then resets them and they re-register under a
+ * new index. With @p addr, that adapter is followed and *@p dev_id updated
+ * (*@p was_reset = 1). Returns 0 or an errno. Blocks up to ~15 s.
+ */
+int hci_wake_adapter(int *dev_id, const hci_bdaddr_t *addr, int *was_reset);
 
 /** Parse "hciN" or "N" into N; -1 on a bad value. */
 int hci_parse_dev(const char *arg);

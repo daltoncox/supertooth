@@ -37,10 +37,16 @@ typedef void (*bredr_active_sink_fn)(void *ctx, uint32_t lap, uint8_t uap,
 /** Monotonic ms (tests inject a fake clock). */
 typedef double (*bredr_active_clock_fn)(void *ctx);
 typedef void (*bredr_active_log_fn)(void *ctx, const char *line);
+/** Whether (LAP, UAP)'s central NAP is already known (from an FHS or a
+ *  local adapter). Called on the worker thread, without the service lock. */
+typedef int (*bredr_active_nap_known_fn)(void *ctx, uint32_t lap, uint8_t uap);
 
 typedef struct {
     bredr_active_query_fn query;
     bredr_active_cancel_fn cancel;  /**< optional */
+    /** Optional: called on the worker thread about once a second between
+     *  queries (never concurrently with query), e.g. adapter keepalive. */
+    bredr_active_cancel_fn idle;
     void *query_ctx;
     uint32_t allowed_steps;         /**< HCI_INFO_* the backend can do */
 
@@ -54,6 +60,12 @@ typedef struct {
     void *log_ctx;
 
     unsigned int max_attempts;      /**< 0 = default (8) */
+    /** NAP discovery: while this says the NAP is unknown (and the backend
+     *  allows HCI_INFO_ROLE_SWITCH), queries also run role-switch cycles so
+     *  the central sends an FHS for the SDR. NULL disables it. */
+    bredr_active_nap_known_fn nap_known;
+    void *nap_known_ctx;
+    unsigned int max_role_switch_attempts; /**< 0 = default (4) */
     double stale_ms;                /**< pause retries when unheard this long (0 = 300 s) */
 } bredr_active_info_config_t;
 

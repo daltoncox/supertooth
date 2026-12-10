@@ -30,6 +30,8 @@ typedef struct {
     uint8_t last_uap;
     int acl_fails_left;   /* ACL steps fail this many more calls */
     int name_works;
+    int role_refused;     /* role switches fail */
+    unsigned int rs_calls; /* calls that asked for role switches */
 } stub_t;
 
 static uint32_t stub_query(void *ctx, uint32_t lap, uint8_t uap, uint32_t want,
@@ -63,8 +65,31 @@ static uint32_t stub_query(void *ctx, uint32_t lap, uint8_t uap, uint32_t want,
             got |= want & HCI_INFO_ACL_STEPS;
         }
     }
-    info->done |= got;
+    if (want & HCI_INFO_ROLE_SWITCH)
+    {
+        s->rs_calls++;
+        if (s->role_refused)
+        {
+            info->last_status = 0x21; /* Role Change Not Allowed */
+            info->last_failed_step = HCI_INFO_ROLE_SWITCH;
+        }
+        else
+        {
+            info->role_switches += 3u;
+            got |= HCI_INFO_ROLE_SWITCH;
+        }
+    }
+    info->done |= got & ~HCI_INFO_ROLE_SWITCH;
     return got;
+}
+
+static int g_nap_known;
+static int fake_nap_known(void *ctx, uint32_t lap, uint8_t uap)
+{
+    (void)ctx;
+    (void)lap;
+    (void)uap;
+    return g_nap_known;
 }
 
 typedef struct {
@@ -101,6 +126,105 @@ static bredr_active_info_t *make(stub_t *st, sink_t *sk, uint32_t allowed,
     cfg.max_attempts = max_attempts;
     cfg.stale_ms = 100000.0;
     return bredr_active_info_create(&cfg);
+}
+
+static bredr_active_info_t *make_nap(stub_t *st, sink_t *sk, uint32_t allowed)
+{
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = stub_query;
+    cfg.query_ctx = st;
+    cfg.allowed_steps = allowed;
+    cfg.sink = sink_fn;
+    cfg.sink_ctx = sk;
+    cfg.inline_mode = 1;
+    cfg.clock = fake_clock;
+    cfg.stale_ms = 1e9;
+    cfg.nap_known = fake_nap_known;
+    cfg.max_role_switch_attempts = 3u;
+    return bredr_active_info_create(&cfg);
+}
+
+/* Role switching for the NAP: requested while it is unknown, ends when
+ * the registry learns it (not when the switch succeeds), capped, and never
+ * on a backend without the privilege. */
+static void test_nap_role_switch(void)
+{
+    const uint32_t priv = HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    g_now = 0.0;
+    g_nap_known = 0;
+    bredr_active_info_t *s = make_nap(&st, &sk, priv);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK_TRUE("first query asks for role switch",
+               st.calls == 1u && (st.last_want & HCI_INFO_ROLE_SWITCH));
+    CHECK_TRUE("identity done, NAP pending",
+               sk.last.state == BREDR_REMOTE_INFO_PENDING && sk.last.nap_wanted &&
+               sk.last.role_switches == 3u && (sk.last.have & HCI_INFO_FEATURES));
+
+    /* FHS caught: the next due check completes without querying. */
+    g_nap_known = 1;
+    g_now += bredr_active_info_backoff_ms(1u);
+    bredr_active_info_poll(s);
+    CHECK_U64("no query once NAP known", st.calls, 1u);
+    CHECK_TRUE("complete after NAP", sk.last.state == BREDR_REMOTE_INFO_COMPLETE &&
+                                         !sk.last.nap_wanted);
+    bredr_active_info_free(s);
+
+    /* Never caught: stops after the cap, still "complete" (identity done). */
+    stub_t st2 = {.name_works = 1};
+    sink_t sk2 = {0};
+    g_nap_known = 0;
+    g_now = 0.0;
+    s = make_nap(&st2, &sk2, priv);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    for (int i = 0; i < 20; i++)
+    {
+        g_now += 200000.0;
+        bredr_active_info_poll(s);
+    }
+    CHECK_U64("capped role-switch queries", st2.rs_calls, 3u);
+    CHECK_TRUE("complete without NAP", sk2.last.state == BREDR_REMOTE_INFO_COMPLETE &&
+                                           !sk2.last.nap_wanted);
+    bredr_active_info_free(s);
+
+    /* Refused switches: logged, still capped. */
+    stub_t st3 = {.name_works = 1, .role_refused = 1};
+    sink_t sk3 = {0};
+    g_now = 0.0;
+    s = make_nap(&st3, &sk3, priv);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK(strstr(sk3.last.last_error, "role switch") != NULL, "error '%s'",
+          sk3.last.last_error);
+    for (int i = 0; i < 20; i++)
+    {
+        g_now += 200000.0;
+        bredr_active_info_poll(s);
+    }
+    CHECK_U64("refused: capped", st3.rs_calls, 3u);
+    bredr_active_info_free(s);
+
+    /* Already known at the start: never asked. */
+    stub_t st4 = {.name_works = 1};
+    sink_t sk4 = {0};
+    g_nap_known = 1;
+    g_now = 0.0;
+    s = make_nap(&st4, &sk4, priv);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK_TRUE("known NAP: no role switch", st4.calls == 1u && st4.rs_calls == 0u &&
+                                                sk4.last.state == BREDR_REMOTE_INFO_COMPLETE);
+    bredr_active_info_free(s);
+
+    /* Names-only backend: never. */
+    stub_t st5 = {.name_works = 1};
+    sink_t sk5 = {0};
+    g_nap_known = 0;
+    s = make_nap(&st5, &sk5, HCI_INFO_NAME);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK_TRUE("names only: no role switch",
+               st5.rs_calls == 0u && sk5.last.state == BREDR_REMOTE_INFO_COMPLETE);
+    bredr_active_info_free(s);
 }
 
 static void test_trigger_and_retry(void)
@@ -337,6 +461,70 @@ static void test_local_adapter(void)
     bredr_registry_free(&reg);
 }
 
+/* A UAP confirmed by a successful page (name collected) is never lost:
+ * recovery settling elsewhere or an idle reset gets it re-seeded, and a
+ * late confirmation forces it back. A driver-reported NAP is ground truth. */
+static void test_confirmed_uap(void)
+{
+    bredr_registry_t reg;
+    bredr_registry_config_t rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.promote_threshold = 1u;
+    rc.idle_reset_clkn = 1000u;
+    rc.hop_solver = BREDR_HOP_SOLVER_OFF;
+    bredr_registry_init(&reg, &rc);
+    bredr_event_t ev;
+    make_event(&ev, LAP, 100u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    bredr_link_t *p = reg.conns[0].link;
+    p->uap = UAP;
+    p->uap_valid = 1;
+
+    bredr_remote_info_t ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.state = BREDR_REMOTE_INFO_PENDING;
+    TEST_ASSERT(bredr_registry_set_remote_info(&reg, LAP, UAP, &ri) == 0);
+    p->uap = 0x47u; /* not confirmed yet: recovery may move */
+    make_event(&ev, LAP, 150u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_TRUE("unconfirmed UAP may change", p->uap == 0x47u);
+
+    /* Late result for the old UAP with a name: accepted and enforced. */
+    ri.have = BREDR_REMOTE_HAVE_NAME;
+    snprintf(ri.name, sizeof(ri.name), "Phone");
+    CHECK_TRUE("confirmed write accepted",
+               bredr_registry_set_remote_info(&reg, LAP, UAP, &ri) == 0);
+    CHECK_TRUE("forced back to confirmed UAP", p->uap == UAP && p->uap_valid);
+
+    /* Recovery / hop solver settle elsewhere: corrected on the next packet. */
+    p->uap = 0x47u;
+    make_event(&ev, LAP, 200u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_TRUE("wrong UAP corrected", p->uap == UAP && p->uap_valid);
+
+    /* Tracking lost (idle reset clears uap_valid): re-seeded. */
+    make_event(&ev, LAP, 9000u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_TRUE("re-seeded after tracking loss", p->uap == UAP && p->uap_valid);
+
+    /* No NAP yet; the driver reports one: ground truth. */
+    CHECK_TRUE("NAP unknown", !bredr_registry_nap_known(&reg, LAP, UAP));
+    ri.nap = 0x8C85u;
+    ri.nap_valid = 1;
+    bredr_registry_set_remote_info(&reg, LAP, UAP, &ri);
+    CHECK_TRUE("NAP from driver", bredr_registry_nap_known(&reg, LAP, UAP));
+    p->central_pkts = 1u;
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    bredr_device_snapshot_t d[4];
+    size_t nd = bredr_registry_get_devices(&reg, d, 4);
+    int ok = 0;
+    for (size_t i = 0; i < nd; i++)
+        if (d[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            ok = d[i].nap_source == BREDR_NAP_HCI && d[i].nap == 0x8C85u;
+    CHECK_TRUE("central shows driver NAP", ok);
+    bredr_registry_free(&reg);
+}
+
 static void test_utf8_truncation(void)
 {
     hci_remote_info_t src;
@@ -381,6 +569,8 @@ int main(void)
     test_gives_up_and_stale();
     test_uap_change();
     test_registry_sink();
+    test_nap_role_switch();
+    test_confirmed_uap();
     test_local_adapter();
     test_utf8_truncation();
     test_threaded_smoke();
