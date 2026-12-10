@@ -1,0 +1,89 @@
+/**
+ * @file bredr_active_info.h
+ * @brief Active Info Collection: once a piconet's central LAP+UAP is known,
+ *        query it over a local HCI adapter (name, LMP version, manufacturer,
+ *        feature pages) and hand the results to a sink (the registry).
+ *
+ * Paging needs only LAP+UAP, so the NAP is sent as 0x0000. One worker
+ * thread runs the queries one at a time (an adapter pages one target at a
+ * time). Steps that fail (ACL setup to phones often does the first time)
+ * are retried with backoff while the piconet is still being heard:
+ * 5 s, 15 s, 30 s, 60 s, then every 120 s, up to max_attempts.
+ *
+ * The query is a function pointer so tests run without hardware; in
+ * inline mode work runs synchronously inside observe()/poll().
+ */
+#ifndef BREDR_ACTIVE_INFO_H
+#define BREDR_ACTIVE_INFO_H
+
+#include <stdint.h>
+
+#include "device_models.h"
+#include "hci_info_query.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/** Run the steps @p want against LAP/UAP, merging into @p info; returns the
+ *  steps completed. */
+typedef uint32_t (*bredr_active_query_fn)(void *ctx, uint32_t lap, uint8_t uap,
+                                          uint32_t want, hci_remote_info_t *info);
+/** Interrupt a query in flight (called from another thread on stop). */
+typedef void (*bredr_active_cancel_fn)(void *ctx);
+/** Publish the current state for LAP/UAP (never called with locks held). */
+typedef void (*bredr_active_sink_fn)(void *ctx, uint32_t lap, uint8_t uap,
+                                     const bredr_remote_info_t *info);
+/** Monotonic ms (tests inject a fake clock). */
+typedef double (*bredr_active_clock_fn)(void *ctx);
+typedef void (*bredr_active_log_fn)(void *ctx, const char *line);
+
+typedef struct {
+    bredr_active_query_fn query;
+    bredr_active_cancel_fn cancel;  /**< optional */
+    void *query_ctx;
+    uint32_t allowed_steps;         /**< HCI_INFO_* the backend can do */
+
+    bredr_active_sink_fn sink;      /**< optional */
+    void *sink_ctx;
+
+    int inline_mode;                /**< no thread: run due work in observe/poll */
+    bredr_active_clock_fn clock;    /**< optional (NULL = CLOCK_MONOTONIC) */
+    void *clock_ctx;
+    bredr_active_log_fn log;        /**< optional progress lines */
+    void *log_ctx;
+
+    unsigned int max_attempts;      /**< 0 = default (8) */
+    double stale_ms;                /**< pause retries when unheard this long (0 = 300 s) */
+} bredr_active_info_config_t;
+
+typedef struct bredr_active_info bredr_active_info_t;
+
+bredr_active_info_t *bredr_active_info_create(const bredr_active_info_config_t *cfg);
+
+/** Stop the worker (interrupting a query in flight) and free. */
+void bredr_active_info_free(bredr_active_info_t *s);
+
+/**
+ * Note a packet on @p lap. The first time (LAP, UAP) is seen with
+ * @p uap_valid it is queued; inquiry LAPs (GIAC/LIAC) are ignored. A new
+ * UAP on the same LAP supersedes the old target. Cheap; call per packet.
+ */
+void bredr_active_info_observe(bredr_active_info_t *s, uint32_t lap, uint8_t uap,
+                               int uap_valid);
+
+/** Inline mode: run every query that is due now. */
+void bredr_active_info_poll(bredr_active_info_t *s);
+
+/** Retry delay (ms) after @p attempts queries. */
+double bredr_active_info_backoff_ms(unsigned int attempts);
+
+/** Copy @p src into a presentation struct (UTF-8-safe name truncation). */
+void bredr_active_info_to_remote(const hci_remote_info_t *src, int state,
+                                 unsigned int attempts, bredr_remote_info_t *dst);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* BREDR_ACTIVE_INFO_H */

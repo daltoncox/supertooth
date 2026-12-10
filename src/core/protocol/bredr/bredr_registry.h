@@ -60,6 +60,11 @@ typedef struct {
     uint64_t device_id_peripheral[BREDR_LT_ADDR_COUNT]; /**< by LT_ADDR; 0 = no row yet */
     uint32_t last_clkn;
     int has_last_clkn;
+    /** Active info for the central, collected for UAP remote_uap
+     *  (shown only while the link's UAP matches). */
+    bredr_remote_info_t remote;
+    uint8_t remote_uap;
+    int has_remote;
 } bredr_connection_t;
 
 /** Member row; presentation fields are resolved from the owning link at
@@ -130,6 +135,12 @@ void bredr_registry_set_visible_channels(bredr_registry_t *r,
 /** Windows solved so far and the time spent (ms). */
 void bredr_registry_hop_stats(const bredr_registry_t *r, unsigned long *jobs,
                               double *ms);
+
+/** Store active info for (@p lap, @p uap)'s central (replaces any earlier
+ *  info). Returns 0, or -1 when no connection has that LAP or its UAP is
+ *  no longer @p uap. */
+int bredr_registry_set_remote_info(bredr_registry_t *r, uint32_t lap, uint8_t uap,
+                                   const bredr_remote_info_t *info);
 
 /** Fill out[] with at most @p max connection snapshots; returns the count. */
 size_t bredr_registry_get_connections(const bredr_registry_t *r,

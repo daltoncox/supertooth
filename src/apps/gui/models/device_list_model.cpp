@@ -103,6 +103,9 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.afhMap = m.value(QStringLiteral("afhMap")).toString();
     r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
     r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
+    r.activeStatus = m.value(QStringLiteral("activeStatus")).toString();
+    r.lmpVersion = m.value(QStringLiteral("lmpVersion")).toString();
+    r.lmpFeatures = m.value(QStringLiteral("lmpFeatures")).toList();
     r.node.kind = m.value(QStringLiteral("kind")).toInt();
     r.node.id = (uint64_t)r.id;
     r.node.group_id = m.value(QStringLiteral("groupId")).toULongLong();
@@ -349,6 +352,23 @@ QVariantList DeviceListModel::detailFor(int index) const
         QString::number(r.lastRate) + QStringLiteral("/s"));
     add(QStringLiteral("First seen"), formatLastSeen(r.firstSeenMs));
     add(QStringLiteral("Last seen"),  formatLastSeen(r.lastSeenMs));
+
+    if (isPiconetConnection(r) && !r.activeStatus.isEmpty())
+    {
+        add(QStringLiteral("Active info"), r.activeStatus);
+        if (!r.lmpVersion.isEmpty())
+            add(QStringLiteral("LMP Version"), r.lmpVersion);
+        for (const QVariant &v : r.lmpFeatures)
+        {
+            const QVariantMap page = v.toMap();
+            const int p = page.value(QStringLiteral("page")).toInt();
+            add(QStringLiteral("Features p%1").arg(p),
+                page.value(QStringLiteral("hex")).toString());
+            const QString names = page.value(QStringLiteral("names")).toString();
+            if (!names.isEmpty())
+                add(QStringLiteral("  (decoded p%1)").arg(p), names);
+        }
+    }
 
     if (isPiconetConnection(r))
     {

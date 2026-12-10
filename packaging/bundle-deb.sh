@@ -12,6 +12,8 @@ not bundled.
 
 Layout:
   /opt/supertooth/bin/      supertooth (CLI) + supertooth-desktop (GUI), qt.conf
+  /opt/supertooth/libexec/  supertooth-hci-helper (Active Info, run via pkexec)
+  /usr/share/polkit-1/actions/io.supertooth.hci-helper.policy
   /opt/supertooth/lib/      bundled shared libraries (Qt, ICU, radio)
   /opt/supertooth/plugins/  Qt platform/imageformat/... plugins
   /opt/supertooth/qml/      QML modules
@@ -177,6 +179,20 @@ fi
 # points at /opt/supertooth/bin.
 mv "$STAGING/usr/bin/supertooth-desktop" "$BIN_DIR/supertooth-desktop"
 mv "$STAGING/usr/bin/supertooth" "$BIN_DIR/supertooth"
+
+# Active Info Collection helper: found by the apps at ../libexec relative
+# to their own directory, and run through pkexec (policy below).
+HELPER_SRC="$STAGING/usr/libexec/supertooth/supertooth-hci-helper"
+if [[ -f "$HELPER_SRC" ]]; then
+    mkdir -p "$OPT_ROOT/libexec"
+    mv "$HELPER_SRC" "$OPT_ROOT/libexec/supertooth-hci-helper"
+    rmdir "$STAGING/usr/libexec/supertooth" "$STAGING/usr/libexec" 2>/dev/null || true
+    POLKIT_DIR="$STAGING/usr/share/polkit-1/actions"
+    mkdir -p "$POLKIT_DIR"
+    install -m 644 "$(dirname "$0")/io.supertooth.hci-helper.policy" "$POLKIT_DIR/"
+else
+    echo "Warning: supertooth-hci-helper not staged; Active Info will be names-only"
+fi
 
 # CLI + GUI: plain symlinks into /usr/bin.
 ln -s /opt/supertooth/bin/supertooth "$STAGING/usr/bin/supertooth"

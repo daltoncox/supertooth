@@ -102,6 +102,8 @@ static void test_defaults(void)
     CHECK_TRUE("bredr default count", o.channels >= 2u && o.channels <= 79u);
     CHECK_TRUE("default no lap", !o.lap_filter_enabled);
     CHECK_TRUE("default full clock solving on", o.full_clock_solving);
+    CHECK_TRUE("default probes off", !o.probe_names && !o.probe_extended);
+    CHECK_TRUE("default hci0", o.hci_dev == 0 && !o.list_hci);
 }
 
 static void test_parse_le(void)
@@ -172,6 +174,38 @@ static void test_parse_bredr(void)
     const char *fcs_bad[] = {"bredr", "--full-clock-solving", "maybe"};
     CHECK_TRUE("bredr full clock bad value",
                parse(&k_bredr, &o, 3, fcs_bad) == CLI_PARSE_EXIT_FAIL);
+
+    const char *pn[] = {"bredr", "--probe-names", "on"};
+    CHECK_TRUE("probe names only", parse(&k_bredr, &o, 3, pn) == CLI_PARSE_OK &&
+                                       o.probe_names && !o.probe_extended);
+    const char *pe[] = {"bredr", "--probe-extended-info", "on"};
+    CHECK_TRUE("probe extended only", parse(&k_bredr, &o, 3, pe) == CLI_PARSE_OK &&
+                                          !o.probe_names && o.probe_extended);
+    const char *pboth[] = {"bredr", "--probe-names", "on", "--probe-extended-info", "1"};
+    CHECK_TRUE("probe both", parse(&k_bredr, &o, 5, pboth) == CLI_PARSE_OK &&
+                                 o.probe_names && o.probe_extended);
+    const char *ai_bad[] = {"bredr", "--probe-names", "yes please"};
+    CHECK_TRUE("probe names bad value",
+               parse(&k_bredr, &o, 3, ai_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *old_flag[] = {"bredr", "--active-info", "on"};
+    CHECK_TRUE("--active-info gone",
+               parse(&k_bredr, &o, 3, old_flag) == CLI_PARSE_EXIT_FAIL);
+    const char *hci_eq[] = {"bredr", "--hci=hci1"};
+    CHECK_TRUE("--hci=hci1", parse(&k_bredr, &o, 2, hci_eq) == CLI_PARSE_OK &&
+                                 o.hci_dev == 1 && !o.list_hci);
+    const char *hci_sp[] = {"bredr", "--hci", "2", "--probe-names", "on"};
+    CHECK_TRUE("--hci 2 spaced", parse(&k_bredr, &o, 5, hci_sp) == CLI_PARSE_OK &&
+                                     o.hci_dev == 2 && o.probe_names);
+    const char *hci_bare[] = {"bredr", "--hci"};
+    CHECK_TRUE("bare --hci lists", parse(&k_bredr, &o, 2, hci_bare) == CLI_PARSE_OK &&
+                                       o.list_hci);
+    const char *hci_bare_opt[] = {"bredr", "--hci", "--debug"};
+    CHECK_TRUE("bare --hci before option lists",
+               parse(&k_bredr, &o, 3, hci_bare_opt) == CLI_PARSE_OK && o.list_hci && o.debug);
+    const char *hci_bad[] = {"bredr", "--hci", "usb0"};
+    CHECK_TRUE("--hci bad", parse(&k_bredr, &o, 3, hci_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *ai_le[] = {"le", "--probe-names", "on"};
+    CHECK_TRUE("le --probe-names rejected", parse(&k_le, &o, 3, ai_le) == CLI_PARSE_EXIT_FAIL);
 
     const char *crc[] = {"bredr", "--enforce-crc", "off"};
     CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);

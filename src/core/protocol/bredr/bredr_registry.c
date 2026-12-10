@@ -11,6 +11,7 @@
 #include <time.h>
 
 #include "bredr_clock_recovery.h"
+#include "bt_assigned_numbers.h"
 #include "bredr_codec.h"
 #include "time_util.h"
 
@@ -268,6 +269,33 @@ static uint64_t device_ensure(bredr_registry_t *r, const bredr_connection_t *con
     return d->device_id;
 }
 
+/* Active info applies to the link's current (sticky) UAP. */
+static int remote_current(const bredr_connection_t *c)
+{
+    return c->has_remote && c->remote_uap == c->link->uap;
+}
+
+int bredr_registry_set_remote_info(bredr_registry_t *r, uint32_t lap, uint8_t uap,
+                                   const bredr_remote_info_t *info)
+{
+    if (!r || !info)
+        return -1;
+    LOCK(r);
+    bredr_connection_t *c = conn_find(r, lap & BREDR_LAP_MASK);
+    /* Late results for a UAP the link has since abandoned are dropped. */
+    if (c && c->link->uap != uap)
+        c = NULL;
+    if (c)
+    {
+        c->remote = *info;
+        c->remote.name[DEVICE_NAME_MAX - 1u] = '\0';
+        c->remote_uap = uap;
+        c->has_remote = 1;
+    }
+    UNLOCK(r);
+    return c ? 0 : -1;
+}
+
 static void fill_connection_snapshot(const bredr_registry_t *r,
                                      const bredr_connection_t *c,
                                      bredr_connection_snapshot_t *s)
@@ -327,6 +355,9 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->central_device_id = c->device_id_central;
     memcpy(s->peripheral_device_id, c->device_id_peripheral,
            sizeof(s->peripheral_device_id));
+
+    if (remote_current(c))
+        s->remote = c->remote;
 }
 
 /* Restart recovery on a LAP that has been silent longer than the idle
@@ -470,6 +501,21 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
         if (d->lt_addr == BREDR_DEVICE_LT_CENTRAL)
         {
             snprintf(s->label, sizeof(s->label), "Central");
+            if (remote_current(owner))
+            {
+                const bredr_remote_info_t *ri = &owner->remote;
+                if (ri->have & BREDR_REMOTE_HAVE_NAME)
+                    snprintf(s->name, sizeof(s->name), "%s", ri->name);
+                if (ri->have & BREDR_REMOTE_HAVE_VERSION)
+                {
+                    const char *co = bt_assigned_company_name(ri->manufacturer);
+                    if (co && strcmp(co, "Unknown") != 0)
+                        snprintf(s->manufacturer, sizeof(s->manufacturer), "%s", co);
+                    else
+                        snprintf(s->manufacturer, sizeof(s->manufacturer),
+                                 "0x%04X", ri->manufacturer);
+                }
+            }
             s->rssi_valid = rssi_tracker_average(&p->central_rssi_track, &s->rssi_db);
             s->total_packets = p->central_pkts;
             s->packet_rate = packet_rate_get(&p->central_rate, now_sec(r));

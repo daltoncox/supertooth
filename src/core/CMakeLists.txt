@@ -105,6 +105,7 @@ find_package(Threads REQUIRED)
 
 set(CORE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/dsp
+    ${CMAKE_CURRENT_SOURCE_DIR}/hci
     ${CMAKE_CURRENT_SOURCE_DIR}/models
     ${CMAKE_CURRENT_SOURCE_DIR}/radio
     ${CMAKE_CURRENT_SOURCE_DIR}/protocol/ble
@@ -140,6 +141,17 @@ endif()
 
 configure_file(version.c.in version.c @ONLY)
 
+# Raw HCI access for the active features (Linux AF_BLUETOOTH; no
+# libbluetooth). Its own small library so the privileged helper
+# (src/apps/hci_helper) links nothing else; on other platforms the socket
+# calls compile to stubs.
+add_library(supertooth_hci STATIC
+    hci/hci_raw.c hci/hci_raw.h
+    hci/hci_info_query.c hci/hci_info_query.h
+    hci/hci_backend.c hci/hci_backend.h
+)
+target_include_directories(supertooth_hci PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/hci)
+
 add_library(supertooth_core STATIC
     dsp/rssi_measurements.c
     dsp/rssi_measurements.h
@@ -161,6 +173,7 @@ add_library(supertooth_core STATIC
     protocol/ble/ble_registry.c protocol/ble/ble_registry.h
     protocol/common/bt_assigned_numbers.c protocol/common/bt_assigned_numbers.h
     protocol/common/bt_bits.h
+    protocol/common/bt_lmp.c protocol/common/bt_lmp.h
     protocol/common/registry_util.c protocol/common/registry_util.h
     protocol/bredr/bredr_display.c protocol/bredr/bredr_display.h
     protocol/bredr/bredr_codec.c protocol/bredr/bredr_codec.h
@@ -174,6 +187,7 @@ add_library(supertooth_core STATIC
     radio/wav.c radio/wav.h
     radio/file.c radio/file.h
     service/ble_channel_processor.c service/ble_channel_processor.h
+    service/bredr_active_info.c service/bredr_active_info.h
     service/bredr_channel_processor.c service/bredr_channel_processor.h
     service/channelizer_service.c service/channelizer_service.h
     service/channelizer_service_internal.h
@@ -184,6 +198,7 @@ add_library(supertooth_core STATIC
 )
 
 target_link_libraries(supertooth_core
+    supertooth_hci
     Threads::Threads
 )
 

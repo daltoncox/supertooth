@@ -22,6 +22,8 @@
 #include "bredr_display.h"
 #include "bt_assigned_numbers.h"
 #include "bt_bits.h"
+#include "bt_lmp.h"
+#include "hci_raw.h"
 #include "device_list.h"
 #include "radio_common.h"
 #include "version.h"
@@ -35,6 +37,10 @@ struct backend_session
     int                 enforce_crc;   /* drop BLE frames whose CRC fails */
     uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
     int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
+    unsigned int        probes;             /* SESSION_PROBE_* */
+    int                 hci_dev;
+    backend_status_fn   status_cb;
+    void               *status_user;
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -807,6 +813,38 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     bs->on_row(&row, bs->user);
 }
 
+/* Active info columns of a BR/EDR connection row. */
+static void backend_fill_active_info(backend_entity_t *e, const bredr_remote_info_t *ri)
+{
+    static const char *const states[] = {"", "pending", "querying", "complete",
+                                         "gave up"};
+    e->active_state = ri->state;
+    if (ri->state == BREDR_REMOTE_INFO_NONE)
+        return;
+    const char *st = (ri->state >= 0 && ri->state <= BREDR_REMOTE_INFO_GAVE_UP)
+                         ? states[ri->state] : "?";
+    if (ri->state == BREDR_REMOTE_INFO_PENDING && ri->attempts > 0u)
+        st = "retrying";
+    if (ri->state != BREDR_REMOTE_INFO_COMPLETE && ri->last_error[0])
+        snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s (%s)",
+                 st, ri->attempts, ri->attempts == 1u ? "" : "s", ri->last_error);
+    else
+        snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s", st,
+                 ri->attempts, ri->attempts == 1u ? "" : "s");
+    if (ri->have & BREDR_REMOTE_HAVE_NAME)
+        snprintf(e->name, sizeof(e->name), "%s", ri->name);
+    if (ri->have & BREDR_REMOTE_HAVE_VERSION)
+    {
+        snprintf(e->lmp_version, sizeof(e->lmp_version), "%s (0x%x), subversion 0x%x",
+                 bt_lmp_version_name(ri->lmp_version), ri->lmp_version,
+                 ri->lmp_subversion);
+        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s (%u)",
+                 bt_assigned_company_name(ri->manufacturer), ri->manufacturer);
+    }
+    memcpy(e->lmp_features, ri->features, sizeof(e->lmp_features));
+    e->lmp_pages_valid = ri->pages_valid;
+}
+
 /* ---------------------------------------------------------------------------
  * Public API
  * ---------------------------------------------------------------------------*/
@@ -830,6 +868,62 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 {
     if (session)
         session->full_clock_solving = on ? 1 : 0;
+}
+
+void backend_session_set_active_info(backend_session_t *session, int probe_names,
+                                     int probe_extended, int hci_dev)
+{
+    if (!session)
+        return;
+    session->probes = (probe_names ? SESSION_PROBE_NAMES : 0u) |
+                      (probe_extended ? SESSION_PROBE_EXTENDED : 0u);
+    session->hci_dev = hci_dev < 0 ? 0 : hci_dev;
+}
+
+void backend_session_set_status_cb(backend_session_t *session,
+                                   backend_status_fn fn, void *user)
+{
+    if (!session)
+        return;
+    session->status_cb = fn;
+    session->status_user = user;
+}
+
+/* Open the active-info adapter for a BR/EDR / hybrid run (if enabled) and
+ * report the outcome. */
+static void backend_enable_active_info(backend_session_t *bs)
+{
+    if (!bs->probes)
+        return;
+    char msg[320];
+    int rc = session_enable_bredr_active_info(bs->session, bs->hci_dev, bs->probes,
+                                              msg, sizeof(msg));
+    if (bs->status_cb)
+        bs->status_cb(rc == 0 ? 1 : rc > 0 ? 2 : 0, msg, bs->status_user);
+}
+
+size_t backend_list_hci_adapters(backend_hci_adapter_t *out, size_t max)
+{
+    hci_adapter_t ads[HCI_MAX_ADAPTERS];
+    int n = hci_list_adapters(ads, HCI_MAX_ADAPTERS);
+    size_t k = 0u;
+    for (int i = 0; i < n && out && k < max; i++, k++)
+    {
+        memset(&out[k], 0, sizeof(out[k]));
+        out[k].dev_id = ads[i].dev_id;
+        snprintf(out[k].name, sizeof(out[k].name), "hci%d", ads[i].dev_id);
+        hci_bdaddr_format(&ads[i].bdaddr, out[k].addr, sizeof(out[k].addr));
+        out[k].up = ads[i].up;
+    }
+    return k;
+}
+
+size_t backend_lmp_features_text(int page, const uint8_t bytes[8], char *out,
+                                 size_t cap)
+{
+    if (page < 0)
+        return 0u;
+    return bt_lmp_features_format((unsigned int)page, bytes, out, cap);
 }
 
 void backend_session_set_ac_errors(backend_session_t *session,
@@ -951,6 +1045,7 @@ int backend_session_run_bredr(backend_session_t *session,
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
     session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    backend_enable_active_info(session);
     return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
                                         channel_count);
 }
@@ -976,6 +1071,7 @@ int backend_session_run_hybrid(backend_session_t *session,
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
     session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    backend_enable_active_info(session);
     if (enable_ble)
     {
         session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
@@ -1067,6 +1163,8 @@ size_t backend_session_poll_entities(backend_session_t *session,
         snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
         e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
         e->lt_slot = (int)bd[i].lt_addr;
+        snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
+        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
     }
     for (size_t i = 0; i < np && n < cap; i++)
     {
@@ -1085,6 +1183,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
         bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
         e->afh_used = bp[i].afh_used;
         e->afh_unused = bp[i].afh_unused;
+        backend_fill_active_info(e, &bp[i].remote);
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {

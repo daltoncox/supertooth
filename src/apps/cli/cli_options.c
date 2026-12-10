@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "ble_bitstream_decoder.h"
+#include "hci_raw.h"
 #include "channelizer_service.h"
 #include "version.h"
 
@@ -19,6 +20,9 @@ enum
     OPT_EXHAUSTIVE,
     OPT_PFB_THREADS,
     OPT_FULL_CLOCK,
+    OPT_PROBE_NAMES,
+    OPT_PROBE_EXTENDED,
+    OPT_HCI,
 };
 
 /* Every option any mode accepts; a mode sees the rows whose feature it
@@ -42,6 +46,9 @@ static const cli_option_row_t s_options[] = {
     {{"pfb-threads", required_argument, NULL, OPT_PFB_THREADS}, NULL, CLI_F_DECODE},
     {{"ac-errors", required_argument, NULL, OPT_AC_ERRORS}, NULL, CLI_F_BREDR},
     {{"full-clock-solving", required_argument, NULL, OPT_FULL_CLOCK}, NULL, CLI_F_BREDR},
+    {{"probe-names", required_argument, NULL, OPT_PROBE_NAMES}, NULL, CLI_F_BREDR},
+    {{"probe-extended-info", required_argument, NULL, OPT_PROBE_EXTENDED}, NULL, CLI_F_BREDR},
+    {{"hci", optional_argument, NULL, OPT_HCI}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
     {{"version", no_argument, NULL, 'V'}, "V", 0u},
     {{"help", no_argument, NULL, 'h'}, "h", 0u},
@@ -132,6 +139,15 @@ int cli_parse_lap(const char *arg, uint32_t *out)
 int cli_parse_ac_errors(const char *arg, unsigned int *out)
 {
     return parse_uint_range(arg, 0u, CLI_MAX_AC_ERRORS, out);
+}
+
+int cli_parse_hci(const char *arg, int *out)
+{
+    int dev = hci_parse_dev(arg);
+    if (dev < 0 || !out)
+        return -1;
+    *out = dev;
+    return 0;
 }
 
 int cli_parse_on_off(const char *arg, bool *out)
@@ -227,6 +243,14 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
             usage_line("--ac-errors N", "Max access-code bit errors (default: 0, strict)");
             usage_line("--full-clock-solving on|off",
                        "Recover each piconet's full clock and AFH map from its hops (default: on)");
+            usage_line("--probe-names on|off",
+                       "Ask each central for its name over a local Bluetooth adapter "
+                       "once its UAP is known (no privileges needed; default: off)");
+            usage_line("--probe-extended-info on|off",
+                       "Also read each central's LMP version, manufacturer and features "
+                       "(needs root/CAP_NET_RAW; prompts via polkit; default: off)");
+            usage_line("--hci [hciN]",
+                       "Adapter for the probes (default: hci0); bare --hci lists adapters");
         }
     }
     if (f & CLI_F_LE)
@@ -375,6 +399,30 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
             if (cli_parse_on_off(optarg, &o->full_clock_solving) != 0)
                 return bad_value(mode, prog, "--full-clock-solving", optarg, "on or off");
             break;
+        case OPT_PROBE_NAMES:
+            if (cli_parse_on_off(optarg, &o->probe_names) != 0)
+                return bad_value(mode, prog, "--probe-names", optarg, "on or off");
+            break;
+        case OPT_PROBE_EXTENDED:
+            if (cli_parse_on_off(optarg, &o->probe_extended) != 0)
+                return bad_value(mode, prog, "--probe-extended-info", optarg, "on or off");
+            break;
+        case OPT_HCI:
+        {
+            /* Optional argument: take a spaced value as -d does; none at
+             * all lists the adapters. */
+            const char *arg = optarg;
+            if (!arg && optind < argc && argv[optind][0] != '-')
+                arg = argv[optind++];
+            if (!arg)
+            {
+                o->list_hci = true;
+                break;
+            }
+            if (cli_parse_hci(arg, &o->hci_dev) != 0)
+                return bad_value(mode, prog, "--hci", arg, "an adapter, e.g. hci0");
+            break;
+        }
         case OPT_ENFORCE_CRC:
             if (cli_parse_on_off(optarg, &o->enforce_crc) != 0)
                 return bad_value(mode, prog, "--enforce-crc", optarg, "on or off");

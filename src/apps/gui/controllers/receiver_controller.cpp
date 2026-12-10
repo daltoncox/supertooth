@@ -71,6 +71,9 @@ struct RunConfig
     bool enforceCrc;
     unsigned int acErrors;
     bool fullClockSolving;
+    bool probeNames;
+    bool probeExtended;
+    int hciDev;
     backend_gain_t gain;
 };
 
@@ -86,6 +89,9 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.enforceCrc = c.value("enforceCrc", true).toBool();
     r.acErrors = (unsigned int)qMax(0, c.value("acErrors", 0).toInt());
     r.fullClockSolving = c.value("fullClockSolving", true).toBool();
+    r.probeNames = c.value("probeNames", false).toBool();
+    r.probeExtended = c.value("probeExtended", false).toBool();
+    r.hciDev = qMax(0, c.value("hciDev", 0).toInt());
     r.gain.hackrf_lna = c.value("hackrfLna", 24).toInt();
     r.gain.hackrf_vga = c.value("hackrfVga", 18).toInt();
     r.gain.hackrf_amp = c.value("hackrfAmp", false).toBool() ? 1 : 0;
@@ -119,6 +125,8 @@ bool ReceiverController::start(const QVariantMap &config)
         << " enforceCrc=" << cfg.enforceCrc
         << " acErrors=" << cfg.acErrors
         << " fullClockSolving=" << cfg.fullClockSolving
+        << " probeNames=" << cfg.probeNames
+        << " probeExtended=" << cfg.probeExtended << " hci=" << cfg.hciDev
         << " lna=" << cfg.gain.hackrf_lna
         << " vga=" << cfg.gain.hackrf_vga
         << " amp=" << cfg.gain.hackrf_amp
@@ -161,6 +169,9 @@ bool ReceiverController::start(const QVariantMap &config)
 
     backend_session_set_ac_errors(m_session, cfg.acErrors);
     backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
+    backend_session_set_active_info(m_session, cfg.probeNames ? 1 : 0,
+                                    cfg.probeExtended ? 1 : 0, cfg.hciDev);
+    backend_session_set_status_cb(m_session, &statusTrampoline, this);
 
     /* A prior run's worker is always joined and released by onFinish() before
      * running() flips back to false, so nothing should be pending here. Guard
@@ -255,6 +266,44 @@ void ReceiverController::onFinish(int result)
     {
         qCInfo(lcSession) << "receiver session stopped cleanly";
     }
+}
+
+/* static */ void ReceiverController::statusTrampoline(int ok, const char *message,
+                                                       void *user)
+{
+    auto *self = static_cast<ReceiverController *>(user);
+    if (!self)
+        return;
+    const QString msg = QString::fromUtf8(message ? message : "");
+    if (ok == 1)
+        qCInfo(lcSession).noquote() << "probing:" << msg;
+    else if (ok == 2)
+        qCWarning(lcSession).noquote() << "extended info unavailable, names only:" << msg;
+    else
+        qCWarning(lcSession).noquote() << "probing unavailable:" << msg;
+    /* Called on the worker thread: the signal is queued to QML. */
+    emit self->activeInfoStatus(ok == 1, ok == 2, msg);
+}
+
+QVariantList ReceiverController::hciAdapters() const
+{
+    backend_hci_adapter_t ads[16];
+    const size_t n = backend_list_hci_adapters(ads, 16u);
+    QVariantList out;
+    for (size_t i = 0u; i < n; i++)
+    {
+        QVariantMap m;
+        m.insert(QStringLiteral("devId"), ads[i].dev_id);
+        m.insert(QStringLiteral("name"), QString::fromUtf8(ads[i].name));
+        m.insert(QStringLiteral("addr"), QString::fromUtf8(ads[i].addr));
+        m.insert(QStringLiteral("up"), ads[i].up != 0);
+        m.insert(QStringLiteral("label"),
+                 QStringLiteral("%1 (%2)%3")
+                     .arg(QString::fromUtf8(ads[i].name), QString::fromUtf8(ads[i].addr),
+                          ads[i].up ? QString() : QStringLiteral(" - down")));
+        out.append(m);
+    }
+    return out;
 }
 
 /* static */ void ReceiverController::rowTrampoline(const backend_row_t *row,
@@ -358,6 +407,29 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("afhMap"), QString::fromUtf8(e->afh_map));
         m.insert(QStringLiteral("afhUsed"), (int)e->afh_used);
         m.insert(QStringLiteral("afhUnused"), (int)e->afh_unused);
+        if (e->active_state != 0)
+        {
+            m.insert(QStringLiteral("activeStatus"), QString::fromUtf8(e->active_status));
+            m.insert(QStringLiteral("lmpVersion"), QString::fromUtf8(e->lmp_version));
+            QVariantList pages;
+            for (int p = 0; p < 3; p++)
+            {
+                if (!(e->lmp_pages_valid & (1 << p)))
+                    continue;
+                char names[1024];
+                backend_lmp_features_text(p, e->lmp_features[p], names, sizeof(names));
+                QString hex;
+                for (int b = 0; b < 8; b++)
+                    hex += QStringLiteral("%1%2").arg(b ? " " : "")
+                               .arg(e->lmp_features[p][b], 2, 16, QChar('0'));
+                QVariantMap page;
+                page.insert(QStringLiteral("page"), p);
+                page.insert(QStringLiteral("hex"), hex);
+                page.insert(QStringLiteral("names"), QString::fromUtf8(names));
+                pages.append(page);
+            }
+            m.insert(QStringLiteral("lmpFeatures"), pages);
+        }
         list.append(m);
     }
     emit devicesUpdated(list);

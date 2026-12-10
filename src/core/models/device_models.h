@@ -93,6 +93,42 @@ typedef enum {
     unsigned int   packet_rate    /**< packets in the last complete second */
 
 /* ---------------------------------------------------------------------------
+ * BR/EDR active info (remote identity queried over the local HCI adapter)
+ * ---------------------------------------------------------------------------*/
+
+/** Where active info collection stands for a connection's central. */
+typedef enum {
+    BREDR_REMOTE_INFO_NONE = 0, /**< not queried (feature off / no UAP yet) */
+    BREDR_REMOTE_INFO_PENDING,  /**< queued, or waiting for a retry */
+    BREDR_REMOTE_INFO_QUERYING, /**< query in flight */
+    BREDR_REMOTE_INFO_COMPLETE, /**< everything collected */
+    BREDR_REMOTE_INFO_GAVE_UP,  /**< retries exhausted (see have) */
+} bredr_remote_info_state_t;
+
+/* bredr_remote_info_t.have bits (same values as HCI_INFO_*). */
+#define BREDR_REMOTE_HAVE_NAME         0x01u
+#define BREDR_REMOTE_HAVE_FEATURES     0x02u
+#define BREDR_REMOTE_HAVE_VERSION      0x04u
+#define BREDR_REMOTE_HAVE_EXT_FEATURES 0x08u
+
+#define BREDR_REMOTE_FEATURE_PAGES 3u
+#define BREDR_REMOTE_ERROR_MAX     48u
+
+typedef struct {
+    int          state;        /**< bredr_remote_info_state_t */
+    unsigned int have;         /**< BREDR_REMOTE_HAVE_* collected */
+    unsigned int attempts;     /**< queries run so far */
+    char         name[DEVICE_NAME_MAX];  /**< remote name (UTF-8) */
+    uint8_t      lmp_version;  /**< valid with HAVE_VERSION */
+    uint16_t     lmp_subversion;
+    uint16_t     manufacturer; /**< Bluetooth SIG company id */
+    uint8_t      features[BREDR_REMOTE_FEATURE_PAGES][8];
+    uint8_t      pages_valid;  /**< bit p = features[p] read */
+    uint8_t      max_page;
+    char         last_error[BREDR_REMOTE_ERROR_MAX]; /**< latest failure */
+} bredr_remote_info_t;
+
+/* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
  * ---------------------------------------------------------------------------*/
 
@@ -108,6 +144,10 @@ typedef struct {
     int      uap_valid;
 
     uint64_t connection_id; /**< owning connection */
+
+    /* Central only, from active info collection (empty otherwise). */
+    char     name[DEVICE_NAME_MAX];
+    char     manufacturer[DEVICE_MANUF_MAX];
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -144,6 +184,10 @@ typedef struct {
     uint8_t  afh_map[79];           /**< per RF channel: 0 unknown, 1 used, 2 unused */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
+
+    /** Central's identity from active info collection (state NONE when
+     *  off, or when it was collected for a different UAP). */
+    bredr_remote_info_t remote;
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------

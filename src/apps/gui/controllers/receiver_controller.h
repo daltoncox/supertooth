@@ -54,6 +54,11 @@ public:
      *  - enforceCrc   drop LE frames whose CRC fails (true)
      *  - acErrors     max BR/EDR access-code bit errors (0 = strict)
      *  - fullClockSolving  BR/EDR full clock + AFH map from hops (true)
+     *  - probeNames   ask piconet centrals for their name over a local
+     *                 adapter (false; no privileges needed)
+     *  - probeExtended  also read LMP version / manufacturer / features
+     *                 (false; may show a polkit prompt)
+     *  - hciDev       adapter index N of hciN for the probes (0)
      *  - hackrfLna, hackrfVga, hackrfAmp   HackRF gains (24, 18, false)
      *  - bladerfGain  bladeRF overall RX gain dB (30)
      * Gains are clamped to each device's grid by the backend.
@@ -62,15 +67,21 @@ public:
     Q_INVOKABLE bool start(const QVariantMap &config);
     /** Request the running session to stop and join the worker thread. */
     Q_INVOKABLE void stop();
+    /** Local Bluetooth adapters: [{devId, name, addr, up, label}]. */
+    Q_INVOKABLE QVariantList hciAdapters() const;
 
 signals:
     void frameDecoded(const QVariantMap &row);
     void devicesUpdated(const QVariantList &entities);
     void runningChanged();
     void errorOccurred(const QString &message);
+    /** Outcome of opening the probe adapter: ok = false when a requested
+     *  probe is unavailable (namesOnly = names still run). */
+    void activeInfoStatus(bool ok, bool namesOnly, const QString &message);
 
 private:
     static void rowTrampoline(const backend_row_t *row, void *user);
+    static void statusTrampoline(int ok, const char *message, void *user);
     // Runs on the worker thread; builds a QVariantMap and emits frameDecoded().
     void handleRow(const backend_row_t *row);
     // Runs on the main thread once the worker has finished; joins the worker

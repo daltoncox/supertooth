@@ -100,6 +100,75 @@ void session_set_bredr_full_clock_solving(session_t *session, bool on)
                                   on ? BREDR_HOP_SOLVER_THREAD : BREDR_HOP_SOLVER_OFF);
 }
 
+static uint32_t session_active_query(void *ctx, uint32_t lap, uint8_t uap,
+                                     uint32_t want, hci_remote_info_t *info)
+{
+    /* Paging uses only LAP+UAP: the NAP is unknown and sent as 0. */
+    hci_bdaddr_t addr = hci_bdaddr_make(lap, uap, 0u);
+    return hci_backend_query((hci_backend_t *)ctx, &addr, want, info);
+}
+
+static void session_active_cancel(void *ctx)
+{
+    hci_backend_cancel((hci_backend_t *)ctx);
+}
+
+static void session_active_sink(void *ctx, uint32_t lap, uint8_t uap,
+                                const bredr_remote_info_t *info)
+{
+    bredr_registry_set_remote_info((bredr_registry_t *)ctx, lap, uap, info);
+}
+
+static void session_active_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    fprintf(stderr, "[active] %s\n", line);
+}
+
+int session_enable_bredr_active_info(session_t *session, int hci_dev,
+                                     unsigned int probes, char *msg,
+                                     size_t msg_len)
+{
+    if (msg && msg_len)
+        msg[0] = '\0';
+    probes &= SESSION_PROBE_NAMES | SESSION_PROBE_EXTENDED;
+    if (!session || session->active_info || probes == 0u)
+        return -1;
+    const uint32_t wanted = ((probes & SESSION_PROBE_NAMES) ? HCI_INFO_NAME : 0u) |
+                            ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_ACL_STEPS : 0u);
+    hci_backend_t *b = hci_backend_open(hci_dev, (probes & SESSION_PROBE_EXTENDED) != 0u,
+                                        msg, msg_len);
+    if (!b)
+        return -1;
+    const uint32_t allowed = wanted & hci_backend_allowed_steps(b);
+    if (allowed == 0u)
+    {
+        /* Extended info only, and no privileges for it. */
+        hci_backend_close(b);
+        return -1;
+    }
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = session_active_query;
+    cfg.cancel = session_active_cancel;
+    cfg.query_ctx = b;
+    cfg.allowed_steps = allowed;
+    cfg.sink = session_active_sink;
+    cfg.sink_ctx = &session->bredr_registry;
+    if (session->config.debug)
+        cfg.log = session_active_log;
+    session->active_info = bredr_active_info_create(&cfg);
+    if (!session->active_info)
+    {
+        hci_backend_close(b);
+        if (msg && msg_len)
+            snprintf(msg, msg_len, "active info: cannot start worker thread");
+        return -1;
+    }
+    session->hci_backend = b;
+    return allowed == wanted ? 0 : 1;
+}
+
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
                            session_bredr_packet_fn cb, void *user)
@@ -869,6 +938,12 @@ int session_destroy(session_t *session)
     session->chan_svc_running = 0;
     atomic_store_explicit(&session->shutdown_requested, 0u, memory_order_release);
 
+    /* The active-info worker writes into the registry: stop it first. */
+    bredr_active_info_free(session->active_info);
+    session->active_info = NULL;
+    hci_backend_close(session->hci_backend);
+    session->hci_backend = NULL;
+
     bredr_registry_hop_stats(&session->bredr_registry, &session->bredr_hop_jobs,
                              &session->bredr_hop_ms);
     ble_registry_free(&session->ble_registry);
@@ -930,6 +1005,9 @@ static void session_process_bredr_event(session_t *session, const bredr_event_t 
             snapshot.clk27_valid = 0;
         }
         snapshot_ptr = &snapshot;
+        if (session->active_info)
+            bredr_active_info_observe(session->active_info, snapshot.lap,
+                                      snapshot.uap, snapshot.uap_valid);
     }
 
     if (session->bredr_cb)

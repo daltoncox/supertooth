@@ -15,6 +15,8 @@
 #include "sample_dispatcher.h"
 #include "radio_common.h"
 #include "collector.h"
+#include "bredr_active_info.h"
+#include "hci_backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -191,6 +193,10 @@ typedef struct session {
      * registry is freed (same pattern as the counters above). */
     unsigned long bredr_hop_jobs;
     double bredr_hop_ms;
+
+    /* Active Info Collection (session_enable_bredr_active_info()). */
+    hci_backend_t       *hci_backend;
+    bredr_active_info_t *active_info;
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -201,6 +207,28 @@ void session_enable_ble(session_t *session,
  *  and UAP tie-breaks from hop evidence). On by default after
  *  session_init(); call before session_run(). */
 void session_set_bredr_full_clock_solving(session_t *session, bool on);
+
+/* session_enable_bredr_active_info() probes (bitmask). */
+#define SESSION_PROBE_NAMES    0x1u /**< Remote Name Request (no privileges) */
+#define SESSION_PROBE_EXTENDED 0x2u /**< LMP version, manufacturer, features
+                                         (ACL link: needs CAP_NET_RAW) */
+
+/**
+ * Active Info Collection: once a piconet central's LAP+UAP is recovered,
+ * query it over local adapter hci@p hci_dev and attach the result to its
+ * connection snapshot (see bredr_active_info.h). @p probes picks what is
+ * collected (SESSION_PROBE_*). Opens the adapter now; only
+ * SESSION_PROBE_EXTENDED may show a polkit prompt (see hci_backend.h).
+ * When extended info cannot get privileges, names (if requested) go on.
+ * @p msg (optional) receives a one-line status: the access mode in use, or
+ * why a probe is unavailable. Returns 0 when everything requested is
+ * enabled, 1 when only part of it is (names without extended info), -1
+ * when nothing is (the session runs on without it). Call before
+ * session_run().
+ */
+int session_enable_bredr_active_info(session_t *session, int hci_dev,
+                                     unsigned int probes, char *msg,
+                                     size_t msg_len);
 
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,

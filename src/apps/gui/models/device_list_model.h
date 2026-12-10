@@ -137,6 +137,10 @@ private:
         int afhUsed = 0;
         int afhUnused = 0;
 
+        QString activeStatus;           // active info state ("" when off)
+        QString lmpVersion;             // "5.3 (0xc), subversion 0x283"
+        QVariantList lmpFeatures;       // [{page, hex, names}]
+
         // Kind, id, piconet linkage and tree flags for the shared
         // device-list rules (backend_device_*).
         backend_device_node_t node{};

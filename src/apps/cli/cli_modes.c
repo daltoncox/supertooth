@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "app_active_info.h"
 #include "app_common.h"
 #include "app_device_view.h"
 #include "app_summary_view.h"
@@ -181,6 +182,9 @@ static void handle_bredr_packet(const bredr_event_t *event,
         bredr_print_packet_details(&event->frame, connection, &event->meta);
         fputs(PACKET_RULE, stdout);
     }
+    /* New active info for this packet's central: show it inline. */
+    if (g_opts.probe_names || g_opts.probe_extended)
+        app_active_info_report(stdout, connection);
     fflush(stdout);
     app_output_unlock();
 }
@@ -352,6 +356,9 @@ static cli_parse_result_t cli_prepare(const cli_mode_t *mode, int argc,
     pr = cli_parse_args(mode, argc, argv, &g_opts);
     if (pr != CLI_PARSE_OK)
         return pr;
+    if (g_opts.list_hci)
+        return app_print_hci_adapters() == EXIT_SUCCESS ? CLI_PARSE_EXIT_OK
+                                                        : CLI_PARSE_EXIT_FAIL;
 
     rc = resolve_device(mode, prog, &plan->device);
     if (rc != 0)
@@ -487,7 +494,16 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     if (mode_decodes_le(mode))
         printf("Enforce CRC : %s\n", on_off(g_opts.enforce_crc));
     if (mode_decodes_bredr(mode))
+    {
         printf("AC errors   : %u\n", g_opts.ac_errors);
+        if (g_opts.probe_names || g_opts.probe_extended)
+            printf("Probing     : %s%s%s (hci%d)\n",
+                   g_opts.probe_names ? "names" : "",
+                   g_opts.probe_names && g_opts.probe_extended ? " + " : "",
+                   g_opts.probe_extended ? "extended info" : "", g_opts.hci_dev);
+        else
+            printf("Probing     : off\n");
+    }
     printf("Device      : %s:%s\n",
            session_device_type_name(plan->device.type), plan->device.id);
     app_print_gain_summary(plan->device.type, &plan->gain);
@@ -586,6 +602,25 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
         };
         session_enable_bredr(session, &bredr_cfg, handle_bredr_packet, NULL);
         session_set_bredr_full_clock_solving(session, g_opts.full_clock_solving);
+        const unsigned int probes =
+            (g_opts.probe_names ? SESSION_PROBE_NAMES : 0u) |
+            (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u);
+        if (probes)
+        {
+            /* Extended info may show a polkit prompt (pkexec) before
+             * capture starts. */
+            char msg[320];
+            fflush(stdout);
+            int rc = session_enable_bredr_active_info(session, g_opts.hci_dev,
+                                                      probes, msg, sizeof(msg));
+            if (rc == 0)
+                printf("Probing     : %s\n\n", msg);
+            else if (rc > 0)
+                fprintf(stderr, "Warning: extended info disabled, probing names "
+                                "only: %s\n\n", msg);
+            else
+                fprintf(stderr, "Warning: probing disabled: %s\n\n", msg);
+        }
     }
     if (mode_decodes_le(mode))
     {

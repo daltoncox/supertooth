@@ -34,6 +34,16 @@ ApplicationWindow {
         function onErrorOccurred(message) {
             console.error("Supertooth:", message)
         }
+        function onActiveInfoStatus(ok, namesOnly, message) {
+            if (ok)
+                console.log("Supertooth: probing:", message)
+            else
+                console.warn("Supertooth: probing degraded:", message)
+            configView.activeInfoMessage = namesOnly
+                ? qsTr("Extended info unavailable, probing names only: ") + message
+                : message
+            configView.activeInfoOk = ok
+        }
         function onRunningChanged() {
             console.log("Supertooth: running =", receiverController.running)
             if (receiverController.running)
@@ -91,6 +101,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 running: receiverController.running
+                hciAdapters: receiverController.hciAdapters()
+                onRefreshHciAdapters: hciAdapters = receiverController.hciAdapters()
             }
         }
     }

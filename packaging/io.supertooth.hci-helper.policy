@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  pkexec action for supertooth's Active Info Collection helper (installed
+  by packaging/bundle-deb.sh). The helper only runs remote name / version /
+  feature queries on one local Bluetooth adapter; it needs CAP_NET_RAW to
+  open the ACL link those queries ride on. auth_admin_keep: one password
+  per few minutes rather than per session start.
+-->
+<policyconfig>
+  <vendor>Supertooth</vendor>
+  <vendor_url>https://github.com/daltoncox/supertooth</vendor_url>
+  <action id="io.supertooth.hci-helper">
+    <description>Query nearby Bluetooth devices</description>
+    <message>Supertooth needs privileges to query the Bluetooth devices it observes (name, version, features)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/supertooth/libexec/supertooth-hci-helper</annotate>
+  </action>
+</policyconfig>

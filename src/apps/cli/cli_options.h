@@ -32,7 +32,9 @@ enum
     CLI_F_VIEW      = 1u << 0, /**< -v/--view */
     CLI_F_DECODE    = 1u << 1, /**< --exhaustive, --pfb-threads */
     CLI_F_LE        = 1u << 2, /**< --enforce-crc */
-    CLI_F_BREDR     = 1u << 3, /**< --ac-errors, --full-clock-solving */
+    CLI_F_BREDR     = 1u << 3, /**< --ac-errors, --full-clock-solving,
+                                    --probe-names, --probe-extended-info,
+                                    --hci */
     CLI_F_LAP       = 1u << 4, /**< -l/--lap */
     CLI_F_LE_WINDOW = 1u << 5, /**< -c/-b count LE channels, not BR/EDR */
 };
@@ -69,6 +71,10 @@ typedef struct
     bool enforce_crc;
     unsigned int ac_errors;
     bool full_clock_solving;   /**< hop-sequence CLK27 / AFH (default on) */
+    bool probe_names;          /**< query central names over HCI (default off) */
+    bool probe_extended;       /**< query LMP version / features (default off) */
+    int hci_dev;               /**< --hci adapter index (default 0 = hci0) */
+    bool list_hci;             /**< bare --hci: list adapters and exit */
     bool lap_filter_enabled;
     uint32_t lap_filter;
 } cli_opts_t;
@@ -103,6 +109,8 @@ int cli_parse_le_channel_count(const char *arg, unsigned int *out);
 int cli_parse_le_bottom(const char *arg, unsigned int *out);
 int cli_parse_lap(const char *arg, uint32_t *out);
 int cli_parse_ac_errors(const char *arg, unsigned int *out);
+/** "hciN" or "N" -> N. */
+int cli_parse_hci(const char *arg, int *out);
 /** "on"/"1"/NULL -> true, "off"/"0" -> false. */
 int cli_parse_on_off(const char *arg, bool *out);
 

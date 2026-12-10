@@ -200,6 +200,8 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         /* Device snapshots always belong to a live connection (ids >= 1). */
         e->node.group_id = bd[i].connection_id;
         e->node.lt_slot = (int)bd[i].lt_addr;
+        snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
+        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
         e->rssi_valid = bd[i].rssi_valid; e->rssi_db = bd[i].rssi_db;
         e->first_seen_ms = bd[i].first_seen_ms;
         e->last_seen_ms = bd[i].last_seen_ms;

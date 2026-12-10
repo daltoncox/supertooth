@@ -1,0 +1,98 @@
+/**
+ * @file hci_backend.h
+ * @brief Privilege-aware access to an HCI adapter for active queries.
+ *
+ * Remote Name Request is on the kernel's unprivileged HCI whitelist, but
+ * Create Connection (needed for version / features) requires CAP_NET_RAW.
+ * hci_backend_open() picks, in order:
+ *
+ *   1. IN_PROCESS : this process already has CAP_NET_RAW (root or file
+ *                   capabilities) -> raw socket here.
+ *   2. HELPER     : spawn `supertooth-hci-helper hciN` (a tiny binary that
+ *                   only runs these queries). Run directly when it carries
+ *                   file capabilities, else through `pkexec` (polkit prompts
+ *                   graphically, or on the terminal).
+ *   3. NAME_ONLY  : unprivileged raw socket; names only.
+ *
+ * Opening may block while polkit asks for a password.
+ */
+#ifndef HCI_BACKEND_H
+#define HCI_BACKEND_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "hci_info_query.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    HCI_BACKEND_NONE = 0,
+    HCI_BACKEND_IN_PROCESS,
+    HCI_BACKEND_HELPER,
+    HCI_BACKEND_NAME_ONLY,
+} hci_backend_kind_t;
+
+typedef struct hci_backend hci_backend_t;
+
+/** Helper executable name (installed next to the apps or in libexec). */
+#define HCI_HELPER_NAME "supertooth-hci-helper"
+
+/**
+ * Open adapter hci@p dev_id. @p allow_elevation permits spawning the helper
+ * (and a polkit prompt); pass it only when extended info (version /
+ * features) is wanted, since names need no privileges. @p msg receives a
+ * one-line description of the outcome (the backend chosen, or why it failed / was degraded).
+ * Returns NULL when the adapter cannot be used at all.
+ */
+hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
+                                size_t msg_len);
+
+hci_backend_kind_t hci_backend_kind(const hci_backend_t *b);
+/** Steps this backend can perform (HCI_INFO_*). */
+uint32_t hci_backend_allowed_steps(const hci_backend_t *b);
+const char *hci_backend_kind_name(hci_backend_kind_t kind);
+
+/** Run the missing steps @p want (blocking; merges into @p info). Returns
+ *  the steps completed by this call. */
+uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
+                           uint32_t want, hci_remote_info_t *info);
+
+/** Ask a running query to stop soon (thread-safe; idempotent). */
+void hci_backend_cancel(hci_backend_t *b);
+void hci_backend_close(hci_backend_t *b);
+
+/* ---- Helper wire protocol (fixed-size, same build on both sides) ------ */
+
+#define HCI_HELPER_MAGIC 0x53544831u /* "STH1" */
+
+typedef struct {
+    uint32_t magic;
+    int32_t status;      /**< 0 = ready, else errno-style */
+    char msg[128];
+} hci_helper_hello_t;
+
+typedef struct {
+    uint32_t magic;
+    hci_bdaddr_t addr;
+    uint8_t pad[2];
+    uint32_t want;
+    hci_remote_info_t info;  /**< state so far (merged into) */
+} hci_helper_request_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t completed;
+    hci_remote_info_t info;
+} hci_helper_response_t;
+
+/** CAP_NET_RAW in this process's effective set (root included). */
+int hci_have_net_raw(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* HCI_BACKEND_H */

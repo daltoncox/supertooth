@@ -1,4 +1,7 @@
 add_subdirectory(cli)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(hci_helper)
+endif()
 if(BUILD_GUI)
     add_subdirectory(gui)
 endif()

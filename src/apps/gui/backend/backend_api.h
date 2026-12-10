@@ -49,6 +49,8 @@ extern "C" {
 #define BACKEND_COD_TEXT_LEN    96
 #define BACKEND_CLOCK_TEXT_LEN  16
 #define BACKEND_AFH_TEXT_LEN    80 /* 79 channels + NUL */
+#define BACKEND_LMP_TEXT_LEN    64
+#define BACKEND_ACTIVE_TEXT_LEN 96
 #define BACKEND_DETAIL_KEY_LEN  40
 #define BACKEND_DETAIL_VAL_LEN  192
 #define BACKEND_DETAIL_MAX      32
@@ -112,8 +114,10 @@ typedef struct
     char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str */
     char     device[BACKEND_TYPE_TEXT_LEN];   /**< core label */
     char     addr_type[BACKEND_TYPE_TEXT_LEN];/**< BLE address subtype */
-    char     name[BACKEND_NAME_TEXT_LEN];     /**< BLE local name (if any) */
-    char     manufacturer[BACKEND_MANUF_TEXT_LEN]; /**< BLE manufacturer */
+    char     name[BACKEND_NAME_TEXT_LEN];     /**< BLE local name, or a BR/EDR
+                                                   central's remote name */
+    char     manufacturer[BACKEND_MANUF_TEXT_LEN]; /**< BLE manufacturer, or a
+                                                   BR/EDR central's LMP one */
     char     services[BACKEND_SERVICES_TEXT_LEN]; /**< merged advertised services */
     char     appearance[BACKEND_APPEARANCE_TEXT_LEN]; /**< GAP appearance */
     char     flags[BACKEND_FLAGS_TEXT_LEN]; /**< AD flags description */
@@ -144,7 +148,32 @@ typedef struct
                                          '.' unused, '?' unknown */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
+    /* Active Info Collection (BR/EDR connection rows; the central's
+     * identity queried over the local HCI adapter). */
+    int      active_state;          /**< 0 none, 1 pending, 2 querying,
+                                         3 complete, 4 gave up */
+    char     active_status[BACKEND_ACTIVE_TEXT_LEN]; /**< "" when off */
+    char     lmp_version[BACKEND_LMP_TEXT_LEN]; /**< "5.3 (0xc), subversion 0x283" */
+    uint8_t  lmp_features[3][8];    /**< LMP feature pages 0..2 */
+    int      lmp_pages_valid;       /**< bit p = lmp_features[p] read */
 } backend_entity_t;
+
+/** "<3-slot packets> <5-slot packets> ..." for LMP feature page @p page;
+ *  returns the number of named bits. */
+size_t backend_lmp_features_text(int page, const uint8_t bytes[8], char *out,
+                                 size_t cap);
+
+/** A local Bluetooth adapter (for the Active Info adapter selector). */
+typedef struct
+{
+    int  dev_id;      /**< N of hciN */
+    char name[16];    /**< "hci0" */
+    char addr[18];    /**< "AA:BB:CC:DD:EE:FF" */
+    int  up;
+} backend_hci_adapter_t;
+
+/** List local adapters (works unprivileged; 0 when none / not Linux). */
+size_t backend_list_hci_adapters(backend_hci_adapter_t *out, size_t max);
 
 /**
  * Device-list row as the shared list rules see it (mirrors the core's
@@ -193,6 +222,23 @@ void backend_set_debug(int on);
 /** Full-clock solving (piconet CLK27 + AFH map from the hop sequence) for
  *  the next run; on by default. */
 void backend_session_set_full_clock_solving(backend_session_t *session, int on);
+
+/** Active Info Collection for the next BR/EDR / hybrid run: once a
+ *  piconet central's UAP is known, ask it over adapter hci@p hci_dev for
+ *  its name (@p probe_names, no privileges) and/or its LMP version,
+ *  manufacturer and features (@p probe_extended; may show a polkit
+ *  prompt). Both off by default. */
+void backend_session_set_active_info(backend_session_t *session, int probe_names,
+                                     int probe_extended, int hci_dev);
+
+/** Status callback for the active-info adapter, invoked on the session
+ *  worker thread when a run opens it: @p ok 1 = all requested probes on,
+ *  2 = names only (extended info lacked privileges), 0 = unavailable (the
+ *  run goes on without it); @p message one line (the access mode, or the
+ *  reason). */
+typedef void (*backend_status_fn)(int ok, const char *message, void *user);
+void backend_session_set_status_cb(backend_session_t *session,
+                                   backend_status_fn fn, void *user);
 
 /** BR/EDR access-code bit errors accepted by the next run (0 = exact). */
 void backend_session_set_ac_errors(backend_session_t *session,

@@ -22,6 +22,22 @@ Rectangle {
     // Recover each piconet's full clock and AFH map from its hop sequence.
     // Default on, matching the CLI's --full-clock-solving default.
     property bool fullClockSolving: true
+    // Active Info Collection: once a piconet central's UAP is known, ask it
+    // over a local Bluetooth adapter for its name (no privileges needed)
+    // and/or its LMP version, manufacturer and features (needs privileges:
+    // polkit prompt). Both off by default, matching --probe-names and
+    // --probe-extended-info.
+    property bool probeNames: false
+    property bool probeExtended: false
+    readonly property bool anyProbe: probeNames || probeExtended
+    // Local adapters [{devId, name, addr, up, label}] (set by Main.qml from
+    // ReceiverController.hciAdapters()); hciDev is the selected devId.
+    property var hciAdapters: []
+    property int hciDev: hciAdapters.length > 0 ? hciAdapters[0].devId : 0
+    // Last outcome of opening the adapter (shown under the switch).
+    property string activeInfoMessage: ""
+    property bool activeInfoOk: true
+    signal refreshHciAdapters()
     // RX gains. HackRF: LNA 0,8,...,40 (default 24), VGA even 0-62
     // (default 18), AMP off by default. bladeRF: overall gain 0-60 dB
     // (default 30). Only the fields for the selected inputType are used.
@@ -140,6 +156,9 @@ Rectangle {
             enforceCrc: enforceCrc,
             acErrors: acErrors,
             fullClockSolving: fullClockSolving,
+            probeNames: probeNames && hciAdapters.length > 0,
+            probeExtended: probeExtended && hciAdapters.length > 0,
+            hciDev: hciDev,
             hackrfLna: hackrfLna,
             hackrfVga: hackrfVga,
             hackrfAmp: hackrfAmp,
@@ -518,6 +537,78 @@ Rectangle {
                         text: checked ? qsTr("On") : qsTr("Off")
 
                         onToggled: root.fullClockSolving = checked
+                    }
+
+                    Label {
+                        text: qsTr("Probe Device Names")
+                        color: "#cccccc"
+                    }
+
+                    Switch {
+                        id: probeNamesSwitch
+                        enabled: !root.running && root.sessionTypeIndex !== 1 &&
+                                 root.hciAdapters.length > 0
+                        checked: root.probeNames
+                        text: checked ? qsTr("On") : qsTr("Off")
+
+                        onToggled: {
+                            root.probeNames = checked
+                            if (checked)
+                                root.refreshHciAdapters()
+                        }
+                    }
+
+                    Label {
+                        text: qsTr("Probe Extended Info (needs admin)")
+                        color: "#cccccc"
+                    }
+
+                    Switch {
+                        id: probeExtendedSwitch
+                        enabled: !root.running && root.sessionTypeIndex !== 1 &&
+                                 root.hciAdapters.length > 0
+                        checked: root.probeExtended
+                        text: checked ? qsTr("On") : qsTr("Off")
+
+                        onToggled: {
+                            root.probeExtended = checked
+                            if (checked)
+                                root.refreshHciAdapters()
+                        }
+                    }
+
+                    LabeledComboBox {
+                        id: hciCombo
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        label: qsTr("Bluetooth Adapter")
+                        labelFill: "#252526"
+                        visible: root.hciAdapters.length > 0
+                        enabled: !root.running && root.anyProbe &&
+                                 root.sessionTypeIndex !== 1
+                        model: root.hciAdapters
+                        textRole: "label"
+                        valueRole: "devId"
+
+                        onActivated: function (index) {
+                            root.hciDev = root.hciAdapters[index].devId
+                        }
+                    }
+
+                    Label {
+                        visible: root.hciAdapters.length === 0
+                        text: qsTr("No Bluetooth adapter found")
+                        color: "#9d9d9d"
+                        font.pixelSize: 11
+                    }
+
+                    Label {
+                        Layout.fillWidth: true
+                        visible: root.anyProbe && root.activeInfoMessage !== ""
+                        text: root.activeInfoMessage
+                        color: root.activeInfoOk ? "#9d9d9d" : "#e0a040"
+                        font.pixelSize: 11
+                        wrapMode: Text.Wrap
                     }
 
                     // Takes the leftover height so the controls stay packed
