@@ -69,6 +69,12 @@ size_t hci_build_command(uint16_t opcode, const void *params, uint8_t plen,
     return n;
 }
 
+int hci_conn_is_leftover(const hci_conn_entry_t *c)
+{
+    /* BT_OPEN (2) and HCI_CONN_HANDLE_MAX (0x0EFF), as in the kernel. */
+    return c && c->state == 2u && c->out && c->handle > 0x0EFFu;
+}
+
 int hci_parse_event(const uint8_t *pkt, size_t len, hci_event_t *ev)
 {
     if (!pkt || !ev || len < 3u || pkt[0] != HCI_EVENT_PKT)
@@ -222,6 +228,7 @@ const char *hci_status_str(uint8_t status)
 #define ST_HCI_UP_FLAG      (1u << 0)
 #define ST_ACL_LINK         1u
 #define ST_BT_CONNECTED     1u      /* include/net/bluetooth/bluetooth.h */
+#define ST_BT_OPEN          2u
 #define ST_HCI_HANDLE_MAX   0x0EFFu /* larger: kernel placeholder (unset) */
 
 #define ST_HCIGETDEVLIST  _IOR('H', 210, int)
@@ -600,20 +607,33 @@ uint8_t hci_command_sync(int fd, uint16_t opcode, const void *params,
     return ev->status;
 }
 
-int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a)
+int hci_conn_lookup(int fd, const hci_bdaddr_t *a, hci_conn_entry_t *out)
 {
-    (void)dev_id;
+    if (fd < 0 || !a || !out)
+        return -1;
     struct st_hci_conn_info_req req;
     memset(&req, 0, sizeof(req));
     req.bdaddr = *a;
     req.type = ST_ACL_LINK;
     if (ioctl(fd, ST_HCIGETCONNINFO, &req) < 0)
         return -1;
+    out->handle = req.conn_info.handle;
+    out->state = req.conn_info.state;
+    out->out = req.conn_info.out;
+    return 0;
+}
+
+int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a)
+{
+    (void)dev_id;
+    hci_conn_entry_t c;
+    if (hci_conn_lookup(fd, a, &c) != 0)
+        return -1;
     /* The kernel also keeps objects for links that never came up (state
      * BT_OPEN/BT_CONNECT, placeholder handles above 0x0EFF): not usable. */
-    if (req.conn_info.state != ST_BT_CONNECTED || req.conn_info.handle > ST_HCI_HANDLE_MAX)
+    if (c.state != ST_BT_CONNECTED || c.handle > ST_HCI_HANDLE_MAX)
         return -1;
-    return req.conn_info.handle;
+    return c.handle;
 }
 
 int hci_probe_adapter(int fd)
@@ -680,6 +700,12 @@ uint8_t hci_command_sync(int fd, uint16_t opcode, const void *params,
 int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a)
 {
     (void)fd; (void)dev_id; (void)a;
+    return -1;
+}
+
+int hci_conn_lookup(int fd, const hci_bdaddr_t *a, hci_conn_entry_t *out)
+{
+    (void)fd; (void)a; (void)out;
     return -1;
 }
 

@@ -172,10 +172,30 @@ static void test_full_addr(void)
                                          info.full_addr.b[4] == 0x85);
 }
 
+/* Only objects a raw Create Connection leaked qualify for cleanup: never a
+ * real link (handle <= 0x0EFF) or a kernel-initiated pending connect. */
+static void test_leftover_rule(void)
+{
+    hci_conn_entry_t c = {.handle = 0x0F08u, .state = 2u, .out = 1u};
+    CHECK_TRUE("raw leftover", hci_conn_is_leftover(&c));
+    c.handle = 0x0002u;
+    CHECK_TRUE("real link kept", !hci_conn_is_leftover(&c));
+    c.handle = 0x0F08u;
+    c.state = 5u; /* BT_CONNECT: the kernel's own pending connect */
+    CHECK_TRUE("kernel pending connect kept", !hci_conn_is_leftover(&c));
+    c.state = 1u; /* BT_CONNECTED */
+    CHECK_TRUE("connected kept", !hci_conn_is_leftover(&c));
+    c.state = 2u;
+    c.out = 0u;
+    CHECK_TRUE("incoming kept", !hci_conn_is_leftover(&c));
+    CHECK_TRUE("NULL", !hci_conn_is_leftover(NULL));
+}
+
 int main(void)
 {
     test_role_change();
     test_full_addr();
+    test_leftover_rule();
     test_bdaddr();
     test_build_command();
     test_command_events();

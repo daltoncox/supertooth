@@ -232,10 +232,34 @@ static int do_connect(int fd, const hci_bdaddr_t *addr, const hci_query_opts_t *
     {
         *st = r == 0 ? HCI_STATUS_LOCAL_TIMEOUT : HCI_STATUS_LOCAL_IO;
         hci_command_sync(fd, HCI_OP_CREATE_CONN_CANCEL, addr->b, 6, 1000, NULL);
+        /* The page ends with a Connection Complete either way; it may
+         * still have succeeded (raced the cancel): then the link is ours
+         * to use and to disconnect. */
+        if (hci_wait_event(fd, 3000, match_spec, &w, ev) == 1 && ev->status == 0u)
+        {
+            *st = 0u;
+            return (int)ev->handle;
+        }
         return -1;
     }
     *st = ev->status;
     return ev->status == 0u ? (int)ev->handle : -1;
+}
+
+/* Free the kernel object our Create Connection left for @p addr, if any
+ * (see hci_conn_is_leftover()): a Disconnect on its placeholder handle is
+ * rejected by the controller, and the kernel's handler for that rejection
+ * deletes the object it finds by that handle. No real link can match. */
+static void release_leftover(int fd, const hci_bdaddr_t *addr, const hci_query_opts_t *o)
+{
+    hci_conn_entry_t c;
+    if (hci_conn_lookup(fd, addr, &c) != 0 || !hci_conn_is_leftover(&c))
+        return;
+    uint8_t dp[3];
+    put16(dp, c.handle);
+    dp[2] = DISCONNECT_REASON;
+    hci_event_t ev;
+    hci_command_sync(fd, HCI_OP_DISCONNECT, dp, 3, o->cmd_timeout_ms, &ev);
 }
 
 static void sleep_ms(int ms)
@@ -344,12 +368,13 @@ uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
 
     /* ACL first when needed: the name request then rides the existing link
      * (no second page). */
-    int handle = -1, created = 0;
+    int handle = -1, created = 0, paged = 0;
     if ((want & HCI_INFO_PRIVILEGED_STEPS) != 0u)
     {
         handle = hci_find_acl_handle(fd, dev_id, addr);
         if (handle < 0 && allow_acl && !cancelled(opts))
         {
+            paged = 1;
             handle = do_connect(fd, addr, opts, &ev, &st);
             if (handle >= 0)
             {
@@ -444,6 +469,10 @@ uint32_t hci_query_info(int fd, int dev_id, const hci_bdaddr_t *addr,
     {
         note_failure(info, HCI_INFO_FEATURES, 0x0Cu); /* not permitted here */
     }
+
+    /* Done with any link we paged for: leave no kernel object behind. */
+    if (paged)
+        release_leftover(fd, addr, opts);
 
     return (info->done & ~before) | extra;
 }

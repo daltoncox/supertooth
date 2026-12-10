@@ -175,6 +175,26 @@ uint8_t hci_command_sync(int fd, uint16_t opcode, const void *params,
  *  for links that never came up are ignored). */
 int hci_find_acl_handle(int fd, int dev_id, const hci_bdaddr_t *a);
 
+/** The kernel's ACL connection object for @p a (HCIGETCONNINFO). */
+typedef struct {
+    uint16_t handle;  /**< > 0x0EFF: placeholder, link never came up */
+    uint16_t state;   /**< kernel BT_* state */
+    uint8_t out;      /**< we initiated it */
+} hci_conn_entry_t;
+
+/** 0 and @p out filled when the kernel has an ACL object for @p a, else -1. */
+int hci_conn_lookup(int fd, const hci_bdaddr_t *a, hci_conn_entry_t *out);
+
+/**
+ * Whether @p c is an object a raw-socket Create Connection left behind:
+ * the kernel creates it in state BT_OPEN with a placeholder handle and,
+ * when the page fails, never frees it (it only cleans up objects in
+ * BT_CONNECT, which its own connects use). Real links have handles
+ * <= 0x0EFF and the kernel's own pending connects are BT_CONNECT, so
+ * neither ever matches.
+ */
+int hci_conn_is_leftover(const hci_conn_entry_t *c);
+
 /** Probe that the adapter answers commands (Read BD_ADDR, allowed for any
  *  user, so this does not prove CAP_NET_RAW). 0 = answers,
  *  otherwise an errno-style code (EPERM, ETIMEDOUT, ENETDOWN...). */
