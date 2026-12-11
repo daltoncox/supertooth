@@ -20,6 +20,7 @@
 #include "bredr_bitstream_decoder.h"
 #include "bredr_codec.h"
 #include "bredr_display.h"
+#include "bredr_fhs.h"
 #include "bt_assigned_numbers.h"
 #include "bt_bits.h"
 #include "bt_lmp.h"
@@ -335,10 +336,11 @@ static void set_src_dst(backend_row_t *row, const ble_adv_pdu_t *adv)
 
 static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...)
 {
-    if (row->detail_count >= BACKEND_DETAIL_MAX)
+    if (row->detail_count + row->detail_reserve >= BACKEND_DETAIL_MAX)
         return;
     unsigned int i = row->detail_count++;
     snprintf(row->detail_keys[i], BACKEND_DETAIL_KEY_LEN, "%s", key);
+    snprintf(row->detail_sects[i], BACKEND_DETAIL_SECT_LEN, "%s", row->detail_cur_sect);
 
     va_list ap;
     va_start(ap, fmt);
@@ -346,14 +348,58 @@ static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...
     va_end(ap);
 }
 
-/* Detail rows for one AD structure: the raw TLV, then decoded fields. */
-static void add_ad_details(backend_row_t *row, const ble_ad_struct_t *ad)
+/* Start a Frame Info section: following add_detail() rows belong to it.
+ * Every frame uses the same order: Capture, Access Code, Header,
+ * Addresses, Payload, AD #n, FHS, Integrity, Piconet State. */
+static void detail_section(backend_row_t *row, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(row->detail_cur_sect, sizeof(row->detail_cur_sect), fmt, ap);
+    va_end(ap);
+}
+
+/* Capture section, identical for every frame (row->no/time already set).
+ * LE channel_index is the LE channel number; BR/EDR's is the RF channel. */
+static void add_capture_details(backend_row_t *row, const rx_metadata_t *m,
+                                receiver_phy_t phy, bool is_le)
+{
+    detail_section(row, "Capture");
+    add_detail(row, "Frame", "%lu", row->no);
+    add_detail(row, "Time", "%s", row->time);
+    add_detail(row, "Channel", "%u", m->channel_index);
+    unsigned int mhz = 0u;
+    if (is_le)
+    {
+        unsigned int rf = ble_rf_for_channel_number(m->channel_index);
+        if (rf < BLE_RF_CHANNEL_COUNT)
+            mhz = ble_rf_channel_freq_hz(rf) / 1000000u;
+    }
+    else if (m->channel_index < 79u)
+    {
+        mhz = 2402u + m->channel_index;
+    }
+    if (mhz)
+        add_detail(row, "Frequency", "%u MHz", mhz);
+    else
+        add_detail(row, "Frequency", "--");
+    add_detail(row, "PHY", "%s", receiver_phy_name(phy));
+    add_detail(row, "RSSI", "%.1f dBr", m->rssi_dbr);
+}
+
+static const char *ble_addr_kind_text(ble_addr_kind_t k)
+{
+    return k == BLE_ADDR_RANDOM ? "random" : "public";
+}
+
+/* One "AD #n · <type>" section: the raw TLV, then decoded fields. */
+static void add_ad_details(backend_row_t *row, unsigned int n, const ble_ad_struct_t *ad)
 {
     const uint8_t *d = ad->data;
     char hex[BACKEND_DETAIL_VAL_LEN];
     fmt_hex(hex, sizeof(hex), d, ad->len);
-    add_detail(row, "AD Structure", "type=0x%02X (%s) len=%u data=%s",
-               ad->type, bt_assigned_ad_type_name(ad->type), ad->len + 1u, hex);
+    detail_section(row, "AD #%u · %s", n, bt_assigned_ad_type_name(ad->type));
+    add_detail(row, "Raw", "type=0x%02X len=%u data=%s", ad->type, ad->len + 1u, hex);
 
     /* Service UUID lists: resolve each UUID to its assigned name. */
     unsigned int width = ble_ad_uuid_list_width(ad->type);
@@ -453,78 +499,96 @@ static void build_detail(backend_row_t *row, const ble_packet_t *pkt,
     const uint8_t t = (uint8_t)(adv->pdu_type & BLE_ADV_HDR_TYPE_MASK);
     char buf[64];
 
+    add_capture_details(row, meta, frame->phy, true);
+
+    detail_section(row, "Access Code");
+    add_detail(row, "Access Address", "0x%08" PRIX32 " (advertising)",
+               frame->access_address);
+
+    detail_section(row, "Header");
     add_detail(row, "PDU Type", "%s (%s)",
                ble_pdu_type_name(adv->pdu_type), ble_pdu_type_desc(adv->pdu_type));
-    snprintf(buf, sizeof(buf), "%u", meta->channel_index);
-    add_detail(row, "Channel", "%s", buf);
-    snprintf(buf, sizeof(buf), "0x%08" PRIX32, frame->access_address);
-    add_detail(row, "Access Address", "%s", buf);
+    add_detail(row, "TxAdd", "%u (%s)", (unsigned int)adv->tx_addr_kind,
+               ble_addr_kind_text(adv->tx_addr_kind));
+    add_detail(row, "RxAdd", "%u (%s)", (unsigned int)adv->rx_addr_kind,
+               ble_addr_kind_text(adv->rx_addr_kind));
+    add_detail(row, "Length", "%u", (unsigned int)adv->payload_len);
 
-    /* Addresses by PDU type. */
+    /* Addresses by PDU type; only the ones that PDU carries. */
+    detail_section(row, "Addresses");
+    const char *len_key = "AdvData Length";
+    int data_len = -1;
     switch (t)
     {
     case BLE_PDU_ADV_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_ind.adv_data_len);
+        data_len = adv->payload.adv_ind.adv_data_len;
         break;
     case BLE_PDU_ADV_DIRECT_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_direct_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_direct_ind.target_addr);
         add_detail(row, "TargetA", "%s", buf);
-        add_detail(row, "AdvData Length", "0");
+        data_len = 0;
         break;
     case BLE_PDU_ADV_NONCONN_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_nonconn_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_nonconn_ind.adv_data_len);
+        data_len = adv->payload.adv_nonconn_ind.adv_data_len;
         break;
     case BLE_PDU_SCAN_REQ:
-        fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.scanner_addr);
-        add_detail(row, "ScanA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "AdvData Length", "0");
+        fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.scanner_addr);
+        add_detail(row, "ScanA", "%s", buf);
+        data_len = 0;
         break;
     case BLE_PDU_SCAN_RSP:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_rsp.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "ScanA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.scan_rsp.adv_data_len);
+        data_len = adv->payload.scan_rsp.adv_data_len;
         break;
     case BLE_PDU_CONNECT_IND:
-        fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.init_addr);
-        add_detail(row, "InitA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "LLData Length", "%u", adv->payload.connect_ind.ll_data_len);
+        fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.init_addr);
+        add_detail(row, "InitA", "%s", buf);
+        len_key = "LLData Length";
+        data_len = adv->payload.connect_ind.ll_data_len;
         break;
     case BLE_PDU_ADV_SCAN_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_scan_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_scan_ind.adv_data_len);
+        data_len = adv->payload.adv_scan_ind.adv_data_len;
         break;
     default:
-        add_detail(row, "Payload", "(reserved/unknown)");
+        add_detail(row, "AdvA", "--");
         break;
     }
 
-    add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
-               ble_verify_crc(pkt) ? "PASS" : "FAIL");
-    add_detail(row, "RSSI", "%.1f dBr", meta->rssi_dbr);
+    detail_section(row, "Payload");
+    if (data_len >= 0)
+        add_detail(row, len_key, "%d", data_len);
+    else
+        add_detail(row, "Payload", "(reserved/unknown PDU type)");
 
-    /* AdvData TLV breakdown. */
+    /* AdvData TLV breakdown, one section per AD structure; one slot is
+     * held back so the Integrity section always fits. */
     unsigned int ad_len = 0u;
     const uint8_t *ad_data = ble_adv_data_bytes(adv, &ad_len);
     unsigned int pos = 0u;
+    unsigned int n = 0u;
     ble_ad_struct_t ad;
-    while (row->detail_count < BACKEND_DETAIL_MAX &&
+    row->detail_reserve = 1u;
+    while (row->detail_count + row->detail_reserve < BACKEND_DETAIL_MAX &&
            ble_ad_next(ad_data, ad_len, &pos, &ad))
-        add_ad_details(row, &ad);
+        add_ad_details(row, ++n, &ad);
+    row->detail_reserve = 0u;
+
+    detail_section(row, "Integrity");
+    add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
+               ble_verify_crc(pkt) ? "PASS" : "FAIL");
 }
 
 static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
@@ -532,11 +596,14 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
 {
     const ble_data_pdu_t *data = &pkt->pdu.data;
 
-    add_detail(row, "Channel", "%u", meta->channel_index);
+    add_capture_details(row, meta, pkt->phy, true);
+
+    detail_section(row, "Access Code");
     add_detail(row, "Access Address", "0x%08" PRIX32, pkt->access_address);
-    add_detail(row, "PHY", "%s", receiver_phy_name(pkt->phy));
-    add_detail(row, "CRCInit", "0x%06" PRIX32, pkt->crc_init);
-    add_detail(row, "LLID", "%u [%s]", (unsigned int)data->llid,
+    add_detail(row, "CRC Init", "0x%06" PRIX32, pkt->crc_init);
+
+    detail_section(row, "Header");
+    add_detail(row, "LLID", "%u (%s)", (unsigned int)data->llid,
                ble_llid_name(data->llid));
     add_detail(row, "NESN", "%u", (unsigned int)data->nesn);
     add_detail(row, "SN", "%u", (unsigned int)data->sn);
@@ -544,6 +611,7 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
     add_detail(row, "Length", "%u", (unsigned int)data->payload_len);
 
     /* Payload hex, capped so it stays inside the detail value buffer. */
+    detail_section(row, "Payload");
     if (data->payload_len == 0u)
     {
         add_detail(row, "Payload", "(empty)");
@@ -561,9 +629,9 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
             add_detail(row, "Payload", "%s", hex);
     }
 
+    detail_section(row, "Integrity");
     add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
                ble_verify_crc(pkt) ? "PASS" : "FAIL");
-    add_detail(row, "RSSI", "%.1f dBr", meta->rssi_dbr);
 }
 
 static void build_raw(backend_row_t *row, const ble_frame_t *frame)
@@ -611,9 +679,10 @@ static void ble_packet_trampoline(const ble_event_t *event, void *user)
         snprintf(row.type, sizeof(row.type), "DECODE_FAIL");
         snprintf(row.info, sizeof(row.info), "CRC %s", "FAIL");
         build_raw(&row, &event->frame);
-        add_detail(&row, "Channel", "%u", m->channel_index);
+        add_capture_details(&row, m, event->frame.phy, true);
+        detail_section(&row, "Access Code");
         add_detail(&row, "Access Address", "0x%08" PRIX32, event->frame.access_address);
-        add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
+        detail_section(&row, "Integrity");
         add_detail(&row, "Decode", "FAILED");
         bs->on_row(&row, bs->user);
         return;
@@ -753,17 +822,133 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
 
     bredr_build_raw(&row, frame);
 
-    /* Detail key/value pairs for the Frame Info pane. */
-    add_detail(&row, "Channel", "%u", m->channel_index);
-    add_detail(&row, "LAP", "0x%06" PRIX32, lap);
+    /* FHS payload (inquiry/page responses, role switches): CRC- and
+     * parity-gated, so a mis-decode never yields an address. Inquiry
+     * responses are seeded with the DCI (UAP 0x00) at an unknown clock. */
+    bredr_fhs_t fhs;
+    bool have_fhs = false;
+    if (frame->has_header && frame->air_payload_bits >= 240u)
+    {
+        if (decoded && pkt.header.type == BREDR_PT_FHS && connection->uap_valid)
+            have_fhs = bredr_fhs_extract(frame, connection->uap,
+                                         connection->clk_known
+                                             ? (int)connection->central_clk_1_6 : -1,
+                                         &fhs) == 0;
+        else if (bredr_lap_is_inquiry(lap))
+            have_fhs = bredr_fhs_extract(frame, 0x00u, -1, &fhs) == 0;
+    }
+    if (have_fhs)
+        snprintf(row.type, sizeof(row.type), "FHS");
+
+    /* Frame Info sections (same order as LE; see detail_section()). */
+    add_capture_details(&row, m, frame->phy, false);
+
+    detail_section(&row, "Access Code");
+    add_detail(&row, "LAP", "0x%06" PRIX32 "%s", lap,
+               bredr_lap_is_inquiry(lap) ? " (inquiry)" : "");
+    if (connection && connection->uap_valid)
+        add_detail(&row, "UAP", "0x%02X", connection->uap);
+    else
+        add_detail(&row, "UAP", "??");
     add_detail(&row, "AC Errors", "%u", frame->ac_errors);
+
+    detail_section(&row, "Header");
+    if (frame->has_header)
+    {
+        add_detail(&row, "Header (FEC)", "0x%014" PRIX64,
+                   frame->header_raw & BREDR_HEADER_FEC_MASK);
+        if (decoded)
+        {
+            add_detail(&row, "Type", "%u (%s)", pkt.header.type,
+                       bredr_packet_type_name(pkt.header.type));
+            add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
+            add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
+            add_detail(&row, "ARQN", "%u", pkt.header.arqn & 1u);
+            add_detail(&row, "SEQN", "%u", pkt.header.seqn & 1u);
+        }
+        else
+        {
+            add_detail(&row, "Type", have_fhs ? "2 (FHS)" : "--");
+            add_detail(&row, "LT_ADDR", "--");
+            add_detail(&row, "FLOW", "--");
+            add_detail(&row, "ARQN", "--");
+            add_detail(&row, "SEQN", "--");
+        }
+    }
+    else
+    {
+        add_detail(&row, "Header", "none (shortened access code)");
+    }
+
+    unsigned int pl_bytes = bredr_frame_air_payload_bytes(frame);
+    if (frame->has_header || pl_bytes > 0u)
+    {
+        detail_section(&row, "Payload");
+        if (decoded)
+            add_detail(&row, "Payload Family", "%s", bredr_payload_family_name(pkt.family));
+        else
+            add_detail(&row, "Payload Family", have_fhs ? "FHS" : "--");
+        /* Everything captured after the header, not the packet's payload
+         * length (that needs decoding; NULL/POLL carry none at all). */
+        add_detail(&row, "Captured Bytes", "%u (on air, after header)", pl_bytes);
+        if (pl_bytes > 0u)
+        {
+            char hex[BACKEND_DETAIL_VAL_LEN];
+            fmt_hex(hex, sizeof(hex), frame->air_payload, pl_bytes < 16u ? pl_bytes : 16u);
+            add_detail(&row, "Payload Preview", "%s%s", hex, pl_bytes > 16u ? " ..." : "");
+        }
+        else
+        {
+            add_detail(&row, "Payload Preview", "--");
+        }
+        if (frame->has_header && !decoded && !have_fhs)
+        {
+            if (pkt.limit != BREDR_DECODE_LIMIT_NONE &&
+                pkt.limit != BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH)
+                add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
+            else
+                add_detail(&row, "Decode", "raw packet only");
+        }
+    }
+
+    if (have_fhs)
+    {
+        detail_section(&row, "FHS");
+        add_detail(&row, "BD_ADDR", "%02X:%02X:%02X:%02X:%02X:%02X",
+                   (unsigned)(fhs.nap >> 8), (unsigned)(fhs.nap & 0xFFu), fhs.uap,
+                   (unsigned)((fhs.lap >> 16) & 0xFFu), (unsigned)((fhs.lap >> 8) & 0xFFu),
+                   (unsigned)(fhs.lap & 0xFFu));
+        uint64_t a = ((uint64_t)fhs.nap << 32) | ((uint64_t)fhs.uap << 24) |
+                     (fhs.lap & 0xFFFFFFu);
+        const char *vendor = bt_oui_lookup(a);
+        add_detail(&row, "OUI", "%s",
+                   vendor ? vendor : bt_oui_available() ? "Unregistered" : "No OUI database");
+        char cod_str[BACKEND_COD_TEXT_LEN];
+        bt_cod_format(fhs.cod, cod_str, sizeof(cod_str));
+        add_detail(&row, "Class of Device", "%s (0x%06" PRIX32 ")", cod_str, fhs.cod);
+        add_detail(&row, "LT_ADDR", "%u", fhs.lt_addr & 0x07u);
+        add_detail(&row, "CLK27-2", "0x%07" PRIX32, fhs.clk27_2);
+    }
+
+    detail_section(&row, "Integrity");
+    if (decoded)
+        add_detail(&row, "HEC", "0x%02X (%s)", pkt.header.hec,
+                   pkt.header.hec_ok ? "PASS" : "FAIL");
+    else if (have_fhs)
+        add_detail(&row, "HEC", "PASS (FHS CRC and parity verified)");
+    else
+        add_detail(&row, "HEC", "--");
+
     if (connection)
     {
-        if (connection->uap_valid)
-            add_detail(&row, "UAP", "0x%02X", connection->uap);
+        detail_section(&row, "Piconet State");
+        if (connection->tracking_state < 0)
+            add_detail(&row, "Tracking", "never locked");
+        else if (connection->tracking_state == 0)
+            add_detail(&row, "Tracking", "lock lost, reacquiring");
         else
-            add_detail(&row, "UAP", "??");
-        add_detail(&row, "Tracking", "%d", connection->tracking_state);
+            add_detail(&row, "Tracking", "locked, confidence %d/%d",
+                       connection->tracking_state, BREDR_TRACKING_MAX);
         if (connection->clk_known)
             add_detail(&row, "CLK1-6", "%u", connection->central_clk_1_6);
         else
@@ -774,48 +959,9 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
         if (connection->clk27_valid)
             add_detail(&row, "AFH Channels", "%d used, %d unused",
                        connection->afh_used, connection->afh_unused);
-        add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
-    }
-    add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
-    if (frame->has_header)
-    {
-        add_detail(&row, "Header (FEC)", "0x%014" PRIX64,
-                   frame->header_raw & BREDR_HEADER_FEC_MASK);
-        if (decoded)
-        {
-            add_detail(&row, "HEC", "0x%02X (%s)", pkt.header.hec,
-                       pkt.header.hec_ok ? "PASS" : "FAIL");
-            add_detail(&row, "TYPE", "%u (%s)", pkt.header.type,
-                       bredr_packet_type_name(pkt.header.type));
-            add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
-            add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
-            add_detail(&row, "ARQN", "%u", pkt.header.arqn & 1u);
-            add_detail(&row, "SEQN", "%u", pkt.header.seqn & 1u);
-            add_detail(&row, "Payload Family", "%s",
-                       bredr_payload_family_name(pkt.family));
-        }
-        else if (pkt.limit != BREDR_DECODE_LIMIT_NONE &&
-                 pkt.limit != BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH)
-        {
-            add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
-        }
         else
-        {
-            add_detail(&row, "Decode", "raw packet only");
-        }
-    }
-    else
-    {
-        add_detail(&row, "Header", "(none - shortened access code)");
-    }
-
-    /* Payload preview (first bytes). */
-    unsigned int pl_bytes = bredr_frame_air_payload_bytes(frame);
-    if (pl_bytes > 0u)
-    {
-        char hex[BACKEND_DETAIL_VAL_LEN];
-        fmt_hex(hex, sizeof(hex), frame->air_payload, pl_bytes < 16u ? pl_bytes : 16u);
-        add_detail(&row, "Payload Preview", "%s", hex);
+            add_detail(&row, "AFH Channels", "--");
+        add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
     }
 
     bs->on_row(&row, bs->user);

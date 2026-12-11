@@ -1,6 +1,7 @@
 #include "device_list_model.h"
 
 #include <QDateTime>
+#include <QStringList>
 #include <QVariant>
 #include <QVariantMap>
 
@@ -319,6 +320,64 @@ void DeviceListModel::clear()
     emit countChanged();
 }
 
+namespace
+{
+
+/* Split a ", "-joined display list into items, ignoring separators nested
+ * inside (), [] or <> (e.g. "3 custom 128-bit [uuid, ...]"). */
+QStringList splitDisplayList(const QString &s)
+{
+    QStringList out;
+    int depth = 0;
+    int start = 0;
+    for (int i = 0; i < s.size(); i++)
+    {
+        const QChar c = s.at(i);
+        if (c == u'(' || c == u'[' || c == u'<')
+            depth++;
+        else if ((c == u')' || c == u']' || c == u'>') && depth > 0)
+            depth--;
+        else if (depth == 0 && c == u',' && i + 1 < s.size() && s.at(i + 1) == u' ')
+        {
+            const QString item = s.mid(start, i - start).trimmed();
+            if (!item.isEmpty())
+                out.append(item);
+            start = i + 2;
+            i++;
+        }
+    }
+    const QString tail = s.mid(start).trimmed();
+    if (!tail.isEmpty())
+        out.append(tail);
+    return out;
+}
+
+/* bt_lmp_features_format() output: "<name> <name> ...". */
+QStringList splitFeatureNames(const QString &s)
+{
+    QStringList out;
+    int pos = 0;
+    while (true)
+    {
+        const int open = s.indexOf(u'<', pos);
+        if (open < 0)
+            break;
+        const int close = s.indexOf(u'>', open + 1);
+        if (close < 0)
+            break;
+        out.append(s.mid(open + 1, close - open - 1));
+        pos = close + 1;
+    }
+    return out;
+}
+
+} // namespace
+
+/* Each detail item: {section, field, value, kind, sub, list}.
+ *   kind "text"  - value shown as wrapped text
+ *   kind "chips" - list shown as wrapping tags (after sub, when set);
+ *                  value stays the plain joined text used for copying
+ *   kind "afh"   - value is the 79-char '#'/'.'/'?' AFH map, drawn as a grid */
 QVariantList DeviceListModel::detailFor(int index) const
 {
     if (index < 0 || index >= m_rows.size())
@@ -326,15 +385,35 @@ QVariantList DeviceListModel::detailFor(int index) const
 
     const Row &r = m_rows.at(index);
     QVariantList out;
+    QString section;
 
-    auto add = [&out](const QString &field, const QVariant &value)
+    auto addItem = [&out, &section](const QString &field, const QVariant &value,
+                                    const QString &kind, const QString &sub,
+                                    const QStringList &list)
     {
         QVariantMap m;
+        m.insert(QStringLiteral("section"), section);
         m.insert(QStringLiteral("field"), field);
-        m.insert(QStringLiteral("value"), value);
+        m.insert(QStringLiteral("value"), value.toString());
+        m.insert(QStringLiteral("kind"), kind);
+        m.insert(QStringLiteral("sub"), sub);
+        m.insert(QStringLiteral("list"), list);
         out.append(m);
     };
+    auto add = [&addItem](const QString &field, const QVariant &value)
+    {
+        addItem(field, value, QStringLiteral("text"), QString(), {});
+    };
+    auto addList = [&addItem, &add](const QString &field, const QString &joined)
+    {
+        const QStringList items = splitDisplayList(joined);
+        if (items.size() <= 1)
+            add(field, joined);
+        else
+            addItem(field, joined, QStringLiteral("chips"), QString(), items);
+    };
 
+    section = QStringLiteral("Identity");
     add(QStringLiteral("Protocol"), r.proto);
     if (isPiconetMember(r))
     {
@@ -343,35 +422,35 @@ QVariantList DeviceListModel::detailFor(int index) const
         add(QStringLiteral("Piconet"), r.addr);
         if (!r.bdaddr.isEmpty())
             add(QStringLiteral("Address"), r.bdaddr);
-        if (!r.oui.isEmpty())
-            add(QStringLiteral("OUI"), r.oui);
     }
     else
     {
         add(QStringLiteral("Address"), r.addr);
-        if (!r.oui.isEmpty())
-            add(QStringLiteral("OUI"), r.oui);
     }
+    if (!r.oui.isEmpty())
+        add(QStringLiteral("OUI"), r.oui);
     add(QStringLiteral("Device"), r.device);
-    if (r.discoverable)
-        add(QStringLiteral("Discoverable"),
-            QStringLiteral("yes (answered an inquiry from the local adapter)"));
     if (!r.displayName.isEmpty())
         add(QStringLiteral("Device Name"), r.displayName);
     if (!r.manufacturer.isEmpty())
         add(QStringLiteral("Manufacturer"), r.manufacturer);
+    if (r.discoverable)
+        add(QStringLiteral("Discoverable"),
+            QStringLiteral("yes (answered an inquiry from the local adapter)"));
+
+    section = QStringLiteral("Classification");
     if (!r.services.isEmpty())
-        add(QStringLiteral("Services"), r.services);
+        addList(QStringLiteral("Services"), r.services);
     if (!r.appearance.isEmpty())
         add(QStringLiteral("Appearance"), r.appearance);
     if (!r.flags.isEmpty())
-        add(QStringLiteral("Flags"), r.flags);
+        addList(QStringLiteral("Flags"), r.flags);
     if (!r.codMajor.isEmpty())
     {
         add(QStringLiteral("Major Class"), r.codMajor);
         add(QStringLiteral("Minor Class"), r.codMinor);
         if (!r.codServices.isEmpty())
-            add(QStringLiteral("Service Classes"), r.codServices);
+            addList(QStringLiteral("Service Classes"), r.codServices);
     }
     else if (!r.deviceClass.isEmpty())
     {
@@ -380,6 +459,8 @@ QVariantList DeviceListModel::detailFor(int index) const
     if (r.txPowerValid)
         add(QStringLiteral("Tx Power"),
             QString::number(r.txPower) + QStringLiteral(" dBm"));
+
+    section = QStringLiteral("Activity");
     const bool inquiryRow = r.node.kind == BACKEND_KIND_BREDR_DISCOVERED;
     add(inquiryRow ? QStringLiteral("RSSI (adapter)") : QStringLiteral("RSSI (1s avg)"),
         r.rssiValid ? QString::number(r.rssiDb, 'f', 1) + QStringLiteral(" dBm")
@@ -400,23 +481,30 @@ QVariantList DeviceListModel::detailFor(int index) const
     /* Probe results (Central and discoverable rows). */
     if (!r.activeStatus.isEmpty())
     {
-        add(QStringLiteral("Active info"), r.activeStatus);
+        section = QStringLiteral("Active Info");
+        add(QStringLiteral("Status"), r.activeStatus);
         if (!r.lmpVersion.isEmpty())
             add(QStringLiteral("LMP Version"), r.lmpVersion);
         for (const QVariant &v : r.lmpFeatures)
         {
             const QVariantMap page = v.toMap();
             const int p = page.value(QStringLiteral("page")).toInt();
-            add(QStringLiteral("Features p%1").arg(p),
-                page.value(QStringLiteral("hex")).toString());
-            const QString names = page.value(QStringLiteral("names")).toString();
-            if (!names.isEmpty())
-                add(QStringLiteral("  (decoded p%1)").arg(p), names);
+            const QString hex = page.value(QStringLiteral("hex")).toString();
+            const QStringList names =
+                splitFeatureNames(page.value(QStringLiteral("names")).toString());
+            const QString field = QStringLiteral("Features p%1").arg(p);
+            if (names.isEmpty())
+                add(field, hex);
+            else
+                addItem(field, hex + QStringLiteral(" (") + names.join(QStringLiteral(", "))
+                                   + QStringLiteral(")"),
+                        QStringLiteral("chips"), hex, names);
         }
     }
 
     if (isPiconetConnection(r))
     {
+        section = QStringLiteral("Link");
         add(QStringLiteral("Piconet CLK"),
             r.bredrClock.isEmpty() ? QStringLiteral("--") : r.bredrClock);
         if (r.bredrUapFromHop)
@@ -427,18 +515,19 @@ QVariantList DeviceListModel::detailFor(int index) const
                 QStringLiteral("%1 used, %2 unused, %3 unknown")
                     .arg(r.afhUsed).arg(r.afhUnused)
                     .arg(79 - r.afhUsed - r.afhUnused));
-            /* Rows of 20 channels so the map fits the detail pane. */
-            for (int ch = 0; ch < r.afhMap.size(); ch += 20)
-                add(QStringLiteral("AFH ch %1-%2").arg(ch).arg(qMin(ch + 19, 78)),
-                    r.afhMap.mid(ch, 20));
+            if (!r.afhMap.isEmpty())
+                addItem(QStringLiteral("AFH map"), r.afhMap, QStringLiteral("afh"),
+                        QString(), {});
         }
     }
 
     if (r.proto == QStringLiteral("LE") && r.device == QStringLiteral("connection"))
     {
+        section = QStringLiteral("Link");
         if (r.crcInitConfirmed)
             add(QStringLiteral("CRC Init"),
-                QStringLiteral("0x%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper());
+                QStringLiteral("0x")
+                    + QStringLiteral("%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper());
         else
             add(QStringLiteral("CRC Init candidates"),
                 QVariant::fromValue(r.crcInitCandidates));

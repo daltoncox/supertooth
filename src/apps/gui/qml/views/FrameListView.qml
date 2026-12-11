@@ -21,18 +21,13 @@ Item {
     function colX(i) { return headerRow.colX(i) }
 
     function loadDetail(no) {
-        if (!frameModel || no < 0) {
-            frameInfoView.model = []
-            hexView.model = []
-            return
-        }
-        var idx = frameModel.indexForNo(no)
+        var idx = (frameModel && no >= 0) ? frameModel.indexForNo(no) : -1
         if (idx < 0) {
-            frameInfoView.model = []
+            frameInfoPanel.clear()
             hexView.model = []
             return
         }
-        frameInfoView.model = frameModel.detailFor(idx)
+        frameInfoPanel.setItems(frameModel.detailFor(idx), false)
         hexView.model = frameModel.hexFor(idx)
     }
 
@@ -336,78 +331,12 @@ Item {
                 color: SplitHandle.pressed ? "#444" : (SplitHandle.hovered ? "#333" : "#222")
             }
 
-            Rectangle {
-                id: frameInfoPane
-                color: "#1e1e1e"
+            PropertyPanel {
+                id: frameInfoPanel
+                title: "Frame Info"
+                emptyText: "Select a frame to view its fields"
                 SplitView.preferredWidth: parent.width * 0.4
                 SplitView.minimumWidth: 120
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    spacing: 0
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 24
-                        color: "#2d2d2d"
-                        Label {
-                            anchors.fill: parent
-                            text: "Frame Info"
-                            color: "#cccccc"
-                            verticalAlignment: Text.AlignVCenter
-                            leftPadding: 8
-                            font.bold: true
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 1
-                        color: "#000000"
-                    }
-
-                    ListView {
-                        id: frameInfoView
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        model: []
-
-                        delegate: Rectangle {
-                            width: frameInfoView.width
-                            height: 22
-                            color: "transparent"
-
-                            RowLayout {
-                                anchors.fill: parent
-                                spacing: 8
-
-                                TextEdit {
-                                    text: modelData.field + ":"
-                                    color: "#9cdcfe"
-                                    readOnly: true
-                                    selectByMouse: true
-                                    Layout.preferredWidth: 140
-                                    horizontalAlignment: TextEdit.AlignRight
-                                    verticalAlignment: TextEdit.AlignVCenter
-                                    rightPadding: 8
-                                    wrapMode: TextEdit.NoWrap
-                                }
-                                TextEdit {
-                                    text: modelData.value
-                                    color: "#cccccc"
-                                    readOnly: true
-                                    selectByMouse: true
-                                    Layout.fillWidth: true
-                                    horizontalAlignment: TextEdit.AlignLeft
-                                    verticalAlignment: TextEdit.AlignVCenter
-                                    wrapMode: TextEdit.NoWrap
-                                    clip: true
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             Rectangle {

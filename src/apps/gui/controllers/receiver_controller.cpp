@@ -358,6 +358,8 @@ void ReceiverController::handleRow(const backend_row_t *row)
                     QString::fromUtf8(row->detail_keys[i]));
         pair.insert(QStringLiteral("value"),
                     QString::fromUtf8(row->detail_vals[i]));
+        pair.insert(QStringLiteral("section"),
+                    QString::fromUtf8(row->detail_sects[i]));
         detail.append(pair);
     }
     map.insert(QStringLiteral("detail"), detail);

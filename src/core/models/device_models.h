@@ -70,8 +70,8 @@ typedef enum {
 #define DEVICE_NAME_MAX     64u
 /** BLE advertiser address-type buffer (PUBLIC/STATIC/RESOLVABLE/...). */
 #define DEVICE_ADDRTYPE_MAX 16u
-/** BLE manufacturer (Company ID -> name) buffer. */
-#define DEVICE_MANUF_MAX    32u
+/** Manufacturer (Company ID -> name) buffer; SIG names run to ~74 chars. */
+#define DEVICE_MANUF_MAX    80u
 /** BLE advertised services buffer ("Heart Rate (0x180D), ..."). */
 #define DEVICE_SERVICES_MAX 160u
 /** BLE appearance buffer ("Watch: Smartwatch (0x00C2)"). */

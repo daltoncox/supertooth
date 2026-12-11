@@ -28,6 +28,8 @@ qt_add_executable(appSupertooth
     main.cpp
     controllers/receiver_controller.h
     controllers/receiver_controller.cpp
+    controllers/clipboard.h
+    controllers/clipboard.cpp
     models/frame_list_model.h
     models/frame_list_model.cpp
     models/device_list_model.h
@@ -59,6 +61,8 @@ qt_add_qml_module(appSupertooth
         qml/components/LabeledComboBox.qml
         qml/components/ChannelSpectrum.qml
         qml/components/ResizableHeader.qml
+        qml/components/PropertyPanel.qml
+        qml/components/CompactMenu.qml
         qml/views/FrameListView.qml
         qml/views/DeviceListView.qml
         qml/views/ConfigView.qml

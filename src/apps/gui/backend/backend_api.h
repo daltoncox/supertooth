@@ -42,7 +42,9 @@ extern "C" {
 #define BACKEND_TIME_TEXT_LEN   32
 #define BACKEND_PROTO_TEXT_LEN  8
 #define BACKEND_NAME_TEXT_LEN   72
-#define BACKEND_MANUF_TEXT_LEN  40
+#define BACKEND_MANUF_TEXT_LEN  96
+/* IEEE registry names run to ~110 chars, plus " (XX:XX:XX)". */
+#define BACKEND_OUI_TEXT_LEN    128
 #define BACKEND_SERVICES_TEXT_LEN 160
 #define BACKEND_APPEARANCE_TEXT_LEN 48
 #define BACKEND_FLAGS_TEXT_LEN  64
@@ -54,7 +56,8 @@ extern "C" {
 #define BACKEND_ACTIVE_TEXT_LEN 96
 #define BACKEND_DETAIL_KEY_LEN  40
 #define BACKEND_DETAIL_VAL_LEN  192
-#define BACKEND_DETAIL_MAX      32
+#define BACKEND_DETAIL_MAX      64
+#define BACKEND_DETAIL_SECT_LEN 48
 #define BACKEND_RAW_MAX_BYTES   512
 
 /**
@@ -84,10 +87,16 @@ typedef struct
     uint8_t  raw[BACKEND_RAW_MAX_BYTES];
     unsigned int raw_len;
 
-    /* Key/value pairs for the Frame Info pane (selected-row detail). */
+    /* Key/value pairs for the Frame Info pane (selected-row detail), each
+     * tagged with its section ("Capture", "Header", "AD #1 · Flags", ...). */
     unsigned int detail_count;
     char detail_keys[BACKEND_DETAIL_MAX][BACKEND_DETAIL_KEY_LEN];
     char detail_vals[BACKEND_DETAIL_MAX][BACKEND_DETAIL_VAL_LEN];
+    char detail_sects[BACKEND_DETAIL_MAX][BACKEND_DETAIL_SECT_LEN];
+    /* Builder state: section applied to the next detail rows, and slots
+     * held back (so trailing sections survive a long AD list). */
+    char detail_cur_sect[BACKEND_DETAIL_SECT_LEN];
+    unsigned int detail_reserve;
 } backend_row_t;
 
 typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
@@ -126,7 +135,7 @@ typedef struct
                                                    "NN:NN:UU:LL:LL:LL", with
                                                    " (NAP unknown)" when the
                                                    NAP was never seen; "" else */
-    char     oui[BACKEND_MANUF_TEXT_LEN];     /**< BR/EDR Central with a known
+    char     oui[BACKEND_OUI_TEXT_LEN];     /**< BR/EDR Central with a known
                                                    NAP: IEEE vendor and prefix,
                                                    e.g. "Apple, Inc. (A4:C1:38)";
                                                    "" else */

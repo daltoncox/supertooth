@@ -90,38 +90,17 @@ Item {
     function colWidth(i) { return headerRow.colWidth(i) }
     function colX(i) { return headerRow.colX(i) }
 
-    // Device Info rows live in a ListModel updated in place: replacing the
-    // view's model every 1 Hz tick would reset its scroll position to the
-    // top. Same device + same fields -> only changed values are written;
-    // otherwise rebuild, keeping the scroll offset for the same device.
+    // The Device Info panel updates rows in place when the same device is
+    // reloaded (1 Hz), keeping its scroll position and row selection;
+    // a different device resets both.
     property real detailDeviceId: -1  // 64-bit entity id, like selectedDeviceId
 
     function loadDetail(idx) {
         var items = (deviceModel && idx >= 0) ? deviceModel.detailFor(idx) : []
         var sameDevice = detailDeviceId === root.selectedDeviceId
         detailDeviceId = root.selectedDeviceId
-        var same = sameDevice && items.length === detailModel.count
-        for (var i = 0; same && i < items.length; i++)
-            same = detailModel.get(i).field === String(items[i].field)
-        if (same) {
-            for (var j = 0; j < items.length; j++) {
-                var v = String(items[j].value)
-                if (detailModel.get(j).value !== v)
-                    detailModel.setProperty(j, "value", v)
-            }
-            return
-        }
-        var y = sameDevice ? deviceInfoView.contentY : 0
-        detailModel.clear()
-        for (var k = 0; k < items.length; k++)
-            detailModel.append({ field: String(items[k].field), value: String(items[k].value) })
-        Qt.callLater(function () {
-            deviceInfoView.contentY = Math.max(0, Math.min(y,
-                deviceInfoView.contentHeight - deviceInfoView.height))
-        })
+        deviceInfoPanel.setItems(items, sameDevice)
     }
-
-    ListModel { id: detailModel }
 
     function configureTimeAxis() {
         // Configure the x-axis tick spacing and label format according to the
@@ -242,7 +221,7 @@ Item {
             // Device was removed or the model was cleared.
             selectedDeviceId = 0
             deviceListView.currentIndex = -1
-            detailModel.clear()
+            deviceInfoPanel.clear()
             rssiSeries.clear()
             rssiRawSeries.clear()
             emptyChartLabel.visible = true
@@ -695,82 +674,12 @@ ListModel {
             }
 
             // ---- Device info pane --------------------------------------
-            Rectangle {
-                id: deviceInfoPane
-                color: "#1e1e1e"
+            PropertyPanel {
+                id: deviceInfoPanel
+                title: "Device Info"
+                emptyText: "Select a device to view its details"
                 SplitView.preferredHeight: parent.height * 0.45
                 SplitView.minimumHeight: 80
-
-                ColumnLayout {
-                    anchors.fill: parent
-                    spacing: 0
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 24
-                        color: "#2d2d2d"
-                        Label {
-                            anchors.fill: parent
-                            text: "Device Info"
-                            color: "#cccccc"
-                            verticalAlignment: Text.AlignVCenter
-                            leftPadding: 8
-                            font.bold: true
-                        }
-                    }
-
-                    Rectangle {
-                        Layout.fillWidth: true
-                        Layout.preferredHeight: 1
-                        color: "#000000"
-                    }
-
-                    ListView {
-                        id: deviceInfoView
-                        Layout.fillWidth: true
-                        Layout.fillHeight: true
-                        clip: true
-                        model: detailModel
-                        ScrollBar.vertical: ScrollBar { }
-
-                        delegate: Rectangle {
-                            width: deviceInfoView.width
-                            height: Math.max(22, valueText.implicitHeight + 4)
-                            color: "transparent"
-
-                            RowLayout {
-                                anchors.fill: parent
-                                spacing: 8
-
-                                TextEdit {
-                                    text: model.field + ":"
-                                    Layout.alignment: Qt.AlignTop
-                                    topPadding: 3
-                                    color: "#9cdcfe"
-                                    readOnly: true
-                                    selectByMouse: true
-                                    Layout.preferredWidth: 160
-                                    horizontalAlignment: TextEdit.AlignRight
-                                    verticalAlignment: TextEdit.AlignVCenter
-                                    rightPadding: 8
-                                    wrapMode: TextEdit.NoWrap
-                                }
-                                TextEdit {
-                                    id: valueText
-                                    text: model.value
-                                    color: "#cccccc"
-                                    readOnly: true
-                                    selectByMouse: true
-                                    Layout.fillWidth: true
-                                    Layout.alignment: Qt.AlignTop
-                                    topPadding: 3
-                                    horizontalAlignment: TextEdit.AlignLeft
-                                    wrapMode: TextEdit.Wrap
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
     }
