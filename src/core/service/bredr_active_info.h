@@ -10,6 +10,13 @@
  * are retried with backoff while the piconet is still being heard:
  * 5 s, 15 s, 30 s, 60 s, then every 120 s, up to max_attempts.
  *
+ * Discovery (optional): while no query is due, the worker runs an inquiry
+ * every discover_interval_ms to find discoverable devices. An inquiry gives
+ * way to queries: it is cancelled as soon as a query for a target that was
+ * not found by that same inquiry becomes due. Each response is published to
+ * discover_sink and, when the sink accepts it, the device is queued for the
+ * same queries as a piconet central the SDR heard.
+ *
  * The query is a function pointer so tests run without hardware; in
  * inline mode work runs synchronously inside observe()/poll().
  */
@@ -20,6 +27,7 @@
 
 #include "device_models.h"
 #include "hci_info_query.h"
+#include "hci_inquiry.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,6 +48,19 @@ typedef void (*bredr_active_log_fn)(void *ctx, const char *line);
 /** Whether (LAP, UAP)'s central NAP is already known (from an FHS or a
  *  local adapter). Called on the worker thread, without the service lock. */
 typedef int (*bredr_active_nap_known_fn)(void *ctx, uint32_t lap, uint8_t uap);
+
+/** Per inquiry response (worker thread, no locks held). */
+typedef void (*bredr_active_discover_result_fn)(void *ctx, const hci_inquiry_result_t *r);
+/** Run one inquiry of @p length x 1.28 s with the query backend (query_ctx),
+ *  reporting responses to @p on_result and stopping early when @p preempt
+ *  returns nonzero (*@p preempted = 1). Returns an HCI status (0 = ran). */
+typedef uint8_t (*bredr_active_discover_fn)(void *ctx, uint8_t length,
+                                            int (*preempt)(void *), void *preempt_ctx,
+                                            bredr_active_discover_result_fn on_result,
+                                            void *result_ctx, int *preempted);
+/** Publish an inquiry response; return nonzero to queue the device for
+ *  queries (0 e.g. for this machine's own adapters). */
+typedef int (*bredr_active_discover_sink_fn)(void *ctx, const hci_inquiry_result_t *r);
 
 typedef struct {
     bredr_active_query_fn query;
@@ -67,6 +88,17 @@ typedef struct {
     void *nap_known_ctx;
     unsigned int max_role_switch_attempts; /**< 0 = default (4) */
     double stale_ms;                /**< pause retries when unheard this long (0 = 300 s) */
+
+    /* Discovery (all optional; off unless discover and discover_interval_ms). */
+    bredr_active_discover_fn discover;      /**< runs with query_ctx */
+    bredr_active_discover_sink_fn discover_sink;
+    void *discover_sink_ctx;
+    double discover_interval_ms;    /**< end of one inquiry to start of the next */
+    uint8_t discover_length;        /**< x 1.28 s (0 = HCI_INQUIRY_DEFAULT_LENGTH) */
+    /** Steps never run on a device only inquiry found (e.g.
+     *  HCI_INFO_PRIVILEGED_STEPS: no ACL connection to it). Lifted once
+     *  the SDR hears its piconet. */
+    uint32_t discovered_exclude_steps;
 } bredr_active_info_config_t;
 
 typedef struct bredr_active_info bredr_active_info_t;
@@ -84,7 +116,7 @@ void bredr_active_info_free(bredr_active_info_t *s);
 void bredr_active_info_observe(bredr_active_info_t *s, uint32_t lap, uint8_t uap,
                                int uap_valid);
 
-/** Inline mode: run every query that is due now. */
+/** Inline mode: run every query (and the inquiry, when idle) due now. */
 void bredr_active_info_poll(bredr_active_info_t *s);
 
 /** Retry delay (ms) after @p attempts queries. */

@@ -102,6 +102,12 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
  * connections from 1 with one counter per protocol, so the protocol goes in
  * the high 32 bits (BACKEND_ID_NS_* << 32 | core id). Unique across
  * protocols, never 0, and exact as a double (QML numbers). */
+/** backend_entity_t.kind values the Qt side tests for (entity_kind_t). */
+#define BACKEND_KIND_BREDR_DEVICE     0
+#define BACKEND_KIND_BREDR_DISCOVERED 4
+/** backend_entity_t.lt_slot of a piconet's Central row. */
+#define BACKEND_LT_SLOT_CENTRAL 255
+
 #define BACKEND_ID_NS_BREDR 1u
 #define BACKEND_ID_NS_LE    2u
 
@@ -110,7 +116,9 @@ typedef struct
     uint64_t id;                       /**< stable entity id (see BACKEND_ID_NS_*) */
     int      kind;                    /**< entity_kind_t: 0=BR/EDR dev,
                                           1=BR/EDR connection, 2=BLE dev,
-                                          3=BLE connection */
+                                          3=BLE connection, 4=BR/EDR
+                                          discoverable (HCI inquiry, in no
+                                          piconet) */
     char     proto[BACKEND_PROTO_TEXT_LEN];   /**< "BR/EDR" or "LE" */
     char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str (BR/EDR:
                                                    piconet "0xUULLLLLL") */
@@ -170,6 +178,8 @@ typedef struct
     char     lmp_version[BACKEND_LMP_TEXT_LEN]; /**< "5.3 (0xc), subversion 0x283" */
     uint8_t  lmp_features[3][8];    /**< LMP feature pages 0..2 */
     int      lmp_pages_valid;       /**< bit p = lmp_features[p] read */
+    int      discoverable;          /**< BR/EDR Central that answered an HCI
+                                         inquiry (DISCOVERABLE rows are kind 4) */
 } backend_entity_t;
 
 /** "<3-slot packets> <5-slot packets> ..." for LMP feature page @p page;
@@ -237,18 +247,28 @@ void backend_set_debug(int on);
  *  the next run; on by default. */
 void backend_session_set_full_clock_solving(backend_session_t *session, int on);
 
+/** Inquiry intervals offered for @p discover_interval_s (seconds). */
+#define BACKEND_DISCOVER_INTERVALS {10, 30, 60, 120, 300}
+#define BACKEND_DISCOVER_INTERVAL_DEFAULT_S 30
+
 /** Active Info Collection for the next BR/EDR / hybrid run: once a
  *  piconet central's UAP is known, ask it over adapter hci@p hci_dev for
  *  its name (@p probe_names, no privileges) and/or its LMP version,
  *  manufacturer and features (@p probe_extended; may show a polkit
- *  prompt). Both off by default. */
+ *  prompt). @p probe_discoverable: while no query is due, run an HCI
+ *  inquiry every @p discover_interval_s seconds (one of
+ *  BACKEND_DISCOVER_INTERVALS) for discoverable devices, which get the
+ *  name probe too, and the extended one (an ACL connection) only with
+ *  @p probe_discoverable_extended. All off by default. */
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
-                                     int probe_extended, int hci_dev,
+                                     int probe_extended, int probe_discoverable,
+                                     int probe_discoverable_extended,
+                                     int discover_interval_s, int hci_dev,
                                      const char *hci_addr);
 
 /** Status callback for the active-info adapter, invoked on the session
  *  worker thread when a run opens it: @p ok 1 = all requested probes on,
- *  2 = names only (extended info lacked privileges), 0 = unavailable (the
+ *  2 = partly on (extended info lacked privileges), 0 = unavailable (the
  *  run goes on without it); @p message one line (the access mode, or the
  *  reason). */
 typedef void (*backend_status_fn)(int ok, const char *message, void *user);

@@ -32,6 +32,8 @@ hci_bdaddr_t hci_bdaddr_make(uint32_t lap, uint8_t uap, uint16_t nap);
 void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 
 /* ---- Opcodes (OGF << 10 | OCF) ---------------------------------------- */
+#define HCI_OP_INQUIRY              0x0401u
+#define HCI_OP_INQUIRY_CANCEL       0x0402u
 #define HCI_OP_CREATE_CONN          0x0405u
 #define HCI_OP_DISCONNECT           0x0406u
 #define HCI_OP_CREATE_CONN_CANCEL   0x0408u
@@ -46,6 +48,8 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 #define HCI_OP_READ_BD_ADDR         0x1009u
 
 /* ---- Events ----------------------------------------------------------- */
+#define HCI_EV_INQUIRY_COMPLETE      0x01u
+#define HCI_EV_INQUIRY_RESULT        0x02u
 #define HCI_EV_CONN_COMPLETE         0x03u
 #define HCI_EV_DISCONN_COMPLETE      0x05u
 #define HCI_EV_REMOTE_NAME           0x07u
@@ -54,7 +58,9 @@ void hci_bdaddr_format(const hci_bdaddr_t *a, char *buf, size_t len);
 #define HCI_EV_CMD_COMPLETE          0x0Eu
 #define HCI_EV_CMD_STATUS            0x0Fu
 #define HCI_EV_ROLE_CHANGE           0x12u
+#define HCI_EV_INQUIRY_RESULT_RSSI   0x22u
 #define HCI_EV_REMOTE_EXT_FEATURES   0x23u
+#define HCI_EV_EXT_INQUIRY_RESULT    0x2Fu
 
 /* Role values (Switch Role / Role Change / Role Discovery). */
 #define HCI_ROLE_CENTRAL    0x00u
@@ -86,6 +92,10 @@ typedef struct {
     char name[HCI_NAME_MAX + 1u]; /**< REMOTE_NAME (NUL-terminated) */
     const uint8_t *ret;       /**< CMD_COMPLETE return parameters (into the buffer) */
     size_t ret_len;
+    /** Raw event parameters (into the parsed buffer: valid only while it
+     *  is, e.g. inside an hci_wait_event() match callback). */
+    const uint8_t *params;
+    size_t params_len;
 } hci_event_t;
 
 /** Parse an HCI event packet (leading 0x04 packet-type byte included).

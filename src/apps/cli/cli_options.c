@@ -22,6 +22,9 @@ enum
     OPT_FULL_CLOCK,
     OPT_PROBE_NAMES,
     OPT_PROBE_EXTENDED,
+    OPT_PROBE_DISCOVERABLE,
+    OPT_PROBE_DISCOVERABLE_EXT,
+    OPT_DISCOVER_INTERVAL,
     OPT_HCI,
 };
 
@@ -48,6 +51,9 @@ static const cli_option_row_t s_options[] = {
     {{"full-clock-solving", required_argument, NULL, OPT_FULL_CLOCK}, NULL, CLI_F_BREDR},
     {{"probe-names", required_argument, NULL, OPT_PROBE_NAMES}, NULL, CLI_F_BREDR},
     {{"probe-extended-info", required_argument, NULL, OPT_PROBE_EXTENDED}, NULL, CLI_F_BREDR},
+    {{"probe-discoverable", required_argument, NULL, OPT_PROBE_DISCOVERABLE}, NULL, CLI_F_BREDR},
+    {{"probe-discoverable-extended", required_argument, NULL, OPT_PROBE_DISCOVERABLE_EXT}, NULL, CLI_F_BREDR},
+    {{"discover-interval", required_argument, NULL, OPT_DISCOVER_INTERVAL}, NULL, CLI_F_BREDR},
     {{"hci", optional_argument, NULL, OPT_HCI}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
     {{"version", no_argument, NULL, 'V'}, "V", 0u},
@@ -249,6 +255,16 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
             usage_line("--probe-extended-info on|off",
                        "Also read each central's LMP version, manufacturer and features "
                        "(needs root/CAP_NET_RAW; prompts via polkit; default: off)");
+            usage_line("--probe-discoverable on|off",
+                       "While no probe is due, scan (HCI inquiry) for discoverable "
+                       "devices; found devices also get --probe-names (no "
+                       "privileges needed; default: off)");
+            usage_line("--probe-discoverable-extended on|off",
+                       "Also connect to found devices for --probe-extended-info "
+                       "(default: off: never connect to a device only the inquiry "
+                       "found)");
+            usage_line("--discover-interval S",
+                       "Seconds between inquiries: 10, 30, 60, 120 or 300 (default: 30)");
             usage_line("--hci [hciN]",
                        "Adapter for the probes (default: hci0); bare --hci lists adapters");
         }
@@ -273,6 +289,7 @@ void cli_opts_defaults(const cli_mode_t *mode, cli_opts_t *opts)
     opts->view = APP_OUTPUT_MODE_SUMMARY;
     opts->enforce_crc = true;
     opts->full_clock_solving = true;
+    opts->discover_interval_s = SESSION_DISCOVER_INTERVAL_DEFAULT_S;
     if (mode->features & CLI_F_LE_WINDOW)
     {
         opts->channels = session_default_ble_count(dtype);
@@ -407,6 +424,26 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
             if (cli_parse_on_off(optarg, &o->probe_extended) != 0)
                 return bad_value(mode, prog, "--probe-extended-info", optarg, "on or off");
             break;
+        case OPT_PROBE_DISCOVERABLE:
+            if (cli_parse_on_off(optarg, &o->probe_discoverable) != 0)
+                return bad_value(mode, prog, "--probe-discoverable", optarg, "on or off");
+            break;
+        case OPT_PROBE_DISCOVERABLE_EXT:
+            if (cli_parse_on_off(optarg, &o->probe_discoverable_extended) != 0)
+                return bad_value(mode, prog, "--probe-discoverable-extended", optarg,
+                                 "on or off");
+            break;
+        case OPT_DISCOVER_INTERVAL:
+        {
+            char *end = NULL;
+            unsigned long v = strtoul(optarg, &end, 10);
+            if (!end || end == optarg || *end != '\0' || v > 100000ul ||
+                !session_discover_interval_valid((unsigned int)v))
+                return bad_value(mode, prog, "--discover-interval", optarg,
+                                 "10, 30, 60, 120 or 300");
+            o->discover_interval_s = (unsigned int)v;
+            break;
+        }
         case OPT_HCI:
         {
             /* Optional argument: take a spaced value as -d does; none at

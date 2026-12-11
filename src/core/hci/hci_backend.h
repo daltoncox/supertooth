@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "hci_info_query.h"
+#include "hci_inquiry.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +60,16 @@ const char *hci_backend_kind_name(hci_backend_kind_t kind);
  *  the steps completed by this call. */
 uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
                            uint32_t want, hci_remote_info_t *info);
+
+/**
+ * Run one inquiry (see hci_inquiry_run()) on the adapter, for any backend
+ * kind: Inquiry needs no privileges, so the helper is not involved. Ends
+ * early when @p cancelled says so or the backend is cancelled. Call from
+ * the thread that runs queries.
+ */
+uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
+                            int (*cancelled)(void *user), void *cancel_user,
+                            hci_inquiry_result_fn cb, void *cb_user, int *was_cancelled);
 
 /** Keep the adapter answering between queries: some USB controllers stop
  *  answering after a long autosuspend and get reset by the kernel. Sends

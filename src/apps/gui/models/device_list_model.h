@@ -33,6 +33,8 @@
  *   - FirstSeenRole QDateTime; invalid means "never seen"
  *   - LastSeenRole  QDateTime; invalid means "never seen"
  *   - PacketRateRole int (packets/second, derived from the poll delta)
+ *   - DiscoverableRole bool: a BR/EDR Central that answered an HCI inquiry
+ *                   (devices in no piconet are Type DISCOVERABLE instead)
  */
 class DeviceListModel : public QAbstractListModel
 {
@@ -57,6 +59,7 @@ public:
         PacketsSeenRole,
         PacketRateRole,
         DeviceIdRole,
+        DiscoverableRole,
     };
     Q_ENUM(Roles)
 
@@ -140,6 +143,7 @@ private:
         int afhUsed = 0;
         int afhUnused = 0;
 
+        int discoverable = 0;           // answered an HCI inquiry
         QString activeStatus;           // active info state ("" when off)
         QString lmpVersion;             // "5.3 (0xc), subversion 0x283"
         QVariantList lmpFeatures;       // [{page, hex, names}]

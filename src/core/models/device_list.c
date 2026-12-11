@@ -76,6 +76,8 @@ const char *device_list_type_label(const device_list_node_t *n,
         return n->inquiry ? "INQUIRY" : "CONN";
     case ENTITY_BREDR_DEVICE:
         return "LT_ADDR";
+    case ENTITY_BREDR_DISCOVERED:
+        return "DISCOVERABLE";
     }
     return "--";
 }
@@ -102,6 +104,7 @@ void device_list_identifier(const device_list_node_t *n, const char *addr,
         snprintf(out, cap, "%s", has_addr ? addr : "Connection");
         return;
     case ENTITY_BLE_DEVICE:
+    case ENTITY_BREDR_DISCOVERED:
         if (name && name[0])
         {
             snprintf(out, cap, "%s", name);

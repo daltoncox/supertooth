@@ -57,7 +57,8 @@ int device_list_tree_rank(const device_list_node_t *n);
  *  (@p rows[i] point at the callers' nodes). */
 void device_list_assign_tree_flags(device_list_node_t *const *rows, size_t n);
 
-/** Type column: CONN, INQUIRY, LT_ADDR, or for LE advertisers the address
+/** Type column: CONN, INQUIRY, LT_ADDR, DISCOVERABLE (a BR/EDR device found
+ *  by HCI inquiry, in no piconet), or for LE advertisers the address
  *  subtype @p addr_type (ADV_ADDR when unknown). */
 const char *device_list_type_label(const device_list_node_t *n,
                                    const char *addr_type);
@@ -66,8 +67,8 @@ const char *device_list_type_label(const device_list_node_t *n,
  * Identifier column: piconet members render as tree children
  * ("├─ Central", "└─ LT_ADDR 1"; @p label is the registry label, replaced by
  * @p name when a member has one: a probed central or a local adapter), BR/EDR
- * connections as their address, LE advertisers by @p name, falling back to
- * the address. Needs the tree flags assigned first.
+ * connections as their address, LE advertisers and discoverable BR/EDR
+ * devices by @p name, falling back to the address. Needs the tree flags assigned first.
  */
 void device_list_identifier(const device_list_node_t *n, const char *addr,
                             const char *label, const char *name,

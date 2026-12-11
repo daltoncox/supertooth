@@ -71,6 +71,10 @@ static double mono_ms(void)
  * ---------------------------------------------------------------------------*/
 
 static bredr_connection_t *conn_find(const bredr_registry_t *r, uint32_t lap);
+static bredr_discovered_entry_t *disc_find(const bredr_registry_t *r, uint32_t lap,
+                                           uint8_t uap);
+static const bredr_discovered_entry_t *disc_find_lap(const bredr_registry_t *r,
+                                                     uint32_t lap);
 
 /* Solve windows off the ingest path; results are applied under the lock and
  * dropped by the link if it moved on meanwhile (hop_gen). */
@@ -211,6 +215,7 @@ void bredr_registry_free(bredr_registry_t *r)
         free(r->conns[i].link);
     free(r->conns);
     free(r->devices);
+    free(r->discovered);
     pthread_mutex_destroy(&r->lock);
     memset(r, 0, sizeof(*r));
 }
@@ -380,6 +385,7 @@ static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
     c->connection_id = r->next_id++;
     c->local_idx = local_find(r, link->lap);
     c->known_uap = known_uap_for(r, link->lap);
+    c->discovered = disc_find_lap(r, link->lap) != NULL;
     return c;
 }
 
@@ -416,7 +422,8 @@ int bredr_registry_nap_known(bredr_registry_t *r, uint32_t lap, uint8_t uap)
     lap &= BREDR_LAP_MASK;
     LOCK(r);
     int idx = local_find(r, lap);
-    int known = (idx >= 0 && r->local[idx].uap == uap) || fhs_find(r, lap, uap) != NULL;
+    int known = (idx >= 0 && r->local[idx].uap == uap) || fhs_find(r, lap, uap) != NULL ||
+                disc_find(r, lap, uap) != NULL;
     const bredr_connection_t *c = known ? NULL : conn_find(r, lap);
     if (c && c->has_remote && c->remote_uap == uap && c->remote.nap_valid)
         known = 1;
@@ -448,8 +455,182 @@ int bredr_registry_set_remote_info(bredr_registry_t *r, uint32_t lap, uint8_t ua
         c->remote_uap = uap;
         c->has_remote = 1;
     }
+    int stored = c != NULL;
+    for (size_t i = 0; i < r->discovered_count; i++)
+    {
+        bredr_discovered_entry_t *e = &r->discovered[i];
+        if (e->d.lap != lap || e->d.uap != uap)
+            continue;
+        e->remote = *info;
+        e->remote.name[DEVICE_NAME_MAX - 1u] = '\0';
+        e->has_remote = 1;
+        stored = 1;
+    }
     UNLOCK(r);
-    return c ? 0 : -1;
+    return stored ? 0 : -1;
+}
+
+/* ---------------------------------------------------------------------------
+ * Inquiry (discoverable devices)
+ * ---------------------------------------------------------------------------*/
+
+static const bredr_discovered_entry_t *disc_find_lap(const bredr_registry_t *r,
+                                                     uint32_t lap)
+{
+    const bredr_discovered_entry_t *best = NULL;
+    for (size_t i = 0; i < r->discovered_count; i++)
+        if (r->discovered[i].d.lap == lap &&
+            (!best || r->discovered[i].last_seen_ms > best->last_seen_ms))
+            best = &r->discovered[i];
+    return best;
+}
+
+static bredr_discovered_entry_t *disc_find(const bredr_registry_t *r, uint32_t lap,
+                                           uint8_t uap)
+{
+    for (size_t i = 0; i < r->discovered_count; i++)
+        if (r->discovered[i].d.lap == lap && r->discovered[i].d.uap == uap)
+            return &r->discovered[i];
+    return NULL;
+}
+
+int bredr_registry_note_discovered(bredr_registry_t *r, const bredr_discovered_t *d)
+{
+    if (!r || !d)
+        return -1;
+    const uint32_t lap = d->lap & BREDR_LAP_MASK;
+    LOCK(r);
+    if (!r->discovered)
+    {
+        r->discovered = (bredr_discovered_entry_t *)calloc(
+            BREDR_REGISTRY_MAX_DISCOVERED, sizeof(*r->discovered));
+        if (!r->discovered)
+        {
+            UNLOCK(r);
+            return -1;
+        }
+    }
+    const uint64_t now = now_ms();
+    bredr_discovered_entry_t *e = NULL;
+    for (size_t i = 0; i < r->discovered_count && !e; i++)
+        if (r->discovered[i].d.lap == lap && r->discovered[i].d.uap == d->uap &&
+            r->discovered[i].d.nap == d->nap)
+            e = &r->discovered[i];
+    const int is_new = e == NULL;
+    if (!e)
+    {
+        if (r->discovered_count >= BREDR_REGISTRY_MAX_DISCOVERED)
+        {
+            UNLOCK(r);
+            return -1;
+        }
+        e = &r->discovered[r->discovered_count++];
+        memset(e, 0, sizeof(*e));
+        e->id = r->next_id++;
+        e->first_seen_ms = now;
+        e->d.lap = lap;
+        e->d.uap = d->uap;
+        e->d.nap = d->nap;
+    }
+    e->last_seen_ms = now;
+    e->responses++;
+    if (d->cod)
+        e->d.cod = d->cod;
+    if (d->rssi_valid)
+    {
+        e->d.rssi = d->rssi;
+        e->d.rssi_valid = 1;
+    }
+    if (d->tx_power_valid)
+    {
+        e->d.tx_power = d->tx_power;
+        e->d.tx_power_valid = 1;
+    }
+    /* A complete name beats a shortened one; never lose a name. */
+    if (d->name[0] && (d->name_complete || !e->d.name_complete))
+    {
+        snprintf(e->d.name, sizeof(e->d.name), "%s", d->name);
+        e->d.name_complete = d->name_complete;
+    }
+
+    /* The address is ground truth: enforce its UAP on the LAP's piconet. */
+    confirm_uap_locked(r, lap, d->uap);
+    bredr_connection_t *c = conn_find(r, lap);
+    if (c && !bredr_lap_is_inquiry(lap))
+    {
+        c->discovered = 1;
+        seed_known_uap(c);
+        /* The LAP is the central's: give the piconet its Central row. */
+        uint64_t id = device_ensure(r, c, BREDR_DEVICE_LT_CENTRAL);
+        if (id)
+            c->device_id_central = id;
+    }
+    UNLOCK(r);
+    return is_new;
+}
+
+static void fill_discovered_snapshot(const bredr_discovered_entry_t *e,
+                                     bredr_discovered_snapshot_t *s)
+{
+    memset(s, 0, sizeof(*s));
+    s->id = e->id;
+    s->kind = ENTITY_BREDR_DISCOVERED;
+    snprintf(s->addr_str, sizeof(s->addr_str), "%02X:%02X:%02X:%02X:%02X:%02X",
+             (unsigned)(e->d.nap >> 8), (unsigned)(e->d.nap & 0xFFu), e->d.uap,
+             (unsigned)((e->d.lap >> 16) & 0xFFu), (unsigned)((e->d.lap >> 8) & 0xFFu),
+             (unsigned)(e->d.lap & 0xFFu));
+    snprintf(s->label, sizeof(s->label), "Discoverable");
+    s->rssi_db = e->d.rssi;
+    s->rssi_valid = e->d.rssi_valid;
+    s->first_seen_ms = e->first_seen_ms;
+    s->last_seen_ms = e->last_seen_ms;
+    s->total_packets = e->responses;
+    s->lap = e->d.lap;
+    s->uap = e->d.uap;
+    s->nap = e->d.nap;
+    if (e->d.cod)
+    {
+        s->cod = e->d.cod;
+        s->has_cod = 1;
+        bt_cod_format(e->d.cod, s->device_class, sizeof(s->device_class));
+    }
+    snprintf(s->name, sizeof(s->name), "%s", e->d.name);
+    s->tx_power = e->d.tx_power;
+    s->tx_power_valid = e->d.tx_power_valid;
+    if (e->has_remote)
+    {
+        const bredr_remote_info_t *ri = &e->remote;
+        s->remote = *ri;
+        if (ri->have & BREDR_REMOTE_HAVE_NAME)
+            snprintf(s->name, sizeof(s->name), "%s", ri->name);
+        if (ri->have & BREDR_REMOTE_HAVE_VERSION)
+        {
+            const char *co = bt_assigned_company_name(ri->manufacturer);
+            if (co && strcmp(co, "Unknown") != 0)
+                snprintf(s->manufacturer, sizeof(s->manufacturer), "%s", co);
+            else
+                snprintf(s->manufacturer, sizeof(s->manufacturer), "0x%04X",
+                         ri->manufacturer);
+        }
+    }
+}
+
+size_t bredr_registry_get_discovered(const bredr_registry_t *r,
+                                     bredr_discovered_snapshot_t *out, size_t max)
+{
+    if (!r || !out || max == 0u)
+        return 0u;
+    LOCK(r);
+    size_t n = 0u;
+    for (size_t i = 0; i < r->discovered_count && n < max; i++)
+    {
+        const bredr_discovered_entry_t *e = &r->discovered[i];
+        if (conn_find(r, e->d.lap))
+            continue; /* shown as that piconet's Central */
+        fill_discovered_snapshot(e, &out[n++]);
+    }
+    UNLOCK(r);
+    return n;
 }
 
 static void fill_connection_snapshot(const bredr_registry_t *r,
@@ -596,7 +777,7 @@ int bredr_registry_submit(bredr_registry_t *r, const bredr_event_t *event,
     hop_dispatch(r, c);
 
     /* Materialize member rows at ingest so polling stays a pure read. */
-    if (c->link->central_pkts > 0u)
+    if (c->link->central_pkts > 0u || (c->discovered && !c->device_id_central))
     {
         uint64_t id = device_ensure(r, c, BREDR_DEVICE_LT_CENTRAL);
         if (id)
@@ -665,28 +846,45 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
         {
             snprintf(s->label, sizeof(s->label), "Central");
             const bredr_fhs_addr_t *fa = fhs_find(r, p->lap, p->uap);
+            const bredr_discovered_entry_t *de = disc_find_lap(r, p->lap);
+            s->discoverable = de != NULL;
+            if (de && de->d.uap != p->uap)
+                de = NULL; /* identity fields only for the link's UAP */
+            /* Active info: the link's own, else what was collected for
+             * the device before its piconet was tracked. */
+            const bredr_remote_info_t *ri = remote_current(owner) ? &owner->remote
+                                            : (de && de->has_remote) ? &de->remote
+                                                                     : NULL;
             /* Driver-reported addresses are ground truth; FHS last. */
             if (owner->local_idx >= 0 && r->local[owner->local_idx].uap == p->uap)
             {
                 s->nap = r->local[owner->local_idx].nap;
                 s->nap_source = BREDR_NAP_LOCAL;
             }
-            else if (remote_current(owner) && owner->remote.nap_valid)
+            else if (ri && ri->nap_valid)
             {
-                s->nap = owner->remote.nap;
+                s->nap = ri->nap;
                 s->nap_source = BREDR_NAP_HCI;
+            }
+            else if (de)
+            {
+                s->nap = de->d.nap;
+                s->nap_source = BREDR_NAP_INQUIRY;
             }
             else if (fa)
             {
                 s->nap = fa->nap;
                 s->nap_source = BREDR_NAP_FHS;
             }
-            if (fa && fa->cod)
+            const uint32_t cod = (fa && fa->cod) ? fa->cod : de ? de->d.cod : 0u;
+            if (cod)
             {
-                s->cod = fa->cod;
+                s->cod = cod;
                 s->has_cod = 1;
-                bt_cod_format(fa->cod, s->device_class, sizeof(s->device_class));
+                bt_cod_format(cod, s->device_class, sizeof(s->device_class));
             }
+            if (de && de->d.name[0])
+                snprintf(s->name, sizeof(s->name), "%s", de->d.name);
             if (owner->local_idx >= 0)
             {
                 const bredr_local_adapter_t *a = &r->local[owner->local_idx];
@@ -697,9 +895,8 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
                 else
                     snprintf(s->name, sizeof(s->name), "hci%d", a->dev_id);
             }
-            if (remote_current(owner))
+            if (ri)
             {
-                const bredr_remote_info_t *ri = &owner->remote;
                 s->remote = *ri;
                 if (ri->have & BREDR_REMOTE_HAVE_NAME)
                     snprintf(s->name, sizeof(s->name), "%s", ri->name);

@@ -540,6 +540,51 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
                           b->kind == HCI_BACKEND_IN_PROCESS, &o, info);
 }
 
+typedef struct {
+    hci_backend_t *b;
+    int (*cancelled)(void *user);
+    void *user;
+} inquiry_cancel_t;
+
+static int inquiry_cancelled(void *user)
+{
+    inquiry_cancel_t *c = (inquiry_cancel_t *)user;
+    return atomic_load(&c->b->cancel) || (c->cancelled && c->cancelled(c->user));
+}
+
+uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
+                            int (*cancelled)(void *user), void *cancel_user,
+                            hci_inquiry_result_fn cb, void *cb_user, int *was_cancelled)
+{
+    if (was_cancelled)
+        *was_cancelled = 0;
+    if (!b || atomic_load(&b->cancel))
+        return HCI_STATUS_LOCAL_IO;
+    follow_adapter(b);
+    b->last_activity_ms = mono_ms();
+    /* Inquiry is on the unprivileged whitelist: the helper (which owns the
+     * privileged socket) is not needed, the keepalive socket will do. */
+    int fd = b->fd;
+    if (b->kind == HCI_BACKEND_HELPER || fd < 0)
+    {
+        if (b->ka_fd < 0)
+            b->ka_fd = hci_open_dev(b->dev_id);
+        fd = b->ka_fd;
+    }
+    if (fd < 0)
+        return HCI_STATUS_LOCAL_IO;
+    inquiry_cancel_t c = {.b = b, .cancelled = cancelled, .user = cancel_user};
+    uint8_t st = hci_inquiry_run(fd, length, inquiry_cancelled, &c, cb, cb_user,
+                                 was_cancelled);
+    b->last_activity_ms = mono_ms();
+    if (st == HCI_STATUS_LOCAL_IO && fd == b->ka_fd)
+    {
+        hci_close_dev(b->ka_fd);
+        b->ka_fd = -1;
+    }
+    return st;
+}
+
 void hci_backend_cancel(hci_backend_t *b)
 {
     if (!b)
@@ -584,6 +629,16 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
 {
     (void)b; (void)addr; (void)want; (void)info;
     return 0u;
+}
+
+uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
+                            int (*cancelled)(void *user), void *cancel_user,
+                            hci_inquiry_result_fn cb, void *cb_user, int *was_cancelled)
+{
+    (void)b; (void)length; (void)cancelled; (void)cancel_user; (void)cb; (void)cb_user;
+    if (was_cancelled)
+        *was_cancelled = 0;
+    return HCI_STATUS_LOCAL_IO;
 }
 
 void hci_backend_cancel(hci_backend_t *b) { (void)b; }

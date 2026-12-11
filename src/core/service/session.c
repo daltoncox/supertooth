@@ -142,6 +142,15 @@ void session_set_bredr_remote_info_cb(session_t *session,
     session->remote_info_user = user;
 }
 
+void session_set_bredr_discovered_cb(session_t *session,
+                                     session_bredr_discovered_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->discovered_cb = cb;
+    session->discovered_user = user;
+}
+
 static bool session_lap_is_local(const session_t *session, uint32_t lap)
 {
     for (size_t i = 0; i < session->local_lap_count; i++)
@@ -178,6 +187,64 @@ static void session_register_local_adapters(session_t *session)
     bredr_registry_set_local_adapters(&session->bredr_registry, local, k);
 }
 
+bool session_discover_interval_valid(unsigned int seconds)
+{
+    static const unsigned int allowed[] = SESSION_DISCOVER_INTERVALS;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+        if (allowed[i] == seconds)
+            return true;
+    return false;
+}
+
+void session_set_bredr_discover_interval(session_t *session, unsigned int seconds)
+{
+    if (session)
+        session->discover_interval_s =
+            session_discover_interval_valid(seconds) ? seconds : 0u;
+}
+
+static uint8_t session_active_discover(void *ctx, uint8_t length,
+                                       int (*preempt)(void *), void *preempt_ctx,
+                                       bredr_active_discover_result_fn on_result,
+                                       void *result_ctx, int *preempted)
+{
+    return hci_backend_inquiry((hci_backend_t *)ctx, length, preempt, preempt_ctx,
+                               on_result, result_ctx, preempted);
+}
+
+/* An inquiry response: into the registry; queue it for the probes unless
+ * it is one of this machine's adapters. */
+static int session_discover_sink(void *ctx, const hci_inquiry_result_t *r)
+{
+    session_t *session = (session_t *)ctx;
+    bredr_discovered_t d;
+    memset(&d, 0, sizeof(d));
+    d.lap = (uint32_t)r->bdaddr.b[0] | ((uint32_t)r->bdaddr.b[1] << 8) |
+            ((uint32_t)r->bdaddr.b[2] << 16);
+    d.uap = r->bdaddr.b[3];
+    d.nap = (uint16_t)(r->bdaddr.b[4] | (r->bdaddr.b[5] << 8));
+    d.cod = r->cod;
+    d.rssi = r->rssi;
+    d.rssi_valid = r->rssi_valid;
+    d.tx_power = r->tx_power;
+    d.tx_power_valid = r->tx_power_valid;
+    if (r->name_valid)
+    {
+        /* UTF-8-safe truncation to the registry's name size. */
+        hci_remote_info_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        memcpy(tmp.name, r->name, sizeof(tmp.name));
+        bredr_remote_info_t ri;
+        bredr_active_info_to_remote(&tmp, 0, 0u, &ri);
+        snprintf(d.name, sizeof(d.name), "%s", ri.name);
+        d.name_complete = r->name_complete;
+    }
+    if (bredr_registry_note_discovered(&session->bredr_registry, &d) == 1 &&
+        session->discovered_cb)
+        session->discovered_cb(&d, session->discovered_user);
+    return !session_lap_is_local(session, d.lap);
+}
+
 static void session_active_log(void *ctx, const char *line)
 {
     (void)ctx;
@@ -190,17 +257,20 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
 {
     if (msg && msg_len)
         msg[0] = '\0';
-    probes &= SESSION_PROBE_NAMES | SESSION_PROBE_EXTENDED;
-    if (!session || session->active_info || probes == 0u)
+    probes &= SESSION_PROBE_NAMES | SESSION_PROBE_EXTENDED | SESSION_PROBE_DISCOVERABLE |
+              SESSION_PROBE_DISCOVERABLE_EXTENDED;
+    if (!session || session->active_info ||
+        (probes & ~SESSION_PROBE_DISCOVERABLE_EXTENDED) == 0u)
         return -1;
     const uint32_t wanted = ((probes & SESSION_PROBE_NAMES) ? HCI_INFO_NAME : 0u) |
                             ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_PRIVILEGED_STEPS : 0u);
+    const bool discover = (probes & SESSION_PROBE_DISCOVERABLE) != 0u;
     hci_backend_t *b = hci_backend_open(hci_dev, (probes & SESSION_PROBE_EXTENDED) != 0u,
                                         msg, msg_len);
     if (!b)
         return -1;
     const uint32_t allowed = wanted & hci_backend_allowed_steps(b);
-    if (allowed == 0u)
+    if (allowed == 0u && !discover)
     {
         /* Extended info only, and no privileges for it. */
         hci_backend_close(b);
@@ -217,6 +287,18 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
     cfg.sink_ctx = session;
     cfg.nap_known = session_nap_known;
     cfg.nap_known_ctx = &session->bredr_registry;
+    if (discover)
+    {
+        cfg.discover = session_active_discover;
+        cfg.discover_sink = session_discover_sink;
+        cfg.discover_sink_ctx = session;
+        cfg.discover_interval_ms =
+            1000.0 * (session->discover_interval_s ? session->discover_interval_s
+                                                   : SESSION_DISCOVER_INTERVAL_DEFAULT_S);
+        cfg.discover_length = HCI_INQUIRY_DEFAULT_LENGTH;
+        if (!(probes & SESSION_PROBE_DISCOVERABLE_EXTENDED))
+            cfg.discovered_exclude_steps = HCI_INFO_PRIVILEGED_STEPS;
+    }
     if (session->config.debug)
         cfg.log = session_active_log;
     session->active_info = bredr_active_info_create(&cfg);
@@ -1083,6 +1165,13 @@ size_t session_get_bredr_devices(const session_t *session,
 {
     if (!session) return 0u;
     return bredr_registry_get_devices(&session->bredr_registry, out, max);
+}
+
+size_t session_get_bredr_discovered(const session_t *session,
+                                    bredr_discovered_snapshot_t *out, size_t max)
+{
+    if (!session) return 0u;
+    return bredr_registry_get_discovered(&session->bredr_registry, out, max);
 }
 
 size_t session_get_bredr_connections(const session_t *session,

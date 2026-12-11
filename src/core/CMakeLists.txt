@@ -148,6 +148,7 @@ configure_file(version.c.in version.c @ONLY)
 add_library(supertooth_hci STATIC
     hci/hci_raw.c hci/hci_raw.h
     hci/hci_info_query.c hci/hci_info_query.h
+    hci/hci_inquiry.c hci/hci_inquiry.h
     hci/hci_backend.c hci/hci_backend.h
 )
 target_include_directories(supertooth_hci PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/hci)

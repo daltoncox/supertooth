@@ -453,6 +453,8 @@ ListModel {
                         // All connections (BR/EDR with or without members,
                         // LE) render bold; members/standalone rows do not.
                         property bool isConnection: String(cells[2]) === "CONN"
+                        // A piconet Central that answered an HCI inquiry.
+                        property bool discoverableBadge: discoverable === true
 
                         MouseArea {
                             anchors.fill: parent
@@ -476,11 +478,30 @@ ListModel {
                                     horizontalAlignment: columns.get(index).hAlign
                                     verticalAlignment: Text.AlignVCenter
                                     leftPadding: 8
-                                    rightPadding: 8
+                                    rightPadding: discBadge.visible ? discBadge.width + 12 : 8
                                     font.bold: columns.get(index).role === "identifier"
                                                && rowDelegate.isConnection
                                     elide: Text.ElideRight
                                     clip: true
+                                }
+                                Rectangle {
+                                    id: discBadge
+                                    visible: columns.get(index).role === "identifier"
+                                             && rowDelegate.discoverableBadge
+                                    anchors.right: parent.right
+                                    anchors.rightMargin: 6
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    width: discBadgeText.implicitWidth + 8
+                                    height: 14
+                                    radius: 3
+                                    color: "#2e5a3a"
+                                    Label {
+                                        id: discBadgeText
+                                        anchors.centerIn: parent
+                                        text: "DISCOVERABLE"
+                                        font.pixelSize: 9
+                                        color: "#9be0a8"
+                                    }
                                 }
                             }
                         }

@@ -562,6 +562,347 @@ static void test_threaded_smoke(void)
                                        sk.last.state == BREDR_REMOTE_INFO_COMPLETE);
 }
 
+
+/* ---- Discovery (HCI inquiry) -------------------------------------------- */
+
+#define DISC_LAP 0x2A3B4Cu
+#define DISC_UAP 0x5Du
+#define DISC_NAP 0xBEEFu
+#define LOCAL_DISC_LAP 0x0F0F0Fu
+
+/* Fake inquiry: delivers its results, checks the preempt predicate after
+ * each, optionally moves the clock mid-inquiry and checks it again. */
+typedef struct {
+    unsigned int calls;
+    size_t n;
+    hci_inquiry_result_t res[4];
+    int preempted_after_result; /* preempt() fired right after a result */
+    double advance_to;          /* > 0: set g_now mid-inquiry, then check */
+    uint8_t status;
+} disc_stub_t;
+static disc_stub_t g_disc;
+
+static uint8_t fake_discover(void *ctx, uint8_t length, int (*preempt)(void *),
+                             void *pctx, bredr_active_discover_result_fn on_result,
+                             void *rctx, int *preempted)
+{
+    (void)ctx;
+    (void)length;
+    *preempted = 0;
+    g_disc.calls++;
+    if (g_disc.status)
+        return g_disc.status;
+    for (size_t i = 0; i < g_disc.n; i++)
+    {
+        on_result(rctx, &g_disc.res[i]);
+        if (preempt(pctx))
+            g_disc.preempted_after_result = 1;
+    }
+    if (g_disc.advance_to > 0.0)
+    {
+        g_now = g_disc.advance_to;
+        if (preempt(pctx))
+            *preempted = 1;
+    }
+    return 0u;
+}
+
+typedef struct {
+    unsigned int count;
+    bredr_registry_t *reg;
+} disc_sink_t;
+
+static int disc_sink(void *ctx, const hci_inquiry_result_t *r)
+{
+    disc_sink_t *k = (disc_sink_t *)ctx;
+    k->count++;
+    uint32_t lap = (uint32_t)r->bdaddr.b[0] | ((uint32_t)r->bdaddr.b[1] << 8) |
+                   ((uint32_t)r->bdaddr.b[2] << 16);
+    if (k->reg)
+    {
+        bredr_discovered_t d;
+        memset(&d, 0, sizeof(d));
+        d.lap = lap;
+        d.uap = r->bdaddr.b[3];
+        d.nap = (uint16_t)(r->bdaddr.b[4] | (r->bdaddr.b[5] << 8));
+        d.cod = r->cod;
+        snprintf(d.name, sizeof(d.name), "%.*s", (int)sizeof(d.name) - 1, r->name);
+        bredr_registry_note_discovered(k->reg, &d);
+    }
+    return lap != LOCAL_DISC_LAP; /* never probe our own adapters */
+}
+
+static hci_inquiry_result_t disc_result(uint32_t lap, uint8_t uap, uint16_t nap)
+{
+    hci_inquiry_result_t r;
+    memset(&r, 0, sizeof(r));
+    r.bdaddr = hci_bdaddr_make(lap, uap, nap);
+    r.cod = 0x240404u;
+    r.rssi = -50;
+    r.rssi_valid = 1u;
+    return r;
+}
+
+static bredr_active_info_t *make_disc(stub_t *st, sink_t *sk, disc_sink_t *dk,
+                                      uint32_t allowed)
+{
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = stub_query;
+    cfg.query_ctx = st;
+    cfg.allowed_steps = allowed;
+    cfg.sink = sink_fn;
+    cfg.sink_ctx = sk;
+    cfg.inline_mode = 1;
+    cfg.clock = fake_clock;
+    cfg.discover = fake_discover;
+    cfg.discover_sink = disc_sink;
+    cfg.discover_sink_ctx = dk;
+    cfg.discover_interval_ms = 30000.0;
+    return bredr_active_info_create(&cfg);
+}
+
+/* Inquiry while idle, its finds queried afterwards (not mid-inquiry), local
+ * adapters never queried, the interval respected. */
+static void test_discovery_schedule(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    g_disc.res[0] = disc_result(DISC_LAP, DISC_UAP, DISC_NAP);
+    g_disc.res[1] = disc_result(LOCAL_DISC_LAP, 0x01, 0x0001);
+    g_disc.n = 2;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_t *s = make_disc(&st, &sk, &dk, HCI_INFO_ALL);
+
+    bredr_active_info_poll(s);
+    CHECK_U64("one inquiry", g_disc.calls, 1u);
+    CHECK_U64("both results published", dk.count, 2u);
+    CHECK_TRUE("own finds do not cut the inquiry short", !g_disc.preempted_after_result);
+    CHECK_U64("found device queried after", st.calls, 1u);
+    CHECK_TRUE("queried the found device", st.last_lap == DISC_LAP && st.last_uap == DISC_UAP);
+    CHECK_TRUE("complete", sk.last.state == BREDR_REMOTE_INFO_COMPLETE);
+
+    g_now = 29000.0;
+    bredr_active_info_poll(s);
+    CHECK_U64("interval respected", g_disc.calls, 1u);
+    g_now = 30000.0;
+    bredr_active_info_poll(s);
+    CHECK_U64("next inquiry after interval", g_disc.calls, 2u);
+    CHECK_U64("local adapter never queried", st.calls, 1u);
+    bredr_active_info_free(s);
+}
+
+/* A query for a piconet the SDR heard becomes due mid-inquiry: the inquiry
+ * gives way, the query runs, and inquiry resumes soon after. */
+static void test_discovery_preempted(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    stub_t st = {.name_works = 1, .acl_fails_left = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_t *s = make_disc(&st, &sk, &dk, HCI_INFO_ALL);
+
+    /* First query (ACL fails, retry due at 5 s) runs before any inquiry:
+     * queries come first. The inquiry then runs past 5 s. */
+    g_disc.advance_to = 6000.0;
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK_U64("inquiry ran after the query", g_disc.calls, 1u);
+    CHECK_U64("retry ran once the inquiry gave way", st.calls, 2u);
+    CHECK_TRUE("retry completed", sk.last.state == BREDR_REMOTE_INFO_COMPLETE);
+    g_disc.advance_to = 0.0;
+    g_now = 6500.0;
+    bredr_active_info_poll(s);
+    CHECK_U64("short pause after preemption", g_disc.calls, 1u);
+    g_now = 7000.0;
+    bredr_active_info_poll(s);
+    CHECK_U64("inquiry resumes ~1 s later, not after the interval", g_disc.calls, 2u);
+    bredr_active_info_free(s);
+}
+
+/* Command Disallowed (bluetoothd discovering): retried after the interval.
+ * Discovery alone (no query steps) creates no targets. */
+static void test_discovery_only_and_errors(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    g_disc.status = 0x0C;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_t *s = make_disc(&st, &sk, &dk, 0u);
+    bredr_active_info_poll(s);
+    CHECK_U64("disallowed attempt", g_disc.calls, 1u);
+    g_now = 10000.0;
+    bredr_active_info_poll(s);
+    CHECK_U64("waits the interval after an error", g_disc.calls, 1u);
+
+    g_disc.status = 0u;
+    g_disc.res[0] = disc_result(DISC_LAP, DISC_UAP, DISC_NAP);
+    g_disc.n = 1;
+    g_now = 30000.0;
+    bredr_active_info_poll(s);
+    bredr_active_info_observe(s, LAP, UAP, 1);
+    CHECK_U64("published", dk.count, 1u);
+    CHECK_TRUE("no queries, no targets", st.calls == 0u && sk.count == 0u);
+    bredr_active_info_free(s);
+}
+
+/* Without the discoverable-extended option, a device only the inquiry
+ * found is never connected to (names only); once the SDR hears its
+ * piconet it is a central like any other and gets the extended steps. */
+static void test_discovery_no_connect(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    g_disc.res[0] = disc_result(DISC_LAP, DISC_UAP, DISC_NAP);
+    g_disc.n = 1;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = stub_query;
+    cfg.query_ctx = &st;
+    cfg.allowed_steps = HCI_INFO_ALL;
+    cfg.sink = sink_fn;
+    cfg.sink_ctx = &sk;
+    cfg.inline_mode = 1;
+    cfg.clock = fake_clock;
+    cfg.discover = fake_discover;
+    cfg.discover_sink = disc_sink;
+    cfg.discover_sink_ctx = &dk;
+    cfg.discover_interval_ms = 30000.0;
+    cfg.discovered_exclude_steps = HCI_INFO_PRIVILEGED_STEPS;
+    bredr_active_info_t *s = bredr_active_info_create(&cfg);
+
+    bredr_active_info_poll(s);
+    CHECK_U64("found device queried once", st.calls, 1u);
+    CHECK_TRUE("name only, no connection", st.last_want == HCI_INFO_NAME);
+    CHECK_TRUE("complete without connecting", sk.last.state == BREDR_REMOTE_INFO_COMPLETE);
+    g_now = 30000.0;
+    bredr_active_info_poll(s); /* found again: still left alone */
+    CHECK_U64("not connected to on later inquiries", st.calls, 1u);
+
+    /* The SDR hears its piconet: connect for the rest. */
+    bredr_active_info_observe(s, DISC_LAP, DISC_UAP, 1);
+    CHECK_U64("extended query once the SDR hears it", st.calls, 2u);
+    CHECK_TRUE("asked for the connection steps",
+               (st.last_want & HCI_INFO_ACL_STEPS) == HCI_INFO_ACL_STEPS &&
+               !(st.last_want & HCI_INFO_NAME));
+    bredr_active_info_free(s);
+
+    /* Extended info only (no names) and the option off: nothing to ask a
+     * found device, so no target at all. */
+    memset(&st, 0, sizeof(st));
+    memset(&sk, 0, sizeof(sk));
+    g_disc.calls = 0;
+    g_now = 0.0;
+    cfg.allowed_steps = HCI_INFO_PRIVILEGED_STEPS;
+    s = bredr_active_info_create(&cfg);
+    bredr_active_info_poll(s);
+    CHECK_TRUE("no target for a found device", g_disc.calls == 1u && st.calls == 0u &&
+                                                   sk.count == 0u);
+    bredr_active_info_free(s);
+}
+
+/* Registry: a device in no piconet is its own DISCOVERABLE row; once its
+ * piconet is tracked it shows as that Central (flagged, NAP from inquiry,
+ * UAP enforced, earlier probe results kept). */
+static void test_discovery_registry(void)
+{
+    bredr_registry_t reg;
+    bredr_registry_config_t rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.promote_threshold = 1u;
+    rc.hop_solver = BREDR_HOP_SOLVER_OFF;
+    bredr_registry_init(&reg, &rc);
+
+    bredr_discovered_t d;
+    memset(&d, 0, sizeof(d));
+    d.lap = DISC_LAP;
+    d.uap = DISC_UAP;
+    d.nap = DISC_NAP;
+    d.cod = 0x240404u;
+    d.rssi = -48;
+    d.rssi_valid = 1;
+    snprintf(d.name, sizeof(d.name), "Spk");
+    CHECK_TRUE("new", bredr_registry_note_discovered(&reg, &d) == 1);
+    snprintf(d.name, sizeof(d.name), "Speaker");
+    d.name_complete = 1;
+    CHECK_TRUE("update", bredr_registry_note_discovered(&reg, &d) == 0);
+    d.name[0] = '\0';
+    d.name_complete = 0;
+    bredr_registry_note_discovered(&reg, &d); /* no name: keeps the old one */
+
+    bredr_discovered_snapshot_t ds[4];
+    size_t n = bredr_registry_get_discovered(&reg, ds, 4);
+    CHECK_U64("one discoverable row", n, 1u);
+    if (n == 1u)
+    {
+        CHECK_TRUE("row kind", ds[0].kind == ENTITY_BREDR_DISCOVERED);
+        CHECK_TRUE("row addr", strcmp(ds[0].addr_str, "BE:EF:5D:2A:3B:4C") == 0);
+        CHECK_TRUE("row name kept", strcmp(ds[0].name, "Speaker") == 0);
+        CHECK_TRUE("row fields", ds[0].total_packets == 3u && ds[0].rssi_valid &&
+                                     ds[0].rssi_db == -48.0f && ds[0].has_cod);
+    }
+    CHECK_TRUE("NAP known from inquiry", bredr_registry_nap_known(&reg, DISC_LAP, DISC_UAP));
+
+    bredr_remote_info_t ri;
+    memset(&ri, 0, sizeof(ri));
+    ri.state = BREDR_REMOTE_INFO_COMPLETE;
+    ri.have = BREDR_REMOTE_HAVE_NAME;
+    snprintf(ri.name, sizeof(ri.name), "Living Room Speaker");
+    CHECK_TRUE("remote info stored on discovered device",
+               bredr_registry_set_remote_info(&reg, DISC_LAP, DISC_UAP, &ri) == 0);
+    n = bredr_registry_get_discovered(&reg, ds, 4);
+    CHECK_TRUE("probed name wins", n == 1u &&
+                                       strcmp(ds[0].name, "Living Room Speaker") == 0);
+
+    /* Its piconet appears (peripheral traffic only): the row folds into it. */
+    bredr_event_t ev;
+    make_event(&ev, DISC_LAP, 100u);
+    TEST_ASSERT(bredr_registry_submit(&reg, &ev, NULL, NULL) == 0);
+    CHECK_U64("no discoverable row while in a piconet",
+              bredr_registry_get_discovered(&reg, ds, 4), 0u);
+    CHECK_TRUE("UAP from inquiry enforced", reg.conns[0].link->uap_valid &&
+                                                reg.conns[0].link->uap == DISC_UAP);
+    bredr_device_snapshot_t dv[4];
+    size_t nd = bredr_registry_get_devices(&reg, dv, 4);
+    const bredr_device_snapshot_t *central = NULL;
+    for (size_t i = 0; i < nd; i++)
+        if (dv[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            central = &dv[i];
+    CHECK_TRUE("central row materialized", central != NULL);
+    if (central)
+    {
+        CHECK_TRUE("central flagged", central->discoverable);
+        CHECK_TRUE("central NAP from inquiry", central->nap == DISC_NAP &&
+                                                   central->nap_source == BREDR_NAP_INQUIRY);
+        CHECK_TRUE("central keeps probe results",
+                   strcmp(central->name, "Living Room Speaker") == 0 &&
+                   central->remote.state == BREDR_REMOTE_INFO_COMPLETE);
+        CHECK_TRUE("central CoD", central->has_cod && central->cod == 0x240404u);
+    }
+
+    /* A piconet tracked before the inquiry: flagged at once. */
+    make_event(&ev, LAP, 200u);
+    TEST_ASSERT(bredr_registry_submit(&reg, &ev, NULL, NULL) == 0);
+    d.lap = LAP;
+    d.uap = UAP;
+    bredr_registry_note_discovered(&reg, &d);
+    nd = bredr_registry_get_devices(&reg, dv, 4);
+    int flagged = 0;
+    for (size_t i = 0; i < nd; i++)
+        if (dv[i].lap == LAP && dv[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            flagged = dv[i].discoverable;
+    CHECK_TRUE("existing piconet's central flagged", flagged);
+    CHECK_U64("still no discoverable rows", bredr_registry_get_discovered(&reg, ds, 4), 0u);
+    bredr_registry_free(&reg);
+}
+
 int main(void)
 {
     test_trigger_and_retry();
@@ -574,5 +915,10 @@ int main(void)
     test_local_adapter();
     test_utf8_truncation();
     test_threaded_smoke();
+    test_discovery_schedule();
+    test_discovery_preempted();
+    test_discovery_only_and_errors();
+    test_discovery_no_connect();
+    test_discovery_registry();
     return test_finish("test_bredr_active_info");
 }

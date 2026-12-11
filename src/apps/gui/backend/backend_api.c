@@ -29,6 +29,11 @@
 #include "radio_common.h"
 #include "version.h"
 
+_Static_assert(BACKEND_KIND_BREDR_DEVICE == (int)ENTITY_BREDR_DEVICE &&
+               BACKEND_KIND_BREDR_DISCOVERED == (int)ENTITY_BREDR_DISCOVERED &&
+               BACKEND_LT_SLOT_CENTRAL == (int)BREDR_DEVICE_LT_CENTRAL,
+               "backend kind constants must match the core");
+
 struct backend_session
 {
     session_t *session;
@@ -39,6 +44,7 @@ struct backend_session
     uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
     int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
     unsigned int        probes;             /* SESSION_PROBE_* */
+    unsigned int        discover_interval_s;
     int                 hci_dev;
     char                hci_addr[18];  /* preferred: follows index changes */
     backend_status_fn   status_cb;
@@ -882,13 +888,19 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 }
 
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
-                                     int probe_extended, int hci_dev,
+                                     int probe_extended, int probe_discoverable,
+                                     int probe_discoverable_extended,
+                                     int discover_interval_s, int hci_dev,
                                      const char *hci_addr)
 {
     if (!session)
         return;
     session->probes = (probe_names ? SESSION_PROBE_NAMES : 0u) |
-                      (probe_extended ? SESSION_PROBE_EXTENDED : 0u);
+                      (probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
+                      (probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
+                      (probe_discoverable_extended ? SESSION_PROBE_DISCOVERABLE_EXTENDED : 0u);
+    session->discover_interval_s =
+        discover_interval_s > 0 ? (unsigned int)discover_interval_s : 0u;
     session->hci_dev = hci_dev < 0 ? 0 : hci_dev;
     snprintf(session->hci_addr, sizeof(session->hci_addr), "%s", hci_addr ? hci_addr : "");
 }
@@ -927,6 +939,7 @@ static void backend_enable_active_info(backend_session_t *bs)
     int dev = backend_hci_dev_for_addr(bs->hci_addr);
     if (dev >= 0)
         bs->hci_dev = dev;
+    session_set_bredr_discover_interval(bs->session, bs->discover_interval_s);
     int rc = session_enable_bredr_active_info(bs->session, bs->hci_dev, bs->probes,
                                               msg, sizeof(msg));
     if (bs->status_cb)
@@ -1147,6 +1160,17 @@ static uint64_t entity_id(unsigned int ns, uint64_t core_id)
     return core_id ? ((uint64_t)ns << 32) | (core_id & 0xFFFFFFFFu) : 0u;
 }
 
+/* "<IEEE vendor> (NN:NN:UU)" for a full BD_ADDR. */
+static void backend_format_oui(backend_entity_t *e, uint32_t lap, uint8_t uap,
+                               uint16_t nap)
+{
+    uint64_t a = ((uint64_t)nap << 32) | ((uint64_t)uap << 24) | (lap & 0xFFFFFFu);
+    const char *v = bt_oui_lookup(a);
+    snprintf(e->oui, sizeof(e->oui), "%s (%02X:%02X:%02X)",
+             v ? v : bt_oui_available() ? "Unregistered" : "No OUI database",
+             (unsigned)(nap >> 8), (unsigned)(nap & 0xFFu), uap);
+}
+
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max)
 {
@@ -1161,9 +1185,10 @@ size_t backend_session_poll_entities(backend_session_t *session,
     bredr_connection_snapshot_t *bp = (bredr_connection_snapshot_t *)calloc(cap, sizeof(*bp));
     ble_device_snapshot_t       *ld = (ble_device_snapshot_t *)calloc(cap, sizeof(*ld));
     ble_connection_snapshot_t   *lp = (ble_connection_snapshot_t *)calloc(cap, sizeof(*lp));
-    if (!bd || !bp || !ld || !lp)
+    bredr_discovered_snapshot_t *dd = (bredr_discovered_snapshot_t *)calloc(cap, sizeof(*dd));
+    if (!bd || !bp || !ld || !lp || !dd)
     {
-        free(bd); free(bp); free(ld); free(lp);
+        free(bd); free(bp); free(ld); free(lp); free(dd);
         return 0u;
     }
 
@@ -1171,6 +1196,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
     size_t np = session_get_bredr_connections(s, bp, cap);
     size_t nl = session_get_ble_devices(s, ld, cap);
     size_t nq = session_get_ble_connections(s, lp, cap);
+    size_t nd = session_get_bredr_discovered(s, dd, cap);
 
     #define EMIT_BASE(e, snap, ns)                                            \
         do {                                                                  \
@@ -1198,6 +1224,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
         snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
         if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
         {
+            e->discoverable = bd[i].discoverable;
             backend_fill_active_info(e, &bd[i].remote);
             snprintf(e->device_class, sizeof(e->device_class), "%s",
                      bd[i].device_class);
@@ -1215,15 +1242,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
                      (unsigned)(bd[i].lap & 0xFFu),
                      bd[i].nap_source == BREDR_NAP_UNKNOWN ? " (NAP unknown)" : "");
             if (bd[i].nap_source != BREDR_NAP_UNKNOWN)
-            {
-                uint64_t a = ((uint64_t)bd[i].nap << 32) | ((uint64_t)bd[i].uap << 24) |
-                             (bd[i].lap & 0xFFFFFFu);
-                const char *v = bt_oui_lookup(a);
-                snprintf(e->oui, sizeof(e->oui), "%s (%02X:%02X:%02X)",
-                         v ? v : bt_oui_available() ? "Unregistered" : "No OUI database",
-                         (unsigned)(bd[i].nap >> 8), (unsigned)(bd[i].nap & 0xFFu),
-                         bd[i].uap);
-            }
+                backend_format_oui(e, bd[i].lap, bd[i].uap, bd[i].nap);
         }
     }
     for (size_t i = 0; i < np && n < cap; i++)
@@ -1280,9 +1299,32 @@ size_t backend_session_poll_entities(backend_session_t *session,
         e->lt_slot = DEVICE_LIST_LT_NONE;
     }
 
+    for (size_t i = 0; i < nd && n < cap; i++)
+    {
+        backend_entity_t *e = &out[n++];
+        memset(e, 0, sizeof(*e));
+        EMIT_BASE(e, &dd[i], BACKEND_ID_NS_BREDR);
+        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
+        snprintf(e->device, sizeof(e->device), "%s", dd[i].label);
+        snprintf(e->bdaddr, sizeof(e->bdaddr), "%s", dd[i].addr_str);
+        backend_format_oui(e, dd[i].lap, dd[i].uap, dd[i].nap);
+        snprintf(e->name, sizeof(e->name), "%s", dd[i].name);
+        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", dd[i].manufacturer);
+        snprintf(e->device_class, sizeof(e->device_class), "%s", dd[i].device_class);
+        if (dd[i].has_cod)
+            bt_cod_format_parts(dd[i].cod, e->cod_major, sizeof(e->cod_major),
+                                e->cod_minor, sizeof(e->cod_minor),
+                                e->cod_services, sizeof(e->cod_services));
+        e->tx_power = dd[i].tx_power;
+        e->tx_power_valid = dd[i].tx_power_valid;
+        e->lt_slot = DEVICE_LIST_LT_NONE;
+        e->discoverable = 1;
+        backend_fill_active_info(e, &dd[i].remote);
+    }
+
     #undef EMIT_BASE
 
-    free(bd); free(bp); free(ld); free(lp);
+    free(bd); free(bp); free(ld); free(lp); free(dd);
     return n;
 }
 

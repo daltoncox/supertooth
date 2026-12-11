@@ -102,7 +102,10 @@ static void test_defaults(void)
     CHECK_TRUE("bredr default count", o.channels >= 2u && o.channels <= 79u);
     CHECK_TRUE("default no lap", !o.lap_filter_enabled);
     CHECK_TRUE("default full clock solving on", o.full_clock_solving);
-    CHECK_TRUE("default probes off", !o.probe_names && !o.probe_extended);
+    CHECK_TRUE("default probes off", !o.probe_names && !o.probe_extended &&
+                                         !o.probe_discoverable);
+    CHECK_TRUE("default discover interval", o.discover_interval_s == 30u);
+    CHECK_TRUE("default discoverable extended off", !o.probe_discoverable_extended);
     CHECK_TRUE("default hci0", o.hci_dev == 0 && !o.list_hci);
 }
 
@@ -184,6 +187,25 @@ static void test_parse_bredr(void)
     const char *pboth[] = {"bredr", "--probe-names", "on", "--probe-extended-info", "1"};
     CHECK_TRUE("probe both", parse(&k_bredr, &o, 5, pboth) == CLI_PARSE_OK &&
                                  o.probe_names && o.probe_extended);
+    const char *pd[] = {"bredr", "--probe-discoverable", "on", "--discover-interval", "120"};
+    CHECK_TRUE("probe discoverable", parse(&k_bredr, &o, 5, pd) == CLI_PARSE_OK &&
+                                         o.probe_discoverable && !o.probe_names &&
+                                         o.discover_interval_s == 120u);
+    const char *pdx[] = {"bredr", "--probe-discoverable-extended", "on"};
+    CHECK_TRUE("probe discoverable extended", parse(&k_bredr, &o, 3, pdx) == CLI_PARSE_OK &&
+                                                  o.probe_discoverable_extended);
+    const char *pdx_bad[] = {"bredr", "--probe-discoverable-extended", "maybe"};
+    CHECK_TRUE("probe discoverable extended bad value",
+               parse(&k_bredr, &o, 3, pdx_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_bad[] = {"bredr", "--discover-interval", "45"};
+    CHECK_TRUE("discover interval outside the set",
+               parse(&k_bredr, &o, 3, pd_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_junk[] = {"bredr", "--discover-interval", "30s"};
+    CHECK_TRUE("discover interval junk",
+               parse(&k_bredr, &o, 3, pd_junk) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_le[] = {"le", "--probe-discoverable", "on"};
+    CHECK_TRUE("le --probe-discoverable rejected",
+               parse(&k_le, &o, 3, pd_le) == CLI_PARSE_EXIT_FAIL);
     const char *ai_bad[] = {"bredr", "--probe-names", "yes please"};
     CHECK_TRUE("probe names bad value",
                parse(&k_bredr, &o, 3, ai_bad) == CLI_PARSE_EXIT_FAIL);

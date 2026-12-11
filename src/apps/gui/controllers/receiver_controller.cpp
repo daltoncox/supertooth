@@ -73,6 +73,9 @@ struct RunConfig
     bool fullClockSolving;
     bool probeNames;
     bool probeExtended;
+    bool probeDiscoverable;
+    bool probeDiscoverableExtended;
+    int discoverInterval;
     int hciDev;
     QString hciAddr;
     backend_gain_t gain;
@@ -92,6 +95,10 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.fullClockSolving = c.value("fullClockSolving", true).toBool();
     r.probeNames = c.value("probeNames", false).toBool();
     r.probeExtended = c.value("probeExtended", false).toBool();
+    r.probeDiscoverable = c.value("probeDiscoverable", false).toBool();
+    r.probeDiscoverableExtended = c.value("probeDiscoverableExtended", false).toBool();
+    r.discoverInterval =
+        c.value("discoverInterval", BACKEND_DISCOVER_INTERVAL_DEFAULT_S).toInt();
     r.hciDev = qMax(0, c.value("hciDev", 0).toInt());
     r.hciAddr = c.value("hciAddr").toString();
     r.gain.hackrf_lna = c.value("hackrfLna", 24).toInt();
@@ -128,7 +135,10 @@ bool ReceiverController::start(const QVariantMap &config)
         << " acErrors=" << cfg.acErrors
         << " fullClockSolving=" << cfg.fullClockSolving
         << " probeNames=" << cfg.probeNames
-        << " probeExtended=" << cfg.probeExtended << " hci=" << cfg.hciDev
+        << " probeExtended=" << cfg.probeExtended
+        << " probeDiscoverable=" << cfg.probeDiscoverable
+        << " probeDiscoverableExtended=" << cfg.probeDiscoverableExtended
+        << " discoverInterval=" << cfg.discoverInterval << " hci=" << cfg.hciDev
         << " lna=" << cfg.gain.hackrf_lna
         << " vga=" << cfg.gain.hackrf_vga
         << " amp=" << cfg.gain.hackrf_amp
@@ -172,8 +182,11 @@ bool ReceiverController::start(const QVariantMap &config)
     backend_session_set_ac_errors(m_session, cfg.acErrors);
     backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
     backend_session_set_active_info(m_session, cfg.probeNames ? 1 : 0,
-                                    cfg.probeExtended ? 1 : 0, cfg.hciDev,
-                                    cfg.hciAddr.toUtf8().constData());
+                                    cfg.probeExtended ? 1 : 0,
+                                    cfg.probeDiscoverable ? 1 : 0,
+                                    cfg.probeDiscoverableExtended ? 1 : 0,
+                                    cfg.discoverInterval,
+                                    cfg.hciDev, cfg.hciAddr.toUtf8().constData());
     backend_session_set_status_cb(m_session, &statusTrampoline, this);
 
     /* A prior run's worker is always joined and released by onFinish() before
@@ -382,6 +395,7 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("id"), (qint64)e->id);
         m.insert(QStringLiteral("kind"), e->kind);
         m.insert(QStringLiteral("inquiry"), e->inquiry != 0);
+        m.insert(QStringLiteral("discoverable"), e->discoverable != 0);
         m.insert(QStringLiteral("proto"), QString::fromUtf8(e->proto));
         m.insert(QStringLiteral("device"), QString::fromUtf8(e->device));
         m.insert(QStringLiteral("addr"), QString::fromUtf8(e->addr));

@@ -29,7 +29,18 @@ Rectangle {
     // --probe-extended-info.
     property bool probeNames: false
     property bool probeExtended: false
-    readonly property bool anyProbe: probeNames || probeExtended
+    // Probe Discoverable: while no probe is due, the adapter runs an HCI
+    // inquiry every discoverInterval seconds (no privileges needed); found
+    // devices get the probes above too. Off by default, matching
+    // --probe-discoverable / --discover-interval (default 30 s).
+    property bool probeDiscoverable: false
+    readonly property var discoverIntervals: [10, 30, 60, 120, 300]
+    readonly property var discoverIntervalLabels: ["10 s", "30 s", "1 min", "2 min", "5 min"]
+    property int discoverInterval: 30
+    // Connect to found devices for the extended probe too (off by default,
+    // matching --probe-discoverable-extended): needs both switches above.
+    property bool probeDiscoverableExtended: false
+    readonly property bool anyProbe: probeNames || probeExtended || probeDiscoverable
     // Local adapters [{devId, name, addr, up, label}] (set by Main.qml from
     // ReceiverController.hciAdapters()); hciDev is the selected devId.
     property var hciAdapters: []
@@ -174,6 +185,10 @@ Rectangle {
             fullClockSolving: fullClockSolving,
             probeNames: probeNames && hciAdapters.length > 0,
             probeExtended: probeExtended && hciAdapters.length > 0,
+            probeDiscoverable: probeDiscoverable && hciAdapters.length > 0,
+            discoverInterval: discoverInterval,
+            probeDiscoverableExtended: probeDiscoverableExtended && probeDiscoverable &&
+                                       probeExtended,
             hciDev: hciDev,
             hciAddr: hciAddr,
             hackrfLna: hackrfLna,
@@ -592,6 +607,69 @@ Rectangle {
                             if (checked)
                                 root.refreshHciAdapters()
                         }
+                    }
+
+                    Label {
+                        text: qsTr("Probe Discoverable")
+                        color: "#cccccc"
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+
+                        Switch {
+                            id: probeDiscoverableSwitch
+                            enabled: !root.running && root.sessionTypeIndex !== 1 &&
+                                     root.hciAdapters.length > 0
+                            checked: root.probeDiscoverable
+                            text: checked ? qsTr("On") : qsTr("Off")
+                            ToolTip.visible: hovered
+                            ToolTip.text: qsTr("While no probe is due, scan for discoverable "
+                                               + "devices (HCI inquiry, 10.24 s per scan)")
+
+                            onToggled: {
+                                root.probeDiscoverable = checked
+                                if (checked)
+                                    root.refreshHciAdapters()
+                            }
+                        }
+
+                        LabeledComboBox {
+                            id: discoverIntervalCombo
+                            Layout.preferredWidth: 120
+                            label: qsTr("Scan every")
+                            labelFill: "#252526"
+                            enabled: !root.running && root.probeDiscoverable &&
+                                     root.sessionTypeIndex !== 1
+                            model: root.discoverIntervalLabels
+                            currentIndex: Math.max(0, root.discoverIntervals.indexOf(root.discoverInterval))
+
+                            onActivated: function (index) {
+                                root.discoverInterval = root.discoverIntervals[index]
+                            }
+                        }
+
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    Label {
+                        text: qsTr("Extended Info for Discoverable")
+                        color: "#cccccc"
+                    }
+
+                    Switch {
+                        id: probeDiscoverableExtendedSwitch
+                        enabled: !root.running && root.sessionTypeIndex !== 1 &&
+                                 root.probeDiscoverable && root.probeExtended
+                        checked: root.probeDiscoverableExtended
+                        text: checked ? qsTr("On") : qsTr("Off")
+                        ToolTip.visible: hovered
+                        ToolTip.text: qsTr("Connect to devices the scan finds to read their "
+                                           + "version and features (off: never connect to a "
+                                           + "device the SDR has not heard)")
+
+                        onToggled: root.probeDiscoverableExtended = checked
                     }
 
                     // Adapter selector + refresh (re-enumerates hciN, e.g.

@@ -58,6 +58,13 @@ public:
      *                 adapter (false; no privileges needed)
      *  - probeExtended  also read LMP version / manufacturer / features
      *                 (false; may show a polkit prompt)
+     *  - probeDiscoverable  HCI inquiry for discoverable devices while no
+     *                 probe is due (false; no privileges needed)
+     *  - probeDiscoverableExtended  also connect to found devices for the
+     *                 extended probe (false: never connect to a device only
+     *                 the inquiry found)
+     *  - discoverInterval  seconds between inquiries: 10, 30, 60, 120 or
+     *                 300 (30)
      *  - hciDev       adapter index N of hciN for the probes (0)
      *  - hciAddr      its address; preferred, since a USB adapter's index
      *                 changes when the kernel resets it or it is replugged
@@ -78,7 +85,7 @@ signals:
     void runningChanged();
     void errorOccurred(const QString &message);
     /** Outcome of opening the probe adapter: ok = false when a requested
-     *  probe is unavailable (namesOnly = names still run). */
+     *  probe is unavailable (namesOnly = the others still run). */
     void activeInfoStatus(bool ok, bool namesOnly, const QString &message);
 
 private:

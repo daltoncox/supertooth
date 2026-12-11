@@ -36,6 +36,7 @@
 #include "ble_bitstream_decoder.h"
 #include "ble_display.h"
 #include "bredr_display.h"
+#include "bt_assigned_numbers.h"
 #include "cli_options.h"
 #include "file.h"
 #include "session.h"
@@ -169,6 +170,27 @@ static void handle_remote_info(uint32_t lap, uint8_t uap,
     app_output_lock();
     if (app_active_info_report(stdout, lap, uap, info))
         fflush(stdout);
+    app_output_unlock();
+}
+
+static void handle_discovered(const bredr_discovered_t *d, void *user)
+{
+    (void)user;
+    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+        return;
+    char cod[DEVICE_COD_MAX] = "";
+    if (d->cod)
+        bt_cod_format(d->cod, cod, sizeof(cod));
+    char rssi[16] = "";
+    if (d->rssi_valid)
+        snprintf(rssi, sizeof(rssi), "  %d dBm", d->rssi);
+    app_output_lock();
+    printf("[discoverable] %02X:%02X:%02X:%02X:%02X:%02X%s%s%s%s%s%s\n",
+           (unsigned)(d->nap >> 8), (unsigned)(d->nap & 0xFFu), d->uap,
+           (unsigned)((d->lap >> 16) & 0xFFu), (unsigned)((d->lap >> 8) & 0xFFu),
+           (unsigned)(d->lap & 0xFFu), d->name[0] ? "  \"" : "", d->name,
+           d->name[0] ? "\"" : "", cod[0] ? "  " : "", cod, rssi);
+    fflush(stdout);
     app_output_unlock();
 }
 
@@ -507,11 +529,22 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     if (mode_decodes_bredr(mode))
     {
         printf("AC errors   : %u\n", g_opts.ac_errors);
-        if (g_opts.probe_names || g_opts.probe_extended)
-            printf("Probing     : %s%s%s (hci%d)\n",
-                   g_opts.probe_names ? "names" : "",
-                   g_opts.probe_names && g_opts.probe_extended ? " + " : "",
-                   g_opts.probe_extended ? "extended info" : "", g_opts.hci_dev);
+        if (g_opts.probe_names || g_opts.probe_extended || g_opts.probe_discoverable)
+        {
+            char what[96] = "";
+            if (g_opts.probe_names)
+                snprintf(what, sizeof(what), "names");
+            if (g_opts.probe_extended)
+                snprintf(what + strlen(what), sizeof(what) - strlen(what), "%sextended info",
+                         what[0] ? " + " : "");
+            if (g_opts.probe_discoverable)
+                snprintf(what + strlen(what), sizeof(what) - strlen(what),
+                         "%sdiscoverable (every %u s%s)", what[0] ? " + " : "",
+                         g_opts.discover_interval_s,
+                         g_opts.probe_discoverable_extended && g_opts.probe_extended
+                             ? ", extended info too" : "");
+            printf("Probing     : %s (hci%d)\n", what, g_opts.hci_dev);
+        }
         else
             printf("Probing     : off\n");
     }
@@ -615,10 +648,19 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
         session_set_bredr_full_clock_solving(session, g_opts.full_clock_solving);
         const unsigned int probes =
             (g_opts.probe_names ? SESSION_PROBE_NAMES : 0u) |
-            (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u);
+            (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
+            (g_opts.probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
+            (g_opts.probe_discoverable_extended ? SESSION_PROBE_DISCOVERABLE_EXTENDED : 0u);
+        if (g_opts.probe_discoverable_extended &&
+            !(g_opts.probe_discoverable && g_opts.probe_extended))
+            fprintf(stderr, "Warning: --probe-discoverable-extended needs "
+                            "--probe-discoverable on and --probe-extended-info on; "
+                            "ignored\n");
         if (probes)
         {
+            session_set_bredr_discover_interval(session, g_opts.discover_interval_s);
             session_set_bredr_remote_info_cb(session, handle_remote_info, NULL);
+            session_set_bredr_discovered_cb(session, handle_discovered, NULL);
             /* Extended info may show a polkit prompt (pkexec) before
              * capture starts. */
             char msg[320];
@@ -628,8 +670,8 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
             if (rc == 0)
                 printf("Probing     : %s\n\n", msg);
             else if (rc > 0)
-                fprintf(stderr, "Warning: extended info disabled, probing names "
-                                "only: %s\n\n", msg);
+                fprintf(stderr, "Warning: extended info disabled, other probes "
+                                "go on: %s\n\n", msg);
             else
                 fprintf(stderr, "Warning: probing disabled: %s\n\n", msg);
         }

@@ -55,6 +55,7 @@ typedef enum {
     ENTITY_BREDR_CONNECTION,   /**< BR/EDR connection identified by LAP.               */
     ENTITY_BLE_DEVICE,         /**< LE advertiser (broadcasting device).               */
     ENTITY_BLE_CONNECTION,     /**< LE connection (identified by AA).                  */
+    ENTITY_BREDR_DISCOVERED,   /**< BR/EDR device found by HCI inquiry, in no piconet. */
 } entity_kind_t;
 
 /* ---------------------------------------------------------------------------
@@ -138,6 +139,7 @@ typedef struct {
 #define BREDR_NAP_LOCAL   1 /**< a local adapter's own address */
 #define BREDR_NAP_FHS     2 /**< from an FHS packet the device sent */
 #define BREDR_NAP_HCI     3 /**< reported by the Linux HCI driver (ground truth) */
+#define BREDR_NAP_INQUIRY 4 /**< from an HCI inquiry response (ground truth) */
 
 /* ---------------------------------------------------------------------------
  * BR/EDR device (connection member)
@@ -171,6 +173,8 @@ typedef struct {
     /** Central only: its identity from active info collection (state NONE
      *  when off, or when collected for a different UAP). */
     bredr_remote_info_t remote;
+    /** Central only: it answered an HCI inquiry (is discoverable). */
+    int      discoverable;
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -208,6 +212,30 @@ typedef struct {
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
 } bredr_connection_snapshot_t;
+
+/* ---------------------------------------------------------------------------
+ * BR/EDR discoverable device (found by HCI inquiry, in no tracked piconet)
+ * ---------------------------------------------------------------------------*/
+
+typedef struct {
+    ENTITY_COMMON_FIELDS;          /**< addr_str: full "NN:NN:UU:LL:LL:LL";
+                                        rssi: the adapter's inquiry RSSI;
+                                        total_packets: inquiry responses */
+
+    uint32_t lap;
+    uint8_t  uap;
+    uint16_t nap;
+    uint32_t cod;                  /**< Class of Device */
+    int      has_cod;
+    char     device_class[DEVICE_COD_MAX];
+    /** Name: from active info collection, else the inquiry's EIR name. */
+    char     name[DEVICE_NAME_MAX];
+    char     manufacturer[DEVICE_MANUF_MAX]; /**< from the LMP version */
+    int8_t   tx_power;             /**< EIR Tx Power Level dBm */
+    int      tx_power_valid;
+    /** Identity from active info collection (state NONE when off). */
+    bredr_remote_info_t remote;
+} bredr_discovered_snapshot_t;
 
 /* ---------------------------------------------------------------------------
  * LE device (advertiser)

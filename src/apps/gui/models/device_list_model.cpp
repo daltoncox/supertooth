@@ -32,6 +32,7 @@ QHash<int, QByteArray> DeviceListModel::roleNames() const
         {PacketsSeenRole, "packetsSeen"},
         {PacketRateRole,  "packetRate"},
         {DeviceIdRole,    "deviceId"},
+        {DiscoverableRole, "discoverable"},
     };
 }
 
@@ -64,6 +65,9 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
     case PacketsSeenRole: return QVariant::fromValue(r.packetsSeen);
     case PacketRateRole:  return QVariant::fromValue(r.lastRate);
     case DeviceIdRole:    return r.id;
+    case DiscoverableRole:
+        return r.discoverable != 0 && r.node.kind == BACKEND_KIND_BREDR_DEVICE &&
+               r.node.lt_slot == BACKEND_LT_SLOT_CENTRAL;
     }
     return {};
 }
@@ -108,6 +112,7 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.afhMap = m.value(QStringLiteral("afhMap")).toString();
     r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
     r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
+    r.discoverable = m.value(QStringLiteral("discoverable")).toBool() ? 1 : 0;
     r.activeStatus = m.value(QStringLiteral("activeStatus")).toString();
     r.lmpVersion = m.value(QStringLiteral("lmpVersion")).toString();
     r.lmpFeatures = m.value(QStringLiteral("lmpFeatures")).toList();
@@ -163,7 +168,8 @@ void DeviceListModel::emitAllRowsChanged()
     emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
                      {RssiRole, ProtoRole, TypeRole, AddrRole, DeviceRole,
                       IdentifierRole, FirstSeenRole, LastSeenRole,
-                      PacketsSeenRole, PacketRateRole, DeviceIdRole});
+                      PacketsSeenRole, PacketRateRole, DeviceIdRole,
+                      DiscoverableRole});
 }
 
 bool DeviceListModel::hasSameIds(const QVector<Row> &next) const
@@ -343,8 +349,13 @@ QVariantList DeviceListModel::detailFor(int index) const
     else
     {
         add(QStringLiteral("Address"), r.addr);
+        if (!r.oui.isEmpty())
+            add(QStringLiteral("OUI"), r.oui);
     }
     add(QStringLiteral("Device"), r.device);
+    if (r.discoverable)
+        add(QStringLiteral("Discoverable"),
+            QStringLiteral("yes (answered an inquiry from the local adapter)"));
     if (!r.displayName.isEmpty())
         add(QStringLiteral("Device Name"), r.displayName);
     if (!r.manufacturer.isEmpty())
@@ -369,16 +380,24 @@ QVariantList DeviceListModel::detailFor(int index) const
     if (r.txPowerValid)
         add(QStringLiteral("Tx Power"),
             QString::number(r.txPower) + QStringLiteral(" dBm"));
-    add(QStringLiteral("RSSI (1s avg)"),
+    const bool inquiryRow = r.node.kind == BACKEND_KIND_BREDR_DISCOVERED;
+    add(inquiryRow ? QStringLiteral("RSSI (adapter)") : QStringLiteral("RSSI (1s avg)"),
         r.rssiValid ? QString::number(r.rssiDb, 'f', 1) + QStringLiteral(" dBm")
                     : QStringLiteral("--"));
-    add(QStringLiteral("Packets seen"), QVariant::fromValue(r.packetsSeen));
-    add(QStringLiteral("Packet rate"),
-        QString::number(r.lastRate) + QStringLiteral("/s"));
+    if (inquiryRow)
+    {
+        add(QStringLiteral("Inquiry responses"), QVariant::fromValue(r.packetsSeen));
+    }
+    else
+    {
+        add(QStringLiteral("Packets seen"), QVariant::fromValue(r.packetsSeen));
+        add(QStringLiteral("Packet rate"),
+            QString::number(r.lastRate) + QStringLiteral("/s"));
+    }
     add(QStringLiteral("First seen"), formatLastSeen(r.firstSeenMs));
     add(QStringLiteral("Last seen"),  formatLastSeen(r.lastSeenMs));
 
-    /* Probe results (Central rows only). */
+    /* Probe results (Central and discoverable rows). */
     if (!r.activeStatus.isEmpty())
     {
         add(QStringLiteral("Active info"), r.activeStatus);

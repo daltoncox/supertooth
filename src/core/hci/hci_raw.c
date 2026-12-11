@@ -87,8 +87,15 @@ int hci_parse_event(const uint8_t *pkt, size_t len, hci_event_t *ev)
 
     memset(ev, 0, sizeof(*ev));
     ev->code = code;
+    ev->params = p;
+    ev->params_len = plen;
     switch (code)
     {
+    case HCI_EV_INQUIRY_COMPLETE:
+        if (plen < 1u)
+            return -1;
+        ev->status = p[0];
+        break;
     case HCI_EV_CMD_STATUS:
         if (plen < 4u)
             return -1;

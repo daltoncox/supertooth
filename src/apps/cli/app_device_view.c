@@ -53,6 +53,7 @@ typedef struct
     unsigned int  packet_rate;
     char    clock[16];                      /* BR/EDR piconet: full clock */
     char    afh[16];                        /* BR/EDR piconet: AFH channels */
+    bool    discoverable;                   /* BR/EDR Central answered an inquiry */
     char    type[32];                       /* derived Type column */
     char    identifier[96];                 /* derived Identifier column */
 } dev_entity_t;
@@ -79,6 +80,11 @@ static void derive_labels(dev_entity_t *e)
              device_list_type_label(&e->node, e->addr_type));
     device_list_identifier(&e->node, e->addr, e->device, e->name,
                            e->identifier, sizeof(e->identifier));
+    if (e->discoverable)
+    {
+        size_t len = strlen(e->identifier);
+        snprintf(e->identifier + len, sizeof(e->identifier) - len, " [disc]");
+    }
 }
 
 static void fmt_rssi(int valid, float db, char *out, size_t n)
@@ -176,9 +182,10 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     bredr_connection_snapshot_t *bp = calloc(cap, sizeof(*bp));
     ble_device_snapshot_t       *ld = calloc(cap, sizeof(*ld));
     ble_connection_snapshot_t   *lp = calloc(cap, sizeof(*lp));
-    if (!bd || !bp || !ld || !lp)
+    bredr_discovered_snapshot_t *dd = calloc(cap, sizeof(*dd));
+    if (!bd || !bp || !ld || !lp || !dd)
     {
-        free(bd); free(bp); free(ld); free(lp);
+        free(bd); free(bp); free(ld); free(lp); free(dd);
         return 0u;
     }
 
@@ -186,6 +193,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
     size_t np = session_get_bredr_connections(v->session, bp, cap);
     size_t nl = session_get_ble_devices(v->session, ld, cap);
     size_t nq = session_get_ble_connections(v->session, lp, cap);
+    size_t nd = session_get_bredr_discovered(v->session, dd, cap);
 
     size_t n = 0u;
 
@@ -200,6 +208,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         /* Device snapshots always belong to a live connection (ids >= 1). */
         e->node.group_id = bd[i].connection_id;
         e->node.lt_slot = (int)bd[i].lt_addr;
+        e->discoverable = bd[i].discoverable != 0;
         snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
         snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
         e->rssi_valid = bd[i].rssi_valid; e->rssi_db = bd[i].rssi_db;
@@ -268,12 +277,31 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         e->packet_rate = lp[i].packet_rate;
     }
 
+    for (size_t i = 0; i < nd && n < cap; i++)
+    {
+        dev_entity_t *e = &out[n++];
+        memset(e, 0, sizeof(*e));
+        e->node.id = dd[i].id; e->node.kind = dd[i].kind;
+        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
+        e->node.lt_slot = DEVICE_LIST_LT_NONE; /* in no piconet */
+        snprintf(e->addr, sizeof(e->addr), "%s", dd[i].addr_str);
+        snprintf(e->device, sizeof(e->device), "%s", dd[i].label);
+        snprintf(e->name, sizeof(e->name), "%s", dd[i].name);
+        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", dd[i].manufacturer);
+        snprintf(e->device_class, sizeof(e->device_class), "%s", dd[i].device_class);
+        e->rssi_valid = dd[i].rssi_valid; e->rssi_db = dd[i].rssi_db;
+        e->first_seen_ms = dd[i].first_seen_ms;
+        e->last_seen_ms = dd[i].last_seen_ms;
+        e->total_packets = dd[i].total_packets;
+        e->packet_rate = dd[i].packet_rate;
+    }
+
     /* Provisional identifiers (tree tails all ├─) for sorting; the comparator
      * orders grouped rows by linkage, never by these prefixes. */
     for (size_t i = 0; i < n; i++)
         derive_labels(&out[i]);
 
-    free(bd); free(bp); free(ld); free(lp);
+    free(bd); free(bp); free(ld); free(lp); free(dd);
     return n;
 }
 

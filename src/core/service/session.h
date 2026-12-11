@@ -39,6 +39,8 @@ typedef void (*session_bredr_packet_fn)(const bredr_event_t *event,
 typedef void (*session_bredr_remote_info_fn)(uint32_t lap, uint8_t uap,
                                              const bredr_remote_info_t *info,
                                              void *user);
+/** A discoverable device found by inquiry for the first time. */
+typedef void (*session_bredr_discovered_fn)(const bredr_discovered_t *d, void *user);
 
 typedef struct {
     radio_device_type_t device_type;
@@ -203,10 +205,13 @@ typedef struct session {
     bredr_active_info_t *active_info;
     session_bredr_remote_info_fn remote_info_cb;
     void                *remote_info_user;
+    session_bredr_discovered_fn discovered_cb;
+    void                *discovered_user;
     /* This machine's adapters (session_enable_bredr()): their piconets are
      * labelled and UAP-seeded by the registry, and never probed. */
     uint32_t             local_laps[BREDR_REGISTRY_MAX_LOCAL];
     size_t               local_lap_count;
+    unsigned int         discover_interval_s; /**< 0 = default */
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -222,17 +227,46 @@ void session_set_bredr_full_clock_solving(session_t *session, bool on);
 #define SESSION_PROBE_NAMES    0x1u /**< Remote Name Request (no privileges) */
 #define SESSION_PROBE_EXTENDED 0x2u /**< LMP version, manufacturer, features
                                          (ACL link: needs CAP_NET_RAW) */
+#define SESSION_PROBE_DISCOVERABLE 0x4u /**< periodic HCI inquiry for
+                                             discoverable devices (no
+                                             privileges); found devices get
+                                             the name probe too */
+#define SESSION_PROBE_DISCOVERABLE_EXTENDED 0x8u /**< with DISCOVERABLE and
+                                             EXTENDED: found devices also get
+                                             the extended probe (an ACL
+                                             connection); off = never
+                                             connected to (until the SDR hears
+                                             their piconet) */
+
+/** Inquiry intervals offered (seconds, end of one inquiry to the start of
+ *  the next; each inquiry lasts 10.24 s). */
+#define SESSION_DISCOVER_INTERVALS {10u, 30u, 60u, 120u, 300u}
+#define SESSION_DISCOVER_INTERVAL_DEFAULT_S 30u
+
+/** Whether @p seconds is one of SESSION_DISCOVER_INTERVALS. */
+bool session_discover_interval_valid(unsigned int seconds);
+
+/** Inquiry interval for SESSION_PROBE_DISCOVERABLE (one of
+ *  SESSION_DISCOVER_INTERVALS; others select the default). Call before
+ *  session_enable_bredr_active_info(). */
+void session_set_bredr_discover_interval(session_t *session, unsigned int seconds);
 
 /**
  * Active Info Collection: once a piconet central's LAP+UAP is recovered,
  * query it over local adapter hci@p hci_dev and attach the result to its
  * connection snapshot (see bredr_active_info.h). @p probes picks what is
- * collected (SESSION_PROBE_*). Opens the adapter now; only
- * SESSION_PROBE_EXTENDED may show a polkit prompt (see hci_backend.h).
- * When extended info cannot get privileges, names (if requested) go on.
+ * collected (SESSION_PROBE_*). With SESSION_PROBE_DISCOVERABLE the adapter
+ * also runs inquiries while no query is due; found devices are listed
+ * (session_get_bredr_discovered()) and asked for their name; the extended
+ * probe connects to them only with SESSION_PROBE_DISCOVERABLE_EXTENDED (a
+ * found device whose piconet the SDR hears is a central like any other).
+ * Opens the
+ * adapter now; only SESSION_PROBE_EXTENDED may show a polkit prompt (see
+ * hci_backend.h). When extended info cannot get privileges, names and
+ * discovery (if requested) go on.
  * @p msg (optional) receives a one-line status: the access mode in use, or
  * why a probe is unavailable. Returns 0 when everything requested is
- * enabled, 1 when only part of it is (names without extended info), -1
+ * enabled, 1 when only part of it is (e.g. names without extended info), -1
  * when nothing is (the session runs on without it). Call before
  * session_run().
  */
@@ -244,6 +278,12 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
  *  worker thread, after the registry has it). Call before session_run(). */
 void session_set_bredr_remote_info_cb(session_t *session,
                                       session_bredr_remote_info_fn cb, void *user);
+
+/** Be told when SESSION_PROBE_DISCOVERABLE finds a device for the first
+ *  time (probe worker thread, after the registry has it). Call before
+ *  session_run(). */
+void session_set_bredr_discovered_cb(session_t *session,
+                                     session_bredr_discovered_fn cb, void *user);
 
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
@@ -327,6 +367,9 @@ size_t session_get_bredr_devices(const session_t *session,
                                  bredr_device_snapshot_t *out, size_t max);
 size_t session_get_bredr_connections(const session_t *session,
                                      bredr_connection_snapshot_t *out, size_t max);
+/** Discoverable devices (HCI inquiry) in no tracked piconet. */
+size_t session_get_bredr_discovered(const session_t *session,
+                                    bredr_discovered_snapshot_t *out, size_t max);
 size_t session_get_ble_devices(const session_t *session,
                                ble_device_snapshot_t *out, size_t max);
 size_t session_get_ble_connections(const session_t *session,
