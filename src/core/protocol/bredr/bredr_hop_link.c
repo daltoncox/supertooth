@@ -164,7 +164,7 @@ static int candidate_hyps(const bredr_link_t *link, uint8_t *uap, uint8_t *off)
 void bredr_link_hop_observe(bredr_link_t *link, const bredr_event_t *event,
                             uint32_t slot, int lock_ok)
 {
-    if (!link || !event || !event->frame.has_header ||
+    if (!link || !event || !event->frame.has_header || link->hop_disabled ||
         bredr_lap_is_inquiry(link->lap) ||
         event->meta.channel_index >= BREDR_HOP_CHANNELS)
         return;
@@ -334,6 +334,8 @@ void bredr_link_hop_apply(bredr_link_t *link, const bredr_hop_job_t *job)
     if (!link || !job)
         return;
     link->hop_job_pending = 0;
+    if (link->hop_disabled)
+        return;
     if (job->gen != link->hop_gen || job->nhyp != link->hop_nhyp ||
         job->tracked != link->hop_window_tracked)
         return;

@@ -170,6 +170,9 @@ typedef struct
     uint32_t hop_base;
     bredr_hop_addr_t hop_addr;
     int hop_uap_solved; /**< the UAP was chosen by hop evidence */
+    /** No hop analysis on this link: it is one of our own adapters'
+     * piconets (set by the registry), whose clock we never need to solve. */
+    int hop_disabled;
     /** LOCKED verification: packets and basic hits in the current window,
      * and consecutive windows with (almost) no hits. */
     int hop_ver_n, hop_ver_hits, hop_ver_bad;

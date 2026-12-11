@@ -184,11 +184,57 @@ static void test_local_piconet_fhs(void)
     bredr_registry_free(&reg);
 }
 
+/* Our adapters' piconets are never hop-solved: the flag is set when the
+ * LAP is promoted after the adapter is registered, and when the adapter is
+ * registered after the LAP is already tracked; other LAPs are untouched. */
+static void test_local_piconet_not_hop_solved(void)
+{
+    bredr_registry_t reg;
+    bredr_registry_config_t rc;
+    memset(&rc, 0, sizeof(rc));
+    rc.promote_threshold = 1u;
+    rc.hop_solver = BREDR_HOP_SOLVER_INLINE;
+    bredr_registry_init(&reg, &rc);
+    bredr_local_adapter_t a;
+    memset(&a, 0, sizeof(a));
+    a.lap = 0xACE9C4u;
+    a.uap = 0xA9u;
+    bredr_registry_set_local_adapters(&reg, &a, 1);
+
+    bredr_event_t ev;
+    make_event(&ev, a.lap, 100u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    make_event(&ev, LAP, 110u);
+    bredr_registry_submit(&reg, &ev, NULL, NULL);
+    CHECK_U64("both promoted", reg.conns_count, 2u);
+    for (size_t i = 0; i < reg.conns_count; i++)
+    {
+        int local = reg.conns[i].link->lap == a.lap;
+        CHECK(reg.conns[i].link->hop_disabled == local, "LAP %06X: hop_disabled %d",
+              (unsigned)reg.conns[i].link->lap, reg.conns[i].link->hop_disabled);
+    }
+
+    /* Registering an adapter later turns it off on its existing piconet;
+     * dropping it turns it back on. */
+    bredr_local_adapter_t b = a;
+    b.lap = LAP;
+    b.uap = UAP;
+    bredr_registry_set_local_adapters(&reg, &b, 1);
+    for (size_t i = 0; i < reg.conns_count; i++)
+    {
+        int local = reg.conns[i].link->lap == LAP;
+        CHECK(reg.conns[i].link->hop_disabled == local, "re-registered %06X: %d",
+              (unsigned)reg.conns[i].link->lap, reg.conns[i].link->hop_disabled);
+    }
+    bredr_registry_free(&reg);
+}
+
 int main(void)
 {
     test_parse();
     test_extract();
     test_registry_learns_nap();
     test_local_piconet_fhs();
+    test_local_piconet_not_hop_solved();
     return test_finish("test_fhs");
 }

@@ -116,7 +116,7 @@ static void *hop_thread_main(void *arg)
 /* Hand @p c's next full window to the solver (caller holds the lock). */
 static void hop_dispatch(bredr_registry_t *r, bredr_connection_t *c)
 {
-    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_OFF)
+    if (r->cfg.hop_solver == BREDR_HOP_SOLVER_OFF || c->link->hop_disabled)
         return;
     bredr_hop_job_t job;
     if (!bredr_link_hop_take_job(c->link, &job))
@@ -248,6 +248,17 @@ static int local_find(const bredr_registry_t *r, uint32_t lap)
     return -1;
 }
 
+/* Our own adapter's piconet: never hop-solve it. Its clock is our
+ * controller's, so solving it only costs CPU (and it would show as
+ * "solving" for as long as the adapter is paging). */
+static void apply_local_hop_policy(bredr_connection_t *c)
+{
+    int local = c->local_idx >= 0;
+    if (local && !c->link->hop_disabled)
+        bredr_link_hop_reset(c->link);
+    c->link->hop_disabled = local;
+}
+
 /* Ground-truth UAP for @p lap: a local adapter's, else a confirmed one. */
 static int known_uap_for(const bredr_registry_t *r, uint32_t lap)
 {
@@ -305,6 +316,7 @@ void bredr_registry_set_local_adapters(bredr_registry_t *r,
     {
         r->conns[i].local_idx = local_find(r, r->conns[i].link->lap);
         r->conns[i].known_uap = known_uap_for(r, r->conns[i].link->lap);
+        apply_local_hop_policy(&r->conns[i]);
     }
     UNLOCK(r);
 }
@@ -385,6 +397,7 @@ static bredr_connection_t *conn_create(bredr_registry_t *r, uint32_t lap)
     c->connection_id = r->next_id++;
     c->local_idx = local_find(r, link->lap);
     c->known_uap = known_uap_for(r, link->lap);
+    apply_local_hop_policy(c);
     c->discovered = disc_find_lap(r, link->lap) != NULL;
     return c;
 }
