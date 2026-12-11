@@ -38,6 +38,9 @@ struct hci_backend {
     int helper_dead;
     long pid;
     _Atomic int cancel;
+    int inq_mode;           /* mode in effect at the last inquiry (-1 unknown) */
+    int inq_mode_noted;     /* last value reported by take_inquiry_note */
+    int inq_mode_restored;  /* this inquiry's mode was restored by us */
 };
 
 const char *hci_backend_kind_name(hci_backend_kind_t kind)
@@ -400,6 +403,8 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
     b->fd = -1;
     b->ka_fd = -1;
     b->sock = -1;
+    b->inq_mode = -1;
+    b->inq_mode_noted = -1;
     atomic_init(&b->cancel, 0);
     char why[160] = "";
 
@@ -540,6 +545,80 @@ uint32_t hci_backend_query(hci_backend_t *b, const hci_bdaddr_t *addr,
                           b->kind == HCI_BACKEND_IN_PROCESS, &o, info);
 }
 
+/* Write the inquiry mode on the privileged socket: here, or in the helper. */
+static uint8_t write_inquiry_mode(hci_backend_t *b, uint8_t mode)
+{
+    if (b->kind == HCI_BACKEND_IN_PROCESS && b->fd >= 0)
+        return hci_write_inquiry_mode(b->fd, mode);
+    if (b->kind != HCI_BACKEND_HELPER || b->helper_dead || b->sock < 0)
+        return HCI_STATUS_LOCAL_IO;
+    hci_helper_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.magic = HCI_HELPER_MAGIC;
+    req.dev_id = b->dev_id;
+    req.want = HCI_HELPER_WANT_INQUIRY_MODE | mode;
+    hci_helper_response_t resp;
+    if (send_full(b->sock, &req, sizeof(req)) != 0 ||
+        read_full(b, b->sock, &resp, sizeof(resp), 10000, 3000) != 0 ||
+        resp.magic != HCI_HELPER_MAGIC)
+    {
+        b->helper_dead = 1;
+        return HCI_STATUS_LOCAL_IO;
+    }
+    /* An older helper treats it as an empty query: completed 0, mode unchanged
+     * (the read-back below tells). */
+    return (uint8_t)resp.completed;
+}
+
+/* Make inquiry responses carry EIR (names) when the adapter allows it. */
+static void ensure_extended_inquiry(hci_backend_t *b, int fd)
+{
+    b->inq_mode_restored = 0;
+    int mode = hci_read_inquiry_mode(fd);
+    if (mode >= 0 && mode != HCI_INQUIRY_MODE_EXTENDED &&
+        b->kind != HCI_BACKEND_NAME_ONLY &&
+        write_inquiry_mode(b, HCI_INQUIRY_MODE_EXTENDED) == 0u)
+    {
+        int now = hci_read_inquiry_mode(fd);
+        b->inq_mode_restored = now == HCI_INQUIRY_MODE_EXTENDED;
+        mode = now;
+    }
+    b->inq_mode = mode;
+}
+
+int hci_backend_take_inquiry_note(hci_backend_t *b, char *buf, size_t len)
+{
+    if (!b || !buf || len == 0u)
+        return 0;
+    const int restored = b->inq_mode_restored;
+    b->inq_mode_restored = 0;
+    if (!restored && (b->inq_mode == b->inq_mode_noted || b->inq_mode < 0))
+        return 0;
+    /* Fine from the start: nothing to say. */
+    const int quiet = !restored && b->inq_mode == HCI_INQUIRY_MODE_EXTENDED &&
+                      b->inq_mode_noted < 0;
+    b->inq_mode_noted = b->inq_mode;
+    if (quiet)
+        return 0;
+    if (restored)
+        snprintf(buf, len,
+                 "hci%d had fallen back to standard inquiry mode (no names in "
+                 "responses, likely a controller reset): restored extended mode",
+                 b->dev_id);
+    else if (b->inq_mode == HCI_INQUIRY_MODE_EXTENDED)
+        snprintf(buf, len, "hci%d: extended inquiry mode (names from responses)",
+                 b->dev_id);
+    else
+        snprintf(buf, len,
+                 "hci%d is in %s inquiry mode: responses carry no names, so each "
+                 "found device is paged for its name (the SDR then sees a piconet "
+                 "on its LAP). Restoring it needs privileges (enable extended "
+                 "info), or re-power the adapter: bluetoothctl power off; "
+                 "bluetoothctl power on",
+                 b->dev_id, b->inq_mode == HCI_INQUIRY_MODE_RSSI ? "RSSI" : "standard");
+    return 1;
+}
+
 typedef struct {
     hci_backend_t *b;
     int (*cancelled)(void *user);
@@ -573,6 +652,7 @@ uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
     }
     if (fd < 0)
         return HCI_STATUS_LOCAL_IO;
+    ensure_extended_inquiry(b, fd);
     inquiry_cancel_t c = {.b = b, .cancelled = cancelled, .user = cancel_user};
     uint8_t st = hci_inquiry_run(fd, length, inquiry_cancelled, &c, cb, cb_user,
                                  was_cancelled);
@@ -642,6 +722,13 @@ uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
 }
 
 void hci_backend_cancel(hci_backend_t *b) { (void)b; }
+int hci_backend_take_inquiry_note(hci_backend_t *b, char *buf, size_t len)
+{
+    (void)b;
+    (void)buf;
+    (void)len;
+    return 0;
+}
 void hci_backend_keepalive(hci_backend_t *b) { (void)b; }
 int hci_backend_dev_id(const hci_backend_t *b) { (void)b; return -1; }
 void hci_backend_close(hci_backend_t *b) { (void)b; }

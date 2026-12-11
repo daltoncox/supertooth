@@ -105,7 +105,7 @@ static void test_defaults(void)
     CHECK_TRUE("default probes off", !o.probe_names && !o.probe_extended &&
                                          !o.probe_discoverable);
     CHECK_TRUE("default discover interval", o.discover_interval_s == 30u);
-    CHECK_TRUE("default discoverable extended off", !o.probe_discoverable_extended);
+    CHECK_TRUE("default page discoverable off", !o.page_discoverable);
     CHECK_TRUE("default hci0", o.hci_dev == 0 && !o.list_hci);
 }
 
@@ -191,10 +191,10 @@ static void test_parse_bredr(void)
     CHECK_TRUE("probe discoverable", parse(&k_bredr, &o, 5, pd) == CLI_PARSE_OK &&
                                          o.probe_discoverable && !o.probe_names &&
                                          o.discover_interval_s == 120u);
-    const char *pdx[] = {"bredr", "--probe-discoverable-extended", "on"};
+    const char *pdx[] = {"bredr", "--page-discoverable", "on"};
     CHECK_TRUE("probe discoverable extended", parse(&k_bredr, &o, 3, pdx) == CLI_PARSE_OK &&
-                                                  o.probe_discoverable_extended);
-    const char *pdx_bad[] = {"bredr", "--probe-discoverable-extended", "maybe"};
+                                                  o.page_discoverable);
+    const char *pdx_bad[] = {"bredr", "--page-discoverable", "maybe"};
     CHECK_TRUE("probe discoverable extended bad value",
                parse(&k_bredr, &o, 3, pdx_bad) == CLI_PARSE_EXIT_FAIL);
     const char *pd_bad[] = {"bredr", "--discover-interval", "45"};

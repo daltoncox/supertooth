@@ -750,7 +750,7 @@ static void test_discovery_only_and_errors(void)
     bredr_active_info_free(s);
 }
 
-/* Without the discoverable-extended option, a device only the inquiry
+/* With only the connection steps excluded, a device only the inquiry
  * found is never connected to (names only); once the SDR hears its
  * piconet it is a central like any other and gets the extended steps. */
 static void test_discovery_no_connect(void)
@@ -805,6 +805,106 @@ static void test_discovery_no_connect(void)
     bredr_active_info_poll(s);
     CHECK_TRUE("no target for a found device", g_disc.calls == 1u && st.calls == 0u &&
                                                    sk.count == 0u);
+    bredr_active_info_free(s);
+}
+
+/* Paging found devices off (every paging step excluded): a found device is
+ * never queried, only listed from its responses; once the SDR hears its
+ * piconet it gets every probe. */
+static void test_discovery_no_page(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    g_disc.res[0] = disc_result(DISC_LAP, DISC_UAP, DISC_NAP);
+    g_disc.n = 1;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = stub_query;
+    cfg.query_ctx = &st;
+    cfg.allowed_steps = HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
+    cfg.sink = sink_fn;
+    cfg.sink_ctx = &sk;
+    cfg.inline_mode = 1;
+    cfg.clock = fake_clock;
+    cfg.discover = fake_discover;
+    cfg.discover_sink = disc_sink;
+    cfg.discover_sink_ctx = &dk;
+    cfg.discover_interval_ms = 10000.0;
+    cfg.discovered_exclude_steps = HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
+    bredr_active_info_t *s = bredr_active_info_create(&cfg);
+
+    bredr_active_info_poll(s);
+    g_now = 10000.0;
+    bredr_active_info_poll(s);
+    CHECK_TRUE("found twice, listed, never paged",
+               g_disc.calls == 2u && dk.count == 2u && st.calls == 0u && sk.count == 0u);
+
+    bredr_active_info_observe(s, DISC_LAP, DISC_UAP, 1);
+    CHECK_U64("paged once the SDR hears its piconet", st.calls, 1u);
+    CHECK_TRUE("every probe", (st.last_want & HCI_INFO_ALL) == HCI_INFO_ALL);
+    bredr_active_info_free(s);
+}
+
+/* A complete name in the inquiry response is credited: the device is not
+ * paged for it (paging would put its access code on air). A shortened name
+ * still gets a Remote Name Request; an SDR-heard central still gets its
+ * connection steps. */
+static void test_discovery_eir_name(void)
+{
+    memset(&g_disc, 0, sizeof(g_disc));
+    g_disc.res[0] = disc_result(DISC_LAP, DISC_UAP, DISC_NAP);
+    g_disc.res[0].name_valid = 1u;
+    g_disc.res[0].name_complete = 1u;
+    snprintf(g_disc.res[0].name, sizeof(g_disc.res[0].name), "Soundbar");
+    g_disc.res[1] = disc_result(0x112233u, 0x44u, 0x0001u);
+    g_disc.res[1].name_valid = 1u;
+    snprintf(g_disc.res[1].name, sizeof(g_disc.res[1].name), "Sho");
+    g_disc.n = 2;
+    stub_t st = {.name_works = 1};
+    sink_t sk = {0};
+    disc_sink_t dk = {0};
+    g_now = 0.0;
+    bredr_active_info_t *s = make_disc(&st, &sk, &dk, HCI_INFO_NAME);
+
+    bredr_active_info_poll(s);
+    CHECK_U64("only the short-named device paged", st.calls, 1u);
+    CHECK_TRUE("paged the short-named one", st.last_lap == 0x112233u);
+    bredr_active_info_free(s);
+
+    /* Complete name alone: published complete with the name, never paged. */
+    g_disc.n = 1;
+    g_disc.calls = 0;
+    memset(&st, 0, sizeof(st));
+    st.name_works = 1;
+    memset(&sk, 0, sizeof(sk));
+    g_now = 0.0;
+    s = make_disc(&st, &sk, &dk, HCI_INFO_NAME);
+    bredr_active_info_poll(s);
+    CHECK_U64("not paged", st.calls, 0u);
+    CHECK_TRUE("complete", sk.last.state == BREDR_REMOTE_INFO_COMPLETE);
+    CHECK_TRUE("has the name", (sk.last.have & BREDR_REMOTE_HAVE_NAME) &&
+                                   strcmp(sk.last.name, "Soundbar") == 0);
+    bredr_active_info_free(s);
+
+    /* SDR-heard central with a pending query: the inquiry name removes the
+     * name step, the connection steps remain. */
+    g_disc.calls = 0;
+    memset(&st, 0, sizeof(st));
+    st.name_works = 1;
+    st.acl_fails_left = 1; /* first query fails, so the target stays pending */
+    memset(&sk, 0, sizeof(sk));
+    g_now = 0.0;
+    s = make_disc(&st, &sk, &dk, HCI_INFO_ACL_STEPS);
+    bredr_active_info_observe(s, DISC_LAP, DISC_UAP, 1);
+    CHECK_U64("central queried", st.calls, 1u);
+    g_now = 5000.0; /* retry due; inquiry first (none ran yet) */
+    bredr_active_info_poll(s);
+    CHECK_TRUE("inquiry ran", g_disc.calls >= 1u);
+    CHECK_TRUE("name credited without the name step",
+               strcmp(sk.last.name, "Soundbar") == 0 && !(st.last_want & HCI_INFO_NAME));
     bredr_active_info_free(s);
 }
 
@@ -864,7 +964,10 @@ static void test_discovery_registry(void)
     /* Its piconet appears (peripheral traffic only): the row folds into it. */
     bredr_event_t ev;
     make_event(&ev, DISC_LAP, 100u);
-    TEST_ASSERT(bredr_registry_submit(&reg, &ev, NULL, NULL) == 0);
+    bredr_connection_snapshot_t cs;
+    TEST_ASSERT(bredr_registry_submit(&reg, &ev, &cs, NULL) == 0);
+    CHECK_TRUE("snapshot: LAP was discovered, UAP seeded, not tracked",
+               cs.discovered && cs.uap_valid && !(cs.clk_known && cs.tracking_state > 0));
     CHECK_U64("no discoverable row while in a piconet",
               bredr_registry_get_discovered(&reg, ds, 4), 0u);
     CHECK_TRUE("UAP from inquiry enforced", reg.conns[0].link->uap_valid &&
@@ -919,6 +1022,8 @@ int main(void)
     test_discovery_preempted();
     test_discovery_only_and_errors();
     test_discovery_no_connect();
+    test_discovery_eir_name();
+    test_discovery_no_page();
     test_discovery_registry();
     return test_finish("test_bredr_active_info");
 }

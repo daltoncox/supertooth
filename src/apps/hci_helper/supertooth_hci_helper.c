@@ -22,6 +22,7 @@
 
 #include "hci_backend.h"
 #include "hci_info_query.h"
+#include "hci_inquiry.h"
 #include "hci_raw.h"
 
 static int write_full(const void *buf, size_t n)
@@ -139,6 +140,8 @@ int main(int argc, char **argv)
             break;
         if (req.magic != HCI_HELPER_MAGIC)
             break;
+        const int set_inquiry_mode = (req.want & HCI_HELPER_WANT_INQUIRY_MODE) != 0u;
+        const uint8_t inquiry_mode = (uint8_t)(req.want & 0xFFu);
         req.want &= HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
         req.info.name[HCI_NAME_MAX] = '\0';
         if (req.info.max_page >= 16u)
@@ -160,8 +163,13 @@ int main(int argc, char **argv)
         memset(&resp, 0, sizeof(resp));
         resp.magic = HCI_HELPER_MAGIC;
         resp.info = req.info;
-        resp.completed = hci_query_info(fd, dev, &req.addr, req.want, 1, &opts,
-                                        &resp.info);
+        if (set_inquiry_mode)
+            resp.completed = inquiry_mode <= HCI_INQUIRY_MODE_EXTENDED
+                                 ? hci_write_inquiry_mode(fd, inquiry_mode)
+                                 : 0x12u; /* Invalid HCI Command Parameters */
+        else
+            resp.completed = hci_query_info(fd, dev, &req.addr, req.want, 1, &opts,
+                                            &resp.info);
         if (write_full(&resp, sizeof(resp)) != 0)
             break;
     }

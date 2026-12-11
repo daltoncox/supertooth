@@ -204,3 +204,34 @@ uint8_t hci_inquiry_run(int fd, uint8_t length, int (*cancelled)(void *user),
             return ctx.complete_status;
     }
 }
+
+/* Read Inquiry Mode's return parameters only live inside the wait: copy
+ * them out in the match callback. */
+typedef struct {
+    int mode;
+} inq_mode_ctx_t;
+
+static int match_read_mode(const hci_event_t *ev, void *user)
+{
+    if (ev->code != HCI_EV_CMD_COMPLETE || ev->opcode != HCI_OP_READ_INQUIRY_MODE)
+        return 0;
+    inq_mode_ctx_t *c = (inq_mode_ctx_t *)user;
+    c->mode = ev->ret_len >= 2u && ev->ret[0] == 0u ? ev->ret[1] : -1;
+    return 1;
+}
+
+int hci_read_inquiry_mode(int fd)
+{
+    if (hci_send_command(fd, HCI_OP_READ_INQUIRY_MODE, NULL, 0) != 0)
+        return -1;
+    inq_mode_ctx_t c = {.mode = -1};
+    hci_event_t ev;
+    if (hci_wait_event(fd, CMD_TIMEOUT_MS, match_read_mode, &c, &ev) != 1)
+        return -1;
+    return c.mode;
+}
+
+uint8_t hci_write_inquiry_mode(int fd, uint8_t mode)
+{
+    return hci_command_sync(fd, HCI_OP_WRITE_INQUIRY_MODE, &mode, 1, CMD_TIMEOUT_MS, NULL);
+}

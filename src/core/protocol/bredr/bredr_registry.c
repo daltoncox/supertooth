@@ -676,6 +676,7 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->clk_known = p->clk_known;
     s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
+    s->discovered = c->discovered;
 
     /* Full-clock solving off: nothing is being solved (the link still
      * collects windows, but no solver takes them). */

@@ -35,7 +35,7 @@ enum
     CLI_F_BREDR     = 1u << 3, /**< --ac-errors, --full-clock-solving,
                                     --probe-names, --probe-extended-info,
                                     --probe-discoverable,
-                                    --probe-discoverable-extended,
+                                    --page-discoverable,
                                     --discover-interval,
                                     --hci */
     CLI_F_LAP       = 1u << 4, /**< -l/--lap */
@@ -77,8 +77,8 @@ typedef struct
     bool probe_names;          /**< query central names over HCI (default off) */
     bool probe_extended;       /**< query LMP version / features (default off) */
     bool probe_discoverable;   /**< HCI inquiry for discoverable devices (default off) */
-    bool probe_discoverable_extended; /**< extended probe (ACL connect) for
-                                           found devices too (default off) */
+    bool page_discoverable; /**< probes page found devices too
+                                    (default off: inquiry/EIR only) */
     unsigned int discover_interval_s; /**< --discover-interval (default 30) */
     int hci_dev;               /**< --hci adapter index (default 0 = hci0) */
     bool list_hci;             /**< bare --hci: list adapters and exit */

@@ -212,6 +212,9 @@ typedef struct session {
     uint32_t             local_laps[BREDR_REGISTRY_MAX_LOCAL];
     size_t               local_lap_count;
     unsigned int         discover_interval_s; /**< 0 = default */
+    /** Discovery without SESSION_PROBE_DISCOVERABLE_PAGE: found devices
+     *  are never paged until their piconet is tracked. */
+    int                  protect_discoverable;
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -229,14 +232,15 @@ void session_set_bredr_full_clock_solving(session_t *session, bool on);
                                          (ACL link: needs CAP_NET_RAW) */
 #define SESSION_PROBE_DISCOVERABLE 0x4u /**< periodic HCI inquiry for
                                              discoverable devices (no
-                                             privileges); found devices get
-                                             the name probe too */
-#define SESSION_PROBE_DISCOVERABLE_EXTENDED 0x8u /**< with DISCOVERABLE and
-                                             EXTENDED: found devices also get
-                                             the extended probe (an ACL
-                                             connection); off = never
-                                             connected to (until the SDR hears
-                                             their piconet) */
+                                             privileges) */
+#define SESSION_PROBE_DISCOVERABLE_PAGE 0x8u /**< with DISCOVERABLE: found
+                                             devices get the enabled probes
+                                             too (name request, connection),
+                                             which page them. Off = never
+                                             paged: what they are comes from
+                                             inquiry responses (EIR) only,
+                                             until the SDR hears their
+                                             piconet */
 
 /** Inquiry intervals offered (seconds, end of one inquiry to the start of
  *  the next; each inquiry lasts 10.24 s). */
@@ -257,9 +261,10 @@ void session_set_bredr_discover_interval(session_t *session, unsigned int second
  * connection snapshot (see bredr_active_info.h). @p probes picks what is
  * collected (SESSION_PROBE_*). With SESSION_PROBE_DISCOVERABLE the adapter
  * also runs inquiries while no query is due; found devices are listed
- * (session_get_bredr_discovered()) and asked for their name; the extended
- * probe connects to them only with SESSION_PROBE_DISCOVERABLE_EXTENDED (a
- * found device whose piconet the SDR hears is a central like any other).
+ * (session_get_bredr_discovered()) with what their inquiry responses carry
+ * (name, Class of Device, RSSI from EIR); they are paged by the probes only
+ * with SESSION_PROBE_DISCOVERABLE_PAGE (a found device whose piconet the
+ * SDR hears is a central like any other).
  * Opens the
  * adapter now; only SESSION_PROBE_EXTENDED may show a polkit prompt (see
  * hci_backend.h). When extended info cannot get privileges, names and

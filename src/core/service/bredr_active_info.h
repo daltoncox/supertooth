@@ -95,9 +95,10 @@ typedef struct {
     void *discover_sink_ctx;
     double discover_interval_ms;    /**< end of one inquiry to start of the next */
     uint8_t discover_length;        /**< x 1.28 s (0 = HCI_INQUIRY_DEFAULT_LENGTH) */
-    /** Steps never run on a device only inquiry found (e.g.
-     *  HCI_INFO_PRIVILEGED_STEPS: no ACL connection to it). Lifted once
-     *  the SDR hears its piconet. */
+    /** Steps never run on a device only inquiry found (e.g. every step
+     *  that pages it: HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH, so nothing is
+     *  learnt from it but its inquiry responses). Lifted once the SDR hears
+     *  its piconet (observe with a valid UAP). */
     uint32_t discovered_exclude_steps;
 } bredr_active_info_config_t;
 

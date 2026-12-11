@@ -257,12 +257,12 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on);
  *  manufacturer and features (@p probe_extended; may show a polkit
  *  prompt). @p probe_discoverable: while no query is due, run an HCI
  *  inquiry every @p discover_interval_s seconds (one of
- *  BACKEND_DISCOVER_INTERVALS) for discoverable devices, which get the
- *  name probe too, and the extended one (an ACL connection) only with
- *  @p probe_discoverable_extended. All off by default. */
+ *  BACKEND_DISCOVER_INTERVALS) for discoverable devices, known from their
+ *  responses (EIR); the probes page them only with @p page_discoverable.
+ *  All off by default. */
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
                                      int probe_extended, int probe_discoverable,
-                                     int probe_discoverable_extended,
+                                     int page_discoverable,
                                      int discover_interval_s, int hci_dev,
                                      const char *hci_addr);
 

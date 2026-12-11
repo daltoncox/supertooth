@@ -37,9 +37,10 @@ Rectangle {
     readonly property var discoverIntervals: [10, 30, 60, 120, 300]
     readonly property var discoverIntervalLabels: ["10 s", "30 s", "1 min", "2 min", "5 min"]
     property int discoverInterval: 30
-    // Connect to found devices for the extended probe too (off by default,
-    // matching --probe-discoverable-extended): needs both switches above.
-    property bool probeDiscoverableExtended: false
+    // Let the probes page devices only the scan found (off by default,
+    // matching --page-discoverable): off, they are known from their
+    // inquiry responses alone and never put in a piconet.
+    property bool pageDiscoverable: false
     readonly property bool anyProbe: probeNames || probeExtended || probeDiscoverable
     // Local adapters [{devId, name, addr, up, label}] (set by Main.qml from
     // ReceiverController.hciAdapters()); hciDev is the selected devId.
@@ -187,8 +188,8 @@ Rectangle {
             probeExtended: probeExtended && hciAdapters.length > 0,
             probeDiscoverable: probeDiscoverable && hciAdapters.length > 0,
             discoverInterval: discoverInterval,
-            probeDiscoverableExtended: probeDiscoverableExtended && probeDiscoverable &&
-                                       probeExtended,
+            pageDiscoverable: pageDiscoverable && probeDiscoverable &&
+                                 (probeNames || probeExtended),
             hciDev: hciDev,
             hciAddr: hciAddr,
             hackrfLna: hackrfLna,
@@ -654,22 +655,25 @@ Rectangle {
                     }
 
                     Label {
-                        text: qsTr("Extended Info for Discoverable")
+                        text: qsTr("Page Discoverable Devices")
                         color: "#cccccc"
                     }
 
                     Switch {
-                        id: probeDiscoverableExtendedSwitch
+                        id: pageDiscoverableSwitch
                         enabled: !root.running && root.sessionTypeIndex !== 1 &&
-                                 root.probeDiscoverable && root.probeExtended
-                        checked: root.probeDiscoverableExtended
+                                 root.probeDiscoverable &&
+                                 (root.probeNames || root.probeExtended)
+                        checked: root.pageDiscoverable
                         text: checked ? qsTr("On") : qsTr("Off")
                         ToolTip.visible: hovered
-                        ToolTip.text: qsTr("Connect to devices the scan finds to read their "
-                                           + "version and features (off: never connect to a "
-                                           + "device the SDR has not heard)")
+                        ToolTip.text: qsTr("Let the name / extended info probes page devices "
+                                           + "the scan finds. Off: they are known only from "
+                                           + "their inquiry responses (name, class, RSSI) and "
+                                           + "never paged, so never put in a piconet, until "
+                                           + "the SDR tracks a piconet of their own")
 
-                        onToggled: root.probeDiscoverableExtended = checked
+                        onToggled: root.pageDiscoverable = checked
                     }
 
                     // Adapter selector + refresh (re-enumerates hciN, e.g.

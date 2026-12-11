@@ -208,8 +208,13 @@ static uint8_t session_active_discover(void *ctx, uint8_t length,
                                        bredr_active_discover_result_fn on_result,
                                        void *result_ctx, int *preempted)
 {
-    return hci_backend_inquiry((hci_backend_t *)ctx, length, preempt, preempt_ctx,
-                               on_result, result_ctx, preempted);
+    hci_backend_t *b = (hci_backend_t *)ctx;
+    const uint8_t st = hci_backend_inquiry(b, length, preempt, preempt_ctx, on_result,
+                                           result_ctx, preempted);
+    char note[320];
+    if (hci_backend_take_inquiry_note(b, note, sizeof(note)))
+        fprintf(stderr, "[active] %s\n", note);
+    return st;
 }
 
 /* An inquiry response: into the registry; queue it for the probes unless
@@ -258,9 +263,9 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
     if (msg && msg_len)
         msg[0] = '\0';
     probes &= SESSION_PROBE_NAMES | SESSION_PROBE_EXTENDED | SESSION_PROBE_DISCOVERABLE |
-              SESSION_PROBE_DISCOVERABLE_EXTENDED;
+              SESSION_PROBE_DISCOVERABLE_PAGE;
     if (!session || session->active_info ||
-        (probes & ~SESSION_PROBE_DISCOVERABLE_EXTENDED) == 0u)
+        (probes & ~SESSION_PROBE_DISCOVERABLE_PAGE) == 0u)
         return -1;
     const uint32_t wanted = ((probes & SESSION_PROBE_NAMES) ? HCI_INFO_NAME : 0u) |
                             ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_PRIVILEGED_STEPS : 0u);
@@ -296,8 +301,12 @@ int session_enable_bredr_active_info(session_t *session, int hci_dev,
             1000.0 * (session->discover_interval_s ? session->discover_interval_s
                                                    : SESSION_DISCOVER_INTERVAL_DEFAULT_S);
         cfg.discover_length = HCI_INQUIRY_DEFAULT_LENGTH;
-        if (!(probes & SESSION_PROBE_DISCOVERABLE_EXTENDED))
-            cfg.discovered_exclude_steps = HCI_INFO_PRIVILEGED_STEPS;
+        /* Paging found devices off: no step that pages them. */
+        if (!(probes & SESSION_PROBE_DISCOVERABLE_PAGE))
+        {
+            cfg.discovered_exclude_steps = HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
+            session->protect_discoverable = 1;
+        }
     }
     if (session->config.debug)
         cfg.log = session_active_log;
@@ -1087,6 +1096,7 @@ int session_destroy(session_t *session)
     /* The active-info worker writes into the registry: stop it first. */
     bredr_active_info_free(session->active_info);
     session->active_info = NULL;
+    session->protect_discoverable = 0;
     hci_backend_close(session->hci_backend);
     session->hci_backend = NULL;
 
@@ -1152,8 +1162,18 @@ static void session_process_bredr_event(session_t *session, const bredr_event_t 
         }
         snapshot_ptr = &snapshot;
         if (session->active_info && !session_lap_is_local(session, snapshot.lap))
+        {
+            /* A found device's UAP is seeded from its address, so any packet
+             * on its LAP makes it "valid", even a page train (someone, maybe
+             * a phone, paging it) with no piconet. With paging them off, it
+             * becomes a probe target only once its piconet is clock-tracked. */
+            int heard = snapshot.uap_valid;
+            if (heard && snapshot.discovered && session->protect_discoverable &&
+                !(snapshot.clk_known && snapshot.tracking_state > 0))
+                heard = 0;
             bredr_active_info_observe(session->active_info, snapshot.lap,
-                                      snapshot.uap, snapshot.uap_valid);
+                                      snapshot.uap, heard);
+        }
     }
 
     if (session->bredr_cb)

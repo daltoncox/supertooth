@@ -60,9 +60,9 @@ public:
      *                 (false; may show a polkit prompt)
      *  - probeDiscoverable  HCI inquiry for discoverable devices while no
      *                 probe is due (false; no privileges needed)
-     *  - probeDiscoverableExtended  also connect to found devices for the
-     *                 extended probe (false: never connect to a device only
-     *                 the inquiry found)
+     *  - pageDiscoverable  let the probes page found devices (false:
+     *                 a device only the inquiry found is never paged; it is
+     *                 known from its inquiry responses / EIR alone)
      *  - discoverInterval  seconds between inquiries: 10, 30, 60, 120 or
      *                 300 (30)
      *  - hciDev       adapter index N of hciN for the probes (0)

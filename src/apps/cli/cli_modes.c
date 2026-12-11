@@ -539,10 +539,11 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
                          what[0] ? " + " : "");
             if (g_opts.probe_discoverable)
                 snprintf(what + strlen(what), sizeof(what) - strlen(what),
-                         "%sdiscoverable (every %u s%s)", what[0] ? " + " : "",
+                         "%sdiscoverable (every %u s, %s)", what[0] ? " + " : "",
                          g_opts.discover_interval_s,
-                         g_opts.probe_discoverable_extended && g_opts.probe_extended
-                             ? ", extended info too" : "");
+                         g_opts.page_discoverable && (g_opts.probe_names ||
+                                                         g_opts.probe_extended)
+                             ? "probed too" : "inquiry only");
             printf("Probing     : %s (hci%d)\n", what, g_opts.hci_dev);
         }
         else
@@ -650,11 +651,11 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
             (g_opts.probe_names ? SESSION_PROBE_NAMES : 0u) |
             (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
             (g_opts.probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
-            (g_opts.probe_discoverable_extended ? SESSION_PROBE_DISCOVERABLE_EXTENDED : 0u);
-        if (g_opts.probe_discoverable_extended &&
-            !(g_opts.probe_discoverable && g_opts.probe_extended))
-            fprintf(stderr, "Warning: --probe-discoverable-extended needs "
-                            "--probe-discoverable on and --probe-extended-info on; "
+            (g_opts.page_discoverable ? SESSION_PROBE_DISCOVERABLE_PAGE : 0u);
+        if (g_opts.page_discoverable &&
+            !(g_opts.probe_discoverable && (g_opts.probe_names || g_opts.probe_extended)))
+            fprintf(stderr, "Warning: --page-discoverable needs --probe-discoverable "
+                            "on and --probe-names or --probe-extended-info on; "
                             "ignored\n");
         if (probes)
         {

@@ -528,9 +528,29 @@ static void discover_result(void *ctx, const hci_inquiry_result_t *r)
         return;
     const uint32_t lap = (uint32_t)r->bdaddr.b[0] | ((uint32_t)r->bdaddr.b[1] << 8) |
                          ((uint32_t)r->bdaddr.b[2] << 16);
+    const uint8_t uap = r->bdaddr.b[3];
     pthread_mutex_lock(&s->lock);
     target_t snap;
-    const int changed = observe_locked(s, lap, r->bdaddr.b[3], 1, s->inq_running, &snap);
+    int changed = observe_locked(s, lap, uap, 1, s->inq_running, &snap);
+    /* A complete name in the response is the answer a Remote Name Request
+     * would give: credit it rather than page the device for it (paging puts
+     * its access code on air, which the SDR would track as a piconet). */
+    target_t *t = r->name_valid && r->name_complete && r->name[0]
+                      ? find_target(s, lap, uap)
+                      : NULL;
+    if (t && !(t->info.done & HCI_INFO_NAME) && t->state != BREDR_REMOTE_INFO_QUERYING)
+    {
+        snprintf(t->info.name, sizeof(t->info.name), "%s", r->name);
+        t->info.done |= HCI_INFO_NAME;
+        if ((t->state == BREDR_REMOTE_INFO_PENDING ||
+             t->state == BREDR_REMOTE_INFO_GAVE_UP) && wanted(s, t) == 0u)
+            t->state = BREDR_REMOTE_INFO_COMPLETE;
+        if (!t->superseded)
+        {
+            snap = *t;
+            changed = 1;
+        }
+    }
     pthread_mutex_unlock(&s->lock);
     if (changed)
         publish(s, &snap);

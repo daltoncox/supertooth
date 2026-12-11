@@ -889,7 +889,7 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
                                      int probe_extended, int probe_discoverable,
-                                     int probe_discoverable_extended,
+                                     int page_discoverable,
                                      int discover_interval_s, int hci_dev,
                                      const char *hci_addr)
 {
@@ -898,7 +898,7 @@ void backend_session_set_active_info(backend_session_t *session, int probe_names
     session->probes = (probe_names ? SESSION_PROBE_NAMES : 0u) |
                       (probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
                       (probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
-                      (probe_discoverable_extended ? SESSION_PROBE_DISCOVERABLE_EXTENDED : 0u);
+                      (page_discoverable ? SESSION_PROBE_DISCOVERABLE_PAGE : 0u);
     session->discover_interval_s =
         discover_interval_s > 0 ? (unsigned int)discover_interval_s : 0u;
     session->hci_dev = hci_dev < 0 ? 0 : hci_dev;

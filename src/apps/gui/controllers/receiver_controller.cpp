@@ -74,7 +74,7 @@ struct RunConfig
     bool probeNames;
     bool probeExtended;
     bool probeDiscoverable;
-    bool probeDiscoverableExtended;
+    bool pageDiscoverable;
     int discoverInterval;
     int hciDev;
     QString hciAddr;
@@ -96,7 +96,7 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.probeNames = c.value("probeNames", false).toBool();
     r.probeExtended = c.value("probeExtended", false).toBool();
     r.probeDiscoverable = c.value("probeDiscoverable", false).toBool();
-    r.probeDiscoverableExtended = c.value("probeDiscoverableExtended", false).toBool();
+    r.pageDiscoverable = c.value("pageDiscoverable", false).toBool();
     r.discoverInterval =
         c.value("discoverInterval", BACKEND_DISCOVER_INTERVAL_DEFAULT_S).toInt();
     r.hciDev = qMax(0, c.value("hciDev", 0).toInt());
@@ -137,7 +137,7 @@ bool ReceiverController::start(const QVariantMap &config)
         << " probeNames=" << cfg.probeNames
         << " probeExtended=" << cfg.probeExtended
         << " probeDiscoverable=" << cfg.probeDiscoverable
-        << " probeDiscoverableExtended=" << cfg.probeDiscoverableExtended
+        << " pageDiscoverable=" << cfg.pageDiscoverable
         << " discoverInterval=" << cfg.discoverInterval << " hci=" << cfg.hciDev
         << " lna=" << cfg.gain.hackrf_lna
         << " vga=" << cfg.gain.hackrf_vga
@@ -184,7 +184,7 @@ bool ReceiverController::start(const QVariantMap &config)
     backend_session_set_active_info(m_session, cfg.probeNames ? 1 : 0,
                                     cfg.probeExtended ? 1 : 0,
                                     cfg.probeDiscoverable ? 1 : 0,
-                                    cfg.probeDiscoverableExtended ? 1 : 0,
+                                    cfg.pageDiscoverable ? 1 : 0,
                                     cfg.discoverInterval,
                                     cfg.hciDev, cfg.hciAddr.toUtf8().constData());
     backend_session_set_status_cb(m_session, &statusTrampoline, this);

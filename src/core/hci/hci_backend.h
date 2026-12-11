@@ -71,6 +71,17 @@ uint8_t hci_backend_inquiry(hci_backend_t *b, uint8_t length,
                             int (*cancelled)(void *user), void *cancel_user,
                             hci_inquiry_result_fn cb, void *cb_user, int *was_cancelled);
 
+/**
+ * Inquiry responses only carry the device's name (EIR) in extended inquiry
+ * mode. The kernel sets it at power-on, but a controller that resets itself
+ * (some USB dongles do) falls back to standard mode, and every name then
+ * costs a page. hci_backend_inquiry() checks the mode before each inquiry
+ * and restores it when it can (privileged backends). When the mode changed
+ * since the last call, this copies a one-line note about it into @p buf and
+ * returns 1; otherwise 0.
+ */
+int hci_backend_take_inquiry_note(hci_backend_t *b, char *buf, size_t len);
+
 /** Keep the adapter answering between queries: some USB controllers stop
  *  answering after a long autosuspend and get reset by the kernel. Sends
  *  a harmless command at most once a second while USB autosuspend is on,
@@ -103,6 +114,10 @@ typedef struct {
     uint32_t want;
     hci_remote_info_t info;  /**< state so far (merged into) */
 } hci_helper_request_t;
+
+/** hci_helper_request_t.want with this bit set: no query, set the inquiry
+ *  mode to (want & 0xFF); hci_helper_response_t.completed = HCI status. */
+#define HCI_HELPER_WANT_INQUIRY_MODE 0x80000000u
 
 typedef struct {
     uint32_t magic;

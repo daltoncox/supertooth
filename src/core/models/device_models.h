@@ -211,6 +211,9 @@ typedef struct {
     uint8_t  afh_map[79];           /**< per RF channel: 0 unknown, 1 used, 2 unused */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
+    /** An HCI inquiry found a device with this LAP (its UAP is then seeded
+     *  from the address, not recovered from traffic). */
+    int      discovered;
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------

@@ -32,6 +32,14 @@ extern "C" {
  *  at most 255 parameter bytes / 14 per result). */
 #define HCI_INQUIRY_MAX_PER_EVENT 18u
 
+/** Inquiry modes (Write Inquiry Mode): results carry RSSI from 1, EIR
+ *  (the name) only in 2. Read is unprivileged, write needs CAP_NET_RAW. */
+#define HCI_OP_READ_INQUIRY_MODE  0x0C44u
+#define HCI_OP_WRITE_INQUIRY_MODE 0x0C45u
+#define HCI_INQUIRY_MODE_STANDARD 0u
+#define HCI_INQUIRY_MODE_RSSI     1u
+#define HCI_INQUIRY_MODE_EXTENDED 2u
+
 /** EIR data types this reads. */
 #define HCI_EIR_NAME_SHORT    0x08u
 #define HCI_EIR_NAME_COMPLETE 0x09u
@@ -79,6 +87,13 @@ typedef void (*hci_inquiry_result_fn)(void *user, const hci_inquiry_result_t *r)
 uint8_t hci_inquiry_run(int fd, uint8_t length, int (*cancelled)(void *user),
                         void *cancel_user, hci_inquiry_result_fn cb, void *cb_user,
                         int *was_cancelled);
+
+/** The adapter's inquiry mode (HCI_INQUIRY_MODE_*), or -1 on error. */
+int hci_read_inquiry_mode(int fd);
+
+/** Set the inquiry mode (privileged socket). Returns the controller status
+ *  (0 = done), HCI_STATUS_LOCAL_TIMEOUT or HCI_STATUS_LOCAL_IO. */
+uint8_t hci_write_inquiry_mode(int fd, uint8_t mode);
 
 #ifdef __cplusplus
 }

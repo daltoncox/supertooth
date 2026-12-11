@@ -23,7 +23,7 @@ enum
     OPT_PROBE_NAMES,
     OPT_PROBE_EXTENDED,
     OPT_PROBE_DISCOVERABLE,
-    OPT_PROBE_DISCOVERABLE_EXT,
+    OPT_PAGE_DISCOVERABLE,
     OPT_DISCOVER_INTERVAL,
     OPT_HCI,
 };
@@ -52,7 +52,7 @@ static const cli_option_row_t s_options[] = {
     {{"probe-names", required_argument, NULL, OPT_PROBE_NAMES}, NULL, CLI_F_BREDR},
     {{"probe-extended-info", required_argument, NULL, OPT_PROBE_EXTENDED}, NULL, CLI_F_BREDR},
     {{"probe-discoverable", required_argument, NULL, OPT_PROBE_DISCOVERABLE}, NULL, CLI_F_BREDR},
-    {{"probe-discoverable-extended", required_argument, NULL, OPT_PROBE_DISCOVERABLE_EXT}, NULL, CLI_F_BREDR},
+    {{"page-discoverable", required_argument, NULL, OPT_PAGE_DISCOVERABLE}, NULL, CLI_F_BREDR},
     {{"discover-interval", required_argument, NULL, OPT_DISCOVER_INTERVAL}, NULL, CLI_F_BREDR},
     {{"hci", optional_argument, NULL, OPT_HCI}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
@@ -257,12 +257,13 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
                        "(needs root/CAP_NET_RAW; prompts via polkit; default: off)");
             usage_line("--probe-discoverable on|off",
                        "While no probe is due, scan (HCI inquiry) for discoverable "
-                       "devices; found devices also get --probe-names (no "
+                       "devices: name, class and RSSI from their responses (no "
                        "privileges needed; default: off)");
-            usage_line("--probe-discoverable-extended on|off",
-                       "Also connect to found devices for --probe-extended-info "
-                       "(default: off: never connect to a device only the inquiry "
-                       "found)");
+            usage_line("--page-discoverable on|off",
+                       "Also run --probe-names / --probe-extended-info on found "
+                       "devices, which pages them (default: off: a device only the "
+                       "inquiry found is never paged, so it is not put in a "
+                       "piconet)");
             usage_line("--discover-interval S",
                        "Seconds between inquiries: 10, 30, 60, 120 or 300 (default: 30)");
             usage_line("--hci [hciN]",
@@ -428,9 +429,9 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
             if (cli_parse_on_off(optarg, &o->probe_discoverable) != 0)
                 return bad_value(mode, prog, "--probe-discoverable", optarg, "on or off");
             break;
-        case OPT_PROBE_DISCOVERABLE_EXT:
-            if (cli_parse_on_off(optarg, &o->probe_discoverable_extended) != 0)
-                return bad_value(mode, prog, "--probe-discoverable-extended", optarg,
+        case OPT_PAGE_DISCOVERABLE:
+            if (cli_parse_on_off(optarg, &o->page_discoverable) != 0)
+                return bad_value(mode, prog, "--page-discoverable", optarg,
                                  "on or off");
             break;
         case OPT_DISCOVER_INTERVAL:
