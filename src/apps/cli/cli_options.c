@@ -26,6 +26,7 @@ enum
     OPT_PAGE_DISCOVERABLE,
     OPT_DISCOVER_INTERVAL,
     OPT_HCI,
+    OPT_LE_PHY,
 };
 
 /* Every option any mode accepts; a mode sees the rows whose feature it
@@ -56,6 +57,7 @@ static const cli_option_row_t s_options[] = {
     {{"discover-interval", required_argument, NULL, OPT_DISCOVER_INTERVAL}, NULL, CLI_F_BREDR},
     {{"hci", optional_argument, NULL, OPT_HCI}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
+    {{"le-phy", required_argument, NULL, OPT_LE_PHY}, NULL, CLI_F_LE},
     {{"version", no_argument, NULL, 'V'}, "V", 0u},
     {{"help", no_argument, NULL, 'h'}, "h", 0u},
 };
@@ -170,6 +172,36 @@ int cli_parse_on_off(const char *arg, bool *out)
     return 0;
 }
 
+int cli_parse_le_phys(const char *arg, unsigned int *out)
+{
+    if (!arg || !out || !arg[0])
+        return -1;
+    unsigned int mask = 0u;
+    const char *p = arg;
+    while (*p)
+    {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == 2u && strncasecmp(p, "1m", 2u) == 0)
+            mask |= LE_PHY_MASK_1M;
+        else if (n == 2u && strncasecmp(p, "2m", 2u) == 0)
+            mask |= LE_PHY_MASK_2M;
+        else if (n == 5u && strncasecmp(p, "coded", 5u) == 0)
+            mask |= LE_PHY_MASK_CODED;
+        else if (n == 3u && strncasecmp(p, "all", 3u) == 0)
+            mask |= LE_PHY_MASK_ALL;
+        else
+            return -1;
+        if (!end)
+            break;
+        p = end + 1;
+        if (!*p)
+            return -1;   /* trailing comma */
+    }
+    *out = mask;
+    return 0;
+}
+
 static int parse_view(const char *arg, app_output_mode_t *out)
 {
     for (size_t i = 0u; arg && i < sizeof(s_views) / sizeof(s_views[0]); i++)
@@ -274,6 +306,9 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
     {
         fprintf(stderr, "\nLE Options:\n");
         usage_line("--enforce-crc on|off", "Drop LE frames whose CRC fails (default: on)");
+        usage_line("--le-phy LIST",
+                   "LE PHYs to decode: comma list of 1m, 2m, coded, or all (default: all;");
+        usage_line("", "2m needs the le mode, it is not decoded in hybrid)");
     }
     fprintf(stderr, "\nOther Options:\n");
     usage_line("-V, --version", "Print version and exit");
@@ -289,6 +324,7 @@ void cli_opts_defaults(const cli_mode_t *mode, cli_opts_t *opts)
     memset(opts, 0, sizeof(*opts));
     opts->view = APP_OUTPUT_MODE_SUMMARY;
     opts->enforce_crc = true;
+    opts->le_phys = LE_PHY_MASK_ALL;
     opts->full_clock_solving = true;
     opts->discover_interval_s = SESSION_DISCOVER_INTERVAL_DEFAULT_S;
     if (mode->features & CLI_F_LE_WINDOW)
@@ -461,6 +497,11 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
                 return bad_value(mode, prog, "--hci", arg, "an adapter, e.g. hci0");
             break;
         }
+        case OPT_LE_PHY:
+            if (cli_parse_le_phys(optarg, &o->le_phys) != 0)
+                return bad_value(mode, prog, "--le-phy", optarg,
+                                 "a comma list of 1m, 2m, coded, all");
+            break;
         case OPT_ENFORCE_CRC:
             if (cli_parse_on_off(optarg, &o->enforce_crc) != 0)
                 return bad_value(mode, prog, "--enforce-crc", optarg, "on or off");

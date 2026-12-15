@@ -31,7 +31,7 @@ enum
 {
     CLI_F_VIEW      = 1u << 0, /**< -v/--view */
     CLI_F_DECODE    = 1u << 1, /**< --exhaustive, --pfb-threads */
-    CLI_F_LE        = 1u << 2, /**< --enforce-crc */
+    CLI_F_LE        = 1u << 2, /**< --enforce-crc, --le-phy */
     CLI_F_BREDR     = 1u << 3, /**< --ac-errors, --full-clock-solving,
                                     --probe-names, --probe-extended-info,
                                     --probe-discoverable,
@@ -72,6 +72,7 @@ typedef struct
     const char *channels_bad_arg; /**< offending -c value, NULL = missing */
 
     bool enforce_crc;
+    unsigned int le_phys;      /**< LE_PHY_MASK_* (default: all) */
     unsigned int ac_errors;
     bool full_clock_solving;   /**< hop-sequence CLK27 / AFH (default on) */
     bool probe_names;          /**< query central names over HCI (default off) */
@@ -120,6 +121,8 @@ int cli_parse_ac_errors(const char *arg, unsigned int *out);
 int cli_parse_hci(const char *arg, int *out);
 /** "on"/"1"/NULL -> true, "off"/"0" -> false. */
 int cli_parse_on_off(const char *arg, bool *out);
+/** Parse a --le-phy list ("1m,2m,coded" / "all") into LE_PHY_MASK_*. */
+int cli_parse_le_phys(const char *arg, unsigned int *out);
 
 #ifdef __cplusplus
 }

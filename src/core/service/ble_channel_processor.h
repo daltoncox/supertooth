@@ -1,6 +1,14 @@
 /**
  * @file ble_channel_processor.h
- * @brief One BLE RF channel: demodulate, frame, and submit decoded events.
+ * @brief One LE RF channel: GFSK demod -> bitstream decoder -> collector.
+ *
+ * A processor runs one "lane" per symbol rate it decodes:
+ *  - the LE 1M lane (2 samples/symbol at 2 Msps), and
+ *  - the LE 2M lane (2 samples/symbol at 4 Msps), only when the reader
+ *    delivers 4 Msps (BLE-only 2 MHz grid with channelizer ble_full_rate).
+ * At 4 Msps the 1M lane reads every other sample, exactly the samples the
+ * reader would have gathered at 2 Msps, so 1M output is bit-identical with
+ * or without the 2M lane.
  */
 #ifndef BLE_CHANNEL_PROCESSOR_H
 #define BLE_CHANNEL_PROCESSOR_H
@@ -16,34 +24,45 @@
 extern "C" {
 #endif
 
-/* Max LE RF channels per session: the full 40-channel band (80 Msps staged
- * over 4 lanes on wideband-capable devices; HackRF stays at 10). */
+/* Max LE RF channels per session: the full 40-channel band. */
 #define BLE_SESSION_MAX_CHANNELS BLE_RF_CHANNEL_COUNT
+
+/** One symbol-rate lane: its own demodulator and framer. */
+typedef struct {
+    bool enabled;
+    gfsk_demod_t demod;
+    ble_bitstream_decoder_t decoder;
+    ble_status_t prev_state;
+    unsigned int decimation;    /**< RF samples per lane sample */
+
+    /** Lane-sample index where the current packet's preamble search
+     *  first matched (RSSI window start). */
+    uint64_t pkt_start_decim;
+    bool     has_pkt_start;
+} ble_lane_t;
 
 typedef struct {
     channel_rx_t rx;
     uint16_t     rf_channel_index;
 
-    ble_bitstream_decoder_t decoder;
-    ble_status_t prev_state;
+    ble_lane_t lane_1m;
+    ble_lane_t lane_2m;
 
-    /** Decimated-sample index where the current packet's preamble search
-     *  first matched (RSSI window start). */
-    uint64_t pkt_start_decim;
-    bool     has_pkt_start;
+    /** Reader runs at 4 Msps: the 1M lane gathers every other sample. */
+    bool full_rate;
+    float complex *gather;
+    size_t gather_cap;
 } ble_channel_processor_t;
 
-/** proc->rx.reader must be configured by the channelizer service first.
- *  Events go to @p out (ble_event_t items). Returns 0 / -1. */
+/** Wire the lanes for @p phys (LE_PHY_MASK_*; 0 means LE 1M only) on top
+ *  of the already configured reader. LE 2M runs only on a 4 Msps reader. */
 int ble_channel_processor_init(ble_channel_processor_t *proc,
                                uint16_t rf_channel_index,
-                               collector_t *out, bool debug);
+                               collector_t *out, bool debug,
+                               unsigned int phys);
 
 void ble_channel_processor_destroy(ble_channel_processor_t *proc);
 
-/** Demodulate one gathered stream (as returned by sample_reader_next):
- *  @p samples holds @p count contiguous 2 Msps samples, @p base_radio is
- *  the block's RF-domain base. */
 void ble_channel_processor_process_stream(ble_channel_processor_t *proc,
                                           const float complex *samples,
                                           unsigned int count,

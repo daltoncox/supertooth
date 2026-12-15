@@ -66,6 +66,10 @@ typedef struct {
 
 typedef struct {
     unsigned int enforce_crc;  /* 1 = drop frames whose BLE CRC fails (default on) */
+    /* LE PHYs to demodulate (LE_PHY_MASK_*); 0 = LE_PHY_MASK_ALL. LE 2M
+     * needs the BLE-only 2 MHz grid (4 Msps readers); hybrid sessions
+     * drop it (see session_ble_phys()). */
+    unsigned int phys;
 } session_ble_config_t;
 
 /** BR/EDR settings: access-code error tolerance and the optional LAP
@@ -104,6 +108,7 @@ typedef struct session {
     uint32_t sample_rate_hz;
 
     int ble_enabled;
+    unsigned int ble_phys;     /**< requested LE_PHY_MASK_* */
     int bredr_enabled;
 
     session_ble_packet_fn  ble_cb;
@@ -394,6 +399,12 @@ unsigned long session_bredr_frame_count(const session_t *session);
 /** BLE connection-discovery counters (first-sight table, promotions,
  *  confirmations, confirm latency); after teardown, the snapshot from
  *  session_destroy(). */
+/** LE PHYs the session demodulates: the requested mask, minus LE 2M when
+ *  it cannot run (hybrid / BR/EDR-referenced 1 MHz grid). Valid once BLE
+ *  is enabled; the grid is known only after the channels are built, so
+ *  before session_run() this reports the request filtered by mode. */
+unsigned int session_ble_phys(const session_t *session);
+
 void session_ble_discovery_stats(const session_t *session,
                                  ble_registry_stats_t *out);
 

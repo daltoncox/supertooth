@@ -901,6 +901,73 @@ static void test_aa_rules(void)
     TEST_ASSERT(!ble_data_aa_plausible(0xF0E9BED6u));
 }
 
+/* LE 2M: a 16-bit preamble frames advertising and data packets (stamped
+ * LE 2M); an 8-bit preamble alone does not; noise between packets and a
+ * packet right after a false alternating run still decode. */
+static void test_le2m_framing(void)
+{
+    ble_bitstream_decoder_t dec;
+    ble_bitstream_decoder_init_phy(&dec, CH_DATA, RECEIVER_PHY_LE_2M);
+    TEST_ASSERT(dec.phy == RECEIVER_PHY_LE_2M && dec.pre_bits == 16u);
+
+    const uint8_t payload[6] = {1, 2, 3, 4, 5, 6};
+    ble_test_stream_t s;
+    ble_test_out_t out;
+    uint32_t rng = 0x2D2Du;
+
+    /* 2M packet: 16-bit preamble. */
+    bts_reset(&s);
+    bts_push_noise(&s, 37u, &rng);
+    bts_push_preamble(&s, bts_preamble_for_aa(AA_DATA));
+    stream_data_packet(&s, AA_DATA, 0x02u, payload, sizeof(payload), CH_DATA,
+                       INIT_DATA);
+    bts_push_noise(&s, 53u, &rng);
+    /* Same packet with only an 8-bit preamble (a 1M packet): not framed. */
+    stream_zeros(&s, 8u);
+    stream_data_packet(&s, AA_DATA + 2u, 0x02u, payload, sizeof(payload),
+                       CH_DATA, INIT_DATA);
+    stream_zeros(&s, FLUSH_ZEROS);
+    bts_feed(&dec, &s, &out);
+    const ble_frame_t *f = find_frame_by_aa(&out, AA_DATA);
+    TEST_ASSERT(f != NULL);
+    if (f)
+    {
+        TEST_ASSERT(f->phy == RECEIVER_PHY_LE_2M);
+        TEST_ASSERT(f->raw_pdu_bytes == 2u + sizeof(payload) + 3u);
+        ble_packet_t pkt;
+        ble_frame_t fr = *f;
+        fr.crc_init = INIT_DATA;
+        TEST_ASSERT(ble_decode_frame(&fr, CH_DATA, &pkt) == 0);
+        TEST_ASSERT(pkt.phy == RECEIVER_PHY_LE_2M);
+        TEST_ASSERT(pkt.pdu.data.payload_len == sizeof(payload) &&
+                    memcmp(pkt.pdu.data.payload, payload, sizeof(payload)) == 0);
+    }
+    TEST_ASSERT(find_frame_by_aa(&out, AA_DATA + 2u) == NULL);
+
+    /* A longer alternating run before the 2M preamble still frames it. */
+    ble_bitstream_decoder_init_phy(&dec, CH_DATA, RECEIVER_PHY_LE_2M);
+    bts_reset(&s);
+    stream_zeros(&s, 3u);
+    bts_push_preamble(&s, bts_preamble_for_aa(AA_DATA));
+    bts_push_preamble(&s, bts_preamble_for_aa(AA_DATA));
+    bts_push_preamble(&s, bts_preamble_for_aa(AA_DATA));
+    stream_data_packet(&s, AA_DATA, 0x01u, NULL, 0u, CH_DATA, INIT_DATA);
+    stream_zeros(&s, FLUSH_ZEROS);
+    bts_feed(&dec, &s, &out);
+    TEST_ASSERT(find_frame_by_aa(&out, AA_DATA) != NULL);
+
+    /* Advertising on 2M (secondary channel AUX PDUs use the adv AA). */
+    ble_bitstream_decoder_init_phy(&dec, CH_DATA, RECEIVER_PHY_LE_2M);
+    const uint8_t adv[8] = {0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu, 0x02, 0x0A};
+    bts_reset(&s);
+    bts_push_preamble(&s, bts_preamble_for_aa(BLE_ADVERTISING_AA));
+    stream_adv_packet(&s, BLE_PDU_ADV_IND, adv, sizeof(adv), CH_DATA);
+    stream_zeros(&s, FLUSH_ZEROS);
+    bts_feed(&dec, &s, &out);
+    f = find_frame_by_aa(&out, BLE_ADVERTISING_AA);
+    TEST_ASSERT(f != NULL && f->phy == RECEIVER_PHY_LE_2M);
+}
+
 /* ---------------------------------------------------------------------------
  * 15. Implausible data headers are rejected: LLID==00 and RFU!=0.
  * ---------------------------------------------------------------------------*/
@@ -1048,6 +1115,7 @@ int main(void)
     test_decoder_null_guards();
     test_implausible_aa_rejected();
     test_aa_rules();
+    test_le2m_framing();
     test_implausible_header_rejected();
     test_preamble_mismatch_rejected();
     test_pending_queue_bounded();

@@ -71,14 +71,17 @@ typedef struct {
 typedef struct {
     uint32_t crc_init;
     uint64_t src;               /**< packet sample index, or BLE_CAND_SRC_SEED */
+    uint32_t content;           /**< hash of the PDU + CRC bits */
 } ble_crc_candidate_t;
 
 /** CRCInit recovery state for one access address.
  *
  * Every data PDU (empty or not) implies exactly one CRCInit (the CRC is
- * invertible in its init). Two different packets implying the same value
- * confirm it (a 2^-24 coincidence on an AA that already matched 32 bits);
- * a CONNECT_IND seed counts as one of the two. */
+ * invertible in its init). Two packets with different contents implying
+ * the same value confirm it (a 2^-24 coincidence on an AA that already
+ * matched 32 bits); a CONNECT_IND seed counts as one of the two. The
+ * contents must differ: identical packets (repeated empty PDUs) framed at
+ * the same wrong bit offset give identical garbage that would "agree". */
 typedef struct {
     uint32_t access_address;
     ble_connection_state_t state;

@@ -72,6 +72,7 @@ static bool mode_decodes_bredr(const cli_mode_t *m)
     return (m->features & CLI_F_BREDR) != 0u;
 }
 
+
 static bool mode_le_window(const cli_mode_t *m)
 {
     return (m->features & CLI_F_LE_WINDOW) != 0u;
@@ -97,6 +98,24 @@ typedef struct
  * -------------------------------------------------------------------------*/
 
 static cli_opts_t g_opts;
+
+/* "LE PHYs     : 1M, 2M, Coded"; LE 2M only runs in le mode (BLE-only
+ * 2 MHz grid), so hybrid says so when it was asked for. */
+static void print_le_phys(const cli_mode_t *mode)
+{
+    unsigned int phys = g_opts.le_phys;
+    bool drop_2m = (phys & LE_PHY_MASK_2M) && mode_decodes_bredr(mode);
+    if (drop_2m)
+        phys &= ~LE_PHY_MASK_2M;
+    printf("LE PHYs     :");
+    const char *sep = " ";
+    if (phys & LE_PHY_MASK_1M) { printf("%s1M", sep); sep = ", "; }
+    if (phys & LE_PHY_MASK_2M) { printf("%s2M", sep); sep = ", "; }
+    if (phys & LE_PHY_MASK_CODED) { printf("%sCoded", sep); sep = ", "; }
+    if (sep[0] == ' ')
+        printf(" none");
+    printf("%s\n", drop_2m ? "  (2M needs le mode)" : "");
+}
 /* Packets accepted for display (same filters in every view; the devices
  * view counts them without printing). Collector threads of both protocols
  * bump it; printing views do so under the output lock so numbers follow
@@ -525,7 +544,10 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     if (mode->features & CLI_F_LAP)
         print_lap_filter("LAP filter  : ");
     if (mode_decodes_le(mode))
+    {
         printf("Enforce CRC : %s\n", on_off(g_opts.enforce_crc));
+        print_le_phys(mode);
+    }
     if (mode_decodes_bredr(mode))
     {
         printf("AC errors   : %u\n", g_opts.ac_errors);
@@ -557,6 +579,7 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     printf("Debug       : %s\n", enabled_disabled(g_opts.debug));
     printf("Press Ctrl+C to stop.\n\n");
 }
+
 
 static void print_debug_summary(session_t *session, bool want_ble,
                                 bool want_bredr)
@@ -697,6 +720,7 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
     {
         const session_ble_config_t ble_cfg = {
             .enforce_crc = g_opts.enforce_crc ? 1u : 0u,
+            .phys = g_opts.le_phys,
         };
         session_enable_ble(session, &ble_cfg, handle_ble_packet, NULL);
     }

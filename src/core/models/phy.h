@@ -54,6 +54,12 @@ typedef enum
     RECEIVER_PHY_EDR,           /* EDR, 2M or 3M not yet known */
 } receiver_phy_t;
 
+/** LE PHYs a BLE receiver demodulates (bitmask; see session_ble_config_t). */
+#define LE_PHY_MASK_1M    0x1u
+#define LE_PHY_MASK_2M    0x2u
+#define LE_PHY_MASK_CODED 0x4u
+#define LE_PHY_MASK_ALL   (LE_PHY_MASK_1M | LE_PHY_MASK_2M | LE_PHY_MASK_CODED)
+
 /** Whether the packet carries a payload at all (dsp/edr_detect.c):
  *  ABSENT only for a signal that ends right at the header (NULL/POLL),
  *  PRESENT only for a structured payload. Zero is UNKNOWN, so a

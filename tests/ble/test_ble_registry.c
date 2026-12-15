@@ -291,7 +291,9 @@ static void test_ghost_aa_merged(void)
     ble_registry_free(&r);
 }
 
-/* The same packet delivered twice (same sample + channel) never confirms. */
+/* The same packet delivered twice (same sample + channel) never confirms,
+ * nor do repeats with identical contents (a misframed repeated empty PDU
+ * gives identical garbage); a packet with different contents then does. */
 static void test_same_packet_no_self_confirm(void)
 {
     ble_registry_t r;
@@ -302,8 +304,16 @@ static void test_same_packet_no_self_confirm(void)
     TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
     ev = dup;
     TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    for (int k = 0; k < 4; k++)
+    {
+        make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    }
     ble_connection_snapshot_t snap;
-    TEST_ASSERT(!find_conn(&r, AA_X, &snap) || !snap.crc_init_confirmed);
+    TEST_ASSERT(find_conn(&r, AA_X, &snap) && !snap.crc_init_confirmed);
+    make_data_event(&ev, AA_X, 0x05u, NULL, 0u, INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    TEST_ASSERT(find_conn(&r, AA_X, &snap) && snap.crc_init_confirmed);
     ble_registry_free(&r);
 }
 

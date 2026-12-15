@@ -85,6 +85,16 @@ static void test_value_parsers(void)
     CHECK_TRUE("NULL is on", cli_parse_on_off(NULL, &b) == 0 && b);
     CHECK_TRUE("bad on/off", cli_parse_on_off("maybe", &b) != 0);
 
+    unsigned int phys = 0u;
+    CHECK_TRUE("le-phy 1m", cli_parse_le_phys("1m", &phys) == 0 && phys == LE_PHY_MASK_1M);
+    CHECK_TRUE("le-phy list", cli_parse_le_phys("1M,coded", &phys) == 0 &&
+                                  phys == (LE_PHY_MASK_1M | LE_PHY_MASK_CODED));
+    CHECK_TRUE("le-phy all", cli_parse_le_phys("all", &phys) == 0 && phys == LE_PHY_MASK_ALL);
+    CHECK_TRUE("le-phy 2m", cli_parse_le_phys("2m", &phys) == 0 && phys == LE_PHY_MASK_2M);
+    CHECK_TRUE("le-phy bad", cli_parse_le_phys("3m", &phys) != 0);
+    CHECK_TRUE("le-phy empty", cli_parse_le_phys("", &phys) != 0);
+    CHECK_TRUE("le-phy trailing comma", cli_parse_le_phys("1m,", &phys) != 0);
+
     CHECK_TRUE("view names", strcmp(cli_view_name(APP_OUTPUT_MODE_FULL), "full") == 0 &&
                                  strcmp(cli_view_name(APP_OUTPUT_MODE_DEVICES), "devices") == 0);
 }
@@ -95,6 +105,7 @@ static void test_defaults(void)
     cli_opts_defaults(&k_le, &o);
     CHECK_TRUE("default view summary", o.view == APP_OUTPUT_MODE_SUMMARY);
     CHECK_TRUE("default crc on", o.enforce_crc);
+    CHECK_TRUE("default le phys all", o.le_phys == LE_PHY_MASK_ALL);
     CHECK_TRUE("le default bottom 37", o.bottom == 37u);
     CHECK_TRUE("le default count", o.channels >= 1u && o.channels <= 40u);
     cli_opts_defaults(&k_bredr, &o);
@@ -231,6 +242,8 @@ static void test_parse_bredr(void)
 
     const char *crc[] = {"bredr", "--enforce-crc", "off"};
     CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);
+    const char *lephy[] = {"bredr", "--le-phy", "1m"};
+    CHECK_TRUE("bredr --le-phy rejected", parse(&k_bredr, &o, 3, lephy) == CLI_PARSE_EXIT_FAIL);
     const char *odd_count[] = {"bredr", "-c", "21"};
     CHECK_TRUE("bredr odd -c flagged", parse(&k_bredr, &o, 3, odd_count) == CLI_PARSE_OK &&
                                        o.channels_invalid &&

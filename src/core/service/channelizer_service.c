@@ -190,10 +190,12 @@ static void svc_build_descriptors(channelizer_service_t *s)
     s->bredr_count = svc_build_channel_table(
         s, SVC_BREDR_BASE_HZ, SVC_BREDR_STEP_HZ,
         CHANNELIZER_SERVICE_MAX_BREDR_CHANNELS, 1u, s->bredr_desc);
+    unsigned int ble_stride = s->grid_actual_hz / CHANNELIZER_BANK_GRID_BR_EDR_HZ;
+    if (s->cfg.ble_full_rate)
+        ble_stride = 1u;   /* 4 Msps on the 2 MHz grid (LE 2M) */
     s->ble_count = svc_build_channel_table(
         s, SVC_BLE_BASE_HZ, SVC_BLE_STEP_HZ,
-        CHANNELIZER_SERVICE_MAX_BLE_CHANNELS,
-        s->grid_actual_hz / CHANNELIZER_BANK_GRID_BR_EDR_HZ, s->ble_desc);
+        CHANNELIZER_SERVICE_MAX_BLE_CHANNELS, ble_stride, s->ble_desc);
 }
 
 static void svc_sync_destroy(channelizer_service_t *s)
@@ -827,9 +829,10 @@ static int svc_reader_init_from(channelizer_service_t *s,
         return -1;
     if (sample_reader_init(reader, s->out) != 0)
         return -1;
+    /* The bank emits 2 x grid per bin; the reader keeps every stride-th. */
+    unsigned int rate_hz = 2u * s->grid_actual_hz / d->stride;
     if (sample_reader_configure_view(reader, d->bin, d->M, d->stride,
-                                     d->input_decimation,
-                                     CHANNELIZER_BANK_OUTPUT_RATE_HZ,
+                                     d->input_decimation, rate_hz,
                                      d->center_hz, d->rssi_cal_db) != 0)
     {
         sample_reader_destroy(reader);

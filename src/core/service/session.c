@@ -102,6 +102,7 @@ void session_enable_ble(session_t *session,
     session->ble_cb   = cb;
     session->ble_user = user;
     session->ble_enabled = 1;
+    session->ble_phys = (cfg && cfg->phys) ? cfg->phys : LE_PHY_MASK_ALL;
 }
 
 void session_set_bredr_full_clock_solving(session_t *session, bool on)
@@ -631,6 +632,7 @@ static int session_create_channels(session_t *session)
     svc_cfg.workers        = session->config.pfb_workers;
     svc_cfg.exhaustive     = session->config.file_exhaustive;
     svc_cfg.shutdown       = &session->shutdown_requested;
+    svc_cfg.ble_full_rate  = ble_only && (session->ble_phys & LE_PHY_MASK_2M);
 
     session->chan_svc = channelizer_service_create(session->dispatcher, &svc_cfg);
     if (!session->chan_svc)
@@ -700,7 +702,8 @@ static int session_create_channels(session_t *session)
                                                     &proc->rx.reader) != 0)
                 continue;
             if (ble_channel_processor_init(proc, rf, &session->ble_collector,
-                                           session->config.debug) != 0)
+                                           session->config.debug,
+                                           session->ble_phys) != 0)
             {
                 sample_reader_destroy(&proc->rx.reader);
                 continue;
@@ -1278,6 +1281,19 @@ void session_ble_frame_counts(const session_t *session,
 {
     if (emitted) *emitted = session ? session->ble_frames_emitted : 0ul;
     if (confirmed) *confirmed = session ? session->ble_frames_confirmed : 0ul;
+}
+
+unsigned int session_ble_phys(const session_t *session)
+{
+    if (!session || !session->ble_enabled)
+        return 0u;
+    unsigned int phys = session->ble_phys;
+    if (session->bredr_enabled)
+        phys &= ~LE_PHY_MASK_2M;
+    if (session->ble_channel_count > 0u && session->ble_channels &&
+        !session->ble_channels[0].lane_2m.enabled)
+        phys &= ~LE_PHY_MASK_2M;
+    return phys;
 }
 
 void session_ble_discovery_stats(const session_t *session,

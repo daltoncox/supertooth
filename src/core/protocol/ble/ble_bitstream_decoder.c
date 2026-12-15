@@ -15,8 +15,13 @@
 #define BLE_PREAMBLE_PATTERN_1 0x55u
 #define BLE_PREAMBLE_PATTERN_2 0xAAu
 #define BLE_HEADER_BITS 16u
-/** Byte offset of the PDU inside the candidate buffer. */
-#define BLE_CAND_PDU_BYTE (BLE_AA_END_BITS / 8u)
+/* Candidate layout: preamble (8 bits on LE 1M, 16 on LE 2M) at bit 0, the
+ * access address after it, then the PDU (byte-aligned). */
+#define PRE_BITS(dec) ((unsigned int)(dec)->pre_bits)
+#define AA_END_BITS(dec) (PRE_BITS(dec) + BLE_AA_BITS)
+#define PDU_BYTE(dec) (AA_END_BITS(dec) / 8u)
+#define CAND_MAX_BITS(dec) \
+    (AA_END_BITS(dec) + (BLE_PDU_MAX_BYTES + BLE_CRC_BYTES) * 8u)
 
 /* ---------------------------------------------------------------------------
  * Candidate buffer bit helpers (LSB-first air order)
@@ -70,19 +75,27 @@ static void ble_shift_bits(ble_bitstream_decoder_t *dec, unsigned int k)
     dec->cand_bits = remaining;
 }
 
-/* First preamble (0x55/0xAA) at any bit offset >= @p from, or -1. */
+/* True when the preamble-length window at bit @p i is a preamble: 0x55
+ * or 0xAA, repeated over both octets on LE 2M. */
+static bool ble_is_preamble_at(const ble_bitstream_decoder_t *dec,
+                               unsigned int i)
+{
+    uint8_t w = ble_window8(dec->cand, i);
+    if (w != BLE_PREAMBLE_PATTERN_1 && w != BLE_PREAMBLE_PATTERN_2)
+        return false;
+    return dec->pre_bits == 8u || ble_window8(dec->cand, i + 8u) == w;
+}
+
+/* First preamble at any bit offset >= @p from, or -1. */
 static int ble_find_next_preamble(const ble_bitstream_decoder_t *dec,
                                   unsigned int from)
 {
-    if (dec->cand_bits < BLE_PREAMBLE_BITS)
+    if (dec->cand_bits < PRE_BITS(dec))
         return -1;
 
-    for (unsigned int i = from; i + BLE_PREAMBLE_BITS <= dec->cand_bits; i++)
-    {
-        uint8_t w = ble_window8(dec->cand, i);
-        if (w == BLE_PREAMBLE_PATTERN_1 || w == BLE_PREAMBLE_PATTERN_2)
+    for (unsigned int i = from; i + PRE_BITS(dec) <= dec->cand_bits; i++)
+        if (ble_is_preamble_at(dec, i))
             return (int)i;
-    }
     return -1;
 }
 
@@ -95,7 +108,7 @@ static int ble_find_next_preamble(const ble_bitstream_decoder_t *dec,
 static void ble_restart_search(ble_bitstream_decoder_t *dec)
 {
     unsigned int keep =
-        (dec->cand_bits > (BLE_PREAMBLE_BITS - 1u)) ? (BLE_PREAMBLE_BITS - 1u)
+        (dec->cand_bits > (PRE_BITS(dec) - 1u)) ? (PRE_BITS(dec) - 1u)
                                                      : dec->cand_bits;
     ble_shift_bits(dec, dec->cand_bits - keep);
     dec->state = BLE_DEC_SEARCH;
@@ -130,7 +143,7 @@ static void ble_reject_and_rescan(ble_bitstream_decoder_t *dec)
  * remainder for the next candidate preamble. */
 static void ble_finish_candidate(ble_bitstream_decoder_t *dec)
 {
-    ble_shift_bits(dec, BLE_AA_END_BITS + dec->pdu_target_bits);
+    ble_shift_bits(dec, AA_END_BITS(dec) + dec->pdu_target_bits);
     ble_start_candidate_at(dec, ble_find_next_preamble(dec, 0u));
 }
 
@@ -204,7 +217,7 @@ static bool ble_data_header_plausible(const uint8_t header[2])
  * a rejected candidate is rescanned in place. */
 static void ble_classify(ble_bitstream_decoder_t *dec)
 {
-    dec->access_address = bt_le32(&dec->cand[BLE_PREAMBLE_BITS / 8u]);
+    dec->access_address = bt_le32(&dec->cand[PRE_BITS(dec) / 8u]);
 
     if (!ble_preamble_matches_aa(dec->detected_preamble,
                                  dec->access_address))
@@ -248,8 +261,8 @@ static void ble_emit_frame(ble_bitstream_decoder_t *dec)
     unsigned int frame_bytes = dec->pdu_target_bits / 8u;
     ble_frame_t *f = &dec->pending[dec->pending_count++];
     memset(f, 0, sizeof(*f));
-    memcpy(f->raw_pdu, &dec->cand[BLE_CAND_PDU_BYTE], frame_bytes);
-    f->phy = RECEIVER_PHY_LE_1M;
+    memcpy(f->raw_pdu, &dec->cand[PDU_BYTE(dec)], frame_bytes);
+    f->phy = dec->phy;
     f->kind = dec->is_data_candidate ? BLE_FRAME_DATA : BLE_FRAME_ADVERTISING;
     f->preamble = dec->detected_preamble;
     f->access_address = dec->access_address;
@@ -267,17 +280,16 @@ static ble_status_t ble_drain(ble_bitstream_decoder_t *dec)
     {
         if (dec->state == BLE_DEC_SEARCH)
         {
-            if (dec->cand_bits < BLE_PREAMBLE_BITS)
+            if (dec->cand_bits < PRE_BITS(dec))
                 return BLE_SEARCHING;
 
-            /* Only the newest 8-bit window can be a fresh preamble. */
-            uint8_t w = ble_window8(dec->cand,
-                                    dec->cand_bits - BLE_PREAMBLE_BITS);
-            if (w == BLE_PREAMBLE_PATTERN_1 || w == BLE_PREAMBLE_PATTERN_2)
+            /* Only the newest preamble-length window can be fresh. */
+            unsigned int at = dec->cand_bits - PRE_BITS(dec);
+            if (ble_is_preamble_at(dec, at))
             {
                 /* Keep only the preamble bits as the candidate start. */
-                ble_shift_bits(dec, dec->cand_bits - BLE_PREAMBLE_BITS);
-                dec->detected_preamble = w;
+                ble_shift_bits(dec, at);
+                dec->detected_preamble = dec->cand[0];
                 dec->state = BLE_DEC_COLLECT_AA;
                 continue;
             }
@@ -289,21 +301,21 @@ static ble_status_t ble_drain(ble_bitstream_decoder_t *dec)
 
         if (dec->state == BLE_DEC_COLLECT_AA)
         {
-            if (dec->cand_bits < BLE_AA_END_BITS)
+            if (dec->cand_bits < AA_END_BITS(dec))
                 return BLE_COLLECTING;
             ble_classify(dec);
             continue;
         }
 
         /* BLE_DEC_COLLECT_PDU */
-        unsigned int pdu_bits = dec->cand_bits - BLE_AA_END_BITS;
+        unsigned int pdu_bits = dec->cand_bits - AA_END_BITS(dec);
         if (!dec->header_decoded)
         {
             if (pdu_bits < BLE_HEADER_BITS)
                 return BLE_COLLECTING;
 
             uint8_t header[2];
-            memcpy(header, &dec->cand[BLE_CAND_PDU_BYTE], sizeof(header));
+            memcpy(header, &dec->cand[PDU_BYTE(dec)], sizeof(header));
             ble_dewhiten(header, sizeof(header), dec->channel_index);
             if (dec->is_data_candidate &&
                 !ble_data_header_plausible(header))
@@ -341,8 +353,8 @@ static ble_status_t ble_drain(ble_bitstream_decoder_t *dec)
  * API
  * ---------------------------------------------------------------------------*/
 
-void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
-                                uint8_t channel_index)
+void ble_bitstream_decoder_init_phy(ble_bitstream_decoder_t *dec,
+                                    uint8_t channel_index, receiver_phy_t phy)
 {
     if (!dec)
         return;
@@ -350,6 +362,15 @@ void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
     memset(dec, 0, sizeof(*dec));
     dec->channel_index = channel_index;
     dec->state = BLE_DEC_SEARCH;
+    dec->phy = (phy == RECEIVER_PHY_LE_2M) ? RECEIVER_PHY_LE_2M
+                                           : RECEIVER_PHY_LE_1M;
+    dec->pre_bits = (dec->phy == RECEIVER_PHY_LE_2M) ? 16u : 8u;
+}
+
+void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
+                                uint8_t channel_index)
+{
+    ble_bitstream_decoder_init_phy(dec, channel_index, RECEIVER_PHY_LE_1M);
 }
 
 ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *dec, uint8_t bit)
@@ -362,7 +383,8 @@ ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *dec, uint8_
     /* Fast path for the (overwhelmingly common) idle search: fewer than 8
      * bits are buffered, all in cand[0]. Same result as the generic
      * append + ble_drain() below, without the per-bit buffer shuffling. */
-    if (dec->state == BLE_DEC_SEARCH && dec->cand_bits < BLE_PREAMBLE_BITS)
+    if (dec->state == BLE_DEC_SEARCH && dec->cand_bits < BLE_PREAMBLE_BITS &&
+        dec->pre_bits == BLE_PREAMBLE_BITS)
     {
         ble_status_t r = BLE_SEARCHING;
         unsigned int n = dec->cand_bits;
@@ -391,7 +413,41 @@ ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *dec, uint8_
         return dec->pending_count > 0u ? BLE_VALID_PACKET : r;
     }
 
-    if (dec->cand_bits >= BLE_CANDIDATE_MAX_BITS)
+    /* LE 2M idle search: the same shift register over 16 bits. */
+    if (dec->state == BLE_DEC_SEARCH && dec->cand_bits < 16u &&
+        dec->pre_bits == 16u)
+    {
+        ble_status_t r = BLE_SEARCHING;
+        unsigned int n = dec->cand_bits;
+        uint16_t v = (uint16_t)(dec->cand[0] | (dec->cand[1] << 8u));
+        if (n < 15u)
+        {
+            v |= (uint16_t)(b << n);
+            dec->cand_bits = n + 1u;
+        }
+        else
+        {
+            uint16_t w = (uint16_t)(v | (b << 15u));
+            if (w == 0x5555u || w == 0xAAAAu)
+            {
+                v = w;
+                dec->cand_bits = 16u;
+                dec->detected_preamble = (uint8_t)w;
+                dec->state = BLE_DEC_COLLECT_AA;
+                r = BLE_COLLECTING;
+            }
+            else
+            {
+                v = (uint16_t)(w >> 1u);
+                dec->cand_bits = 15u;
+            }
+        }
+        dec->cand[0] = (uint8_t)v;
+        dec->cand[1] = (uint8_t)(v >> 8u);
+        return dec->pending_count > 0u ? BLE_VALID_PACKET : r;
+    }
+
+    if (dec->cand_bits >= CAND_MAX_BITS(dec))
     {
         /* Defensive: the buffer cannot fill legitimately (candidates are
          * length-bounded below the capacity). Reject the candidate. */

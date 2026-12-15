@@ -91,7 +91,8 @@ extern "C" {
 #define BLE_AA_END_BITS (BLE_PREAMBLE_BITS + BLE_AA_BITS)
 #define BLE_CANDIDATE_MAX_BITS \
     (BLE_PREAMBLE_BITS + BLE_AA_BITS + (BLE_PDU_MAX_BYTES + BLE_CRC_BYTES) * 8u)
-#define BLE_CANDIDATE_MAX_BYTES ((BLE_CANDIDATE_MAX_BITS + 7u) / 8u + 6u)
+/* +1 byte: the LE 2M preamble is 16 bits. */
+#define BLE_CANDIDATE_MAX_BYTES ((BLE_CANDIDATE_MAX_BITS + 7u) / 8u + 7u)
 
 /** Center frequency of LE RF channel @p rf (0..39) in Hz. */
 static inline uint32_t ble_rf_channel_freq_hz(unsigned int rf)
@@ -200,13 +201,16 @@ typedef enum
 typedef struct
 {
     uint8_t channel_index;
+    receiver_phy_t phy;        /* LE 1M or LE 2M (stamped on frames) */
+    uint8_t pre_bits;          /* preamble length: 8 (1M) or 16 (2M) */
 
     ble_dec_state_t state;
     uint8_t detected_preamble;
     uint32_t access_address;   /* classified candidate AA */
 
     /* Candidate bit buffer, LSB-first air order: preamble at bit 0, AA at
-     * bit 8, PDU at bit 40 (PDU bytes are byte-aligned at cand[5..]). */
+     * bit pre_bits, PDU after the AA (byte-aligned at cand[5..] on LE 1M,
+     * cand[6..] on LE 2M). */
     uint8_t cand[BLE_CANDIDATE_MAX_BYTES];
     unsigned int cand_bits;
 
@@ -230,9 +234,14 @@ typedef struct
  * address rules (decoder pre-filter; exposed for tests). */
 bool ble_data_aa_plausible(uint32_t aa);
 
-/** Reset @p dec for LE channel @p channel_index (whitening seed). */
+/** Reset @p dec for LE channel @p channel_index (whitening seed), LE 1M. */
 void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
                                 uint8_t channel_index);
+
+/** Reset @p dec for LE channel @p channel_index on @p phy (RECEIVER_PHY_LE_1M
+ * or RECEIVER_PHY_LE_2M: 16-bit preamble; anything else means LE 1M). */
+void ble_bitstream_decoder_init_phy(ble_bitstream_decoder_t *dec,
+                                    uint8_t channel_index, receiver_phy_t phy);
 
 /** Push one demodulated bit. Returns BLE_VALID_PACKET while frames are
  * queued for ble_bitstream_decoder_get_frame(). */

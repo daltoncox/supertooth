@@ -169,8 +169,9 @@ static void link_add_candidate(ble_crc_recovery_t *link, ble_crc_candidate_t can
     cand.crc_init &= BLE_CRC_MASK;
     for (unsigned int i = 0; i < link->candidate_count; i++)
         if (link->candidates[i].crc_init == cand.crc_init &&
-            link->candidates[i].src == cand.src)
-            return;
+            (link->candidates[i].src == cand.src ||
+             link->candidates[i].content == cand.content))
+            return;   /* same packet, or a repeat of one: no new evidence */
 
     if (link->candidate_count < BLE_REGISTRY_MAX_CANDIDATES)
     {
@@ -186,14 +187,30 @@ static void link_set_seed(ble_crc_recovery_t *link, uint32_t crc_init)
 {
     link->seed.crc_init = crc_init & BLE_CRC_MASK;
     link->seed.src = BLE_CAND_SRC_SEED;
+    link->seed.content = 0u;
     link->has_seed = true;
 }
 
-/* True when two candidates agree and come from different packets (a seed
- * differs from every packet). */
+/* True when two candidates agree and come from different packets with
+ * different contents (a seed differs from every packet). */
 static bool cand_agrees(const ble_crc_candidate_t *a, const ble_crc_candidate_t *b)
 {
-    return a->crc_init == b->crc_init && a->src != b->src;
+    if (a->crc_init != b->crc_init || a->src == b->src)
+        return false;
+    return a->src == BLE_CAND_SRC_SEED || b->src == BLE_CAND_SRC_SEED ||
+           a->content != b->content;
+}
+
+/* FNV-1a over the PDU and its CRC. */
+static uint32_t pdu_content_hash(const uint8_t *pdu, unsigned int n,
+                                 uint32_t rx_crc)
+{
+    uint32_t h = 2166136261u;
+    for (unsigned int i = 0; i < n; i++)
+        h = (h ^ pdu[i]) * 16777619u;
+    for (unsigned int i = 0; i < 3u; i++)
+        h = (h ^ ((rx_crc >> (8u * i)) & 0xFFu)) * 16777619u;
+    return h;
 }
 
 /* ---------------------------------------------------------------------------
@@ -288,6 +305,9 @@ static ble_connection_t *conn_acquire_data(ble_registry_t *r, uint32_t aa,
 
     if (!agrees && e->count < BLE_REGISTRY_PROMOTE_THRESHOLD)
     {
+        for (unsigned int i = 0; i < e->cand_count; i++)
+            if (e->cand[i].content == cand.content)
+                return NULL;   /* a repeat: keep the diverse ones */
         if (e->cand_count < BLE_PENDING_CANDIDATES)
             e->cand[e->cand_count++] = cand;
         else
@@ -592,6 +612,7 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
     ble_crc_candidate_t cand = {
         .crc_init = ble_crc_reverse_init(pdu, pdu_bytes, rx_crc),
         .src = (sample << 6u) ^ (uint64_t)event->meta.channel_index,
+        .content = pdu_content_hash(pdu, pdu_bytes, rx_crc),
     };
 
     LOCK(r);

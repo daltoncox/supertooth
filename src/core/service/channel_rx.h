@@ -3,7 +3,7 @@
  * @brief State and helpers shared by the BLE and BR/EDR channel processors.
  *
  * A channel processor turns one channelizer output stream (2 Msps, 2 samples
- * per symbol) into decoded events: GFSK-demodulate, push bits through the
+ * per symbol; BLE readers may run at 4 Msps for LE 2M) into decoded events: GFSK-demodulate, push bits through the
  * protocol's bitstream decoder, and submit each completed frame with its
  * receive metadata to the protocol's collector.
  */
@@ -40,6 +40,7 @@ typedef struct
 
     gfsk_demod_t demod;
     unsigned int decimation; /**< RF samples per decimated sample */
+    unsigned int rate_hz;    /**< stream rate (decimated samples/s) */
     uint32_t     center_hz;  /**< RF centre of the stream */
     float        rssi_cal_db;
 
@@ -60,6 +61,8 @@ static inline int channel_rx_init(channel_rx_t *rx, collector_t *out, bool debug
         return -1;
     gfsk_demod_init(&rx->demod);
     rx->decimation  = rx->reader.view_decimation;
+    rx->rate_hz     = rx->reader.view_rate_hz ? rx->reader.view_rate_hz
+                                              : CHANNELIZER_BANK_OUTPUT_RATE_HZ;
     rx->center_hz   = rx->reader.view_center_hz;
     rx->rssi_cal_db = rx->reader.view_rssi_cal_db;
     rx->out = out;
@@ -79,7 +82,7 @@ static inline int channel_rx_submit(channel_rx_t *rx, const void *event,
 /** Pre-channelization sample rate of the source radio. */
 static inline uint32_t channel_rx_radio_rate_hz(const channel_rx_t *rx)
 {
-    return rx->decimation * CHANNELIZER_BANK_OUTPUT_RATE_HZ;
+    return rx->decimation * rx->rate_hz;
 }
 
 /** RF-domain sample index of decimated sample @p decim_index of a block
