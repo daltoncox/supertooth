@@ -573,6 +573,22 @@ static void print_debug_summary(session_t *session, bool want_ble,
         session_ble_frame_counts(session, &emitted, &confirmed);
         printf("  BLE frames emitted   : %lu\n", emitted);
         printf("  BLE frames confirmed : %lu\n", confirmed);
+        ble_registry_stats_t st;
+        session_ble_discovery_stats(session, &st);
+        printf("  BLE connection discovery:\n");
+        printf("    new AAs seen        : %lu   (first-sight table inserts; mostly junk)\n",
+               st.pending_inserts);
+        printf("    AAs forgotten       : %lu   (evicted before a second sighting)\n",
+               st.pending_evictions);
+        printf("    promoted            : %lu\n", st.promoted);
+        printf("    confirmed (2 pkts)  : %lu\n", st.confirmed_vote);
+        printf("    confirmed (CONNECT) : %lu\n", st.confirmed_seed);
+        printf("    AA bit-error merges : %lu   (frames folded into their link)\n",
+               st.ghost_aa_merged);
+        if (st.confirm_latency_n)
+            printf("    time to confirm     : mean %.2f s, max %.2f s\n",
+                   st.confirm_latency_sum_s / (double)st.confirm_latency_n,
+                   st.confirm_latency_max_s);
     }
     if (want_bredr)
     {

@@ -168,6 +168,10 @@ static const ble_frame_t *find_frame_by_aa(const ble_test_out_t *out,
 /* Feed a decoder's emitted frames through a registry, collecting only the
  * frames the registry surfaces (advertising, or data whose CRC verified),
  * with their post-gate annotations (crc_ok, crc_init). */
+/* Monotonic bit clock across feeds: stands in for the capture sample index
+ * so every emitted frame is a distinct packet to the registry. */
+static uint64_t g_bit_clock = 1u;
+
 static void bts_feed_collect(ble_bitstream_decoder_t *proc,
                                ble_registry_t *registry,
                               const ble_test_stream_t *s,
@@ -177,6 +181,7 @@ static void bts_feed_collect(ble_bitstream_decoder_t *proc,
     for (unsigned int i = 0; i < s->count; i++)
     {
         uint8_t b = (uint8_t)((s->bytes[i / 8u] >> (i % 8u)) & 1u);
+        g_bit_clock++;
         if (ble_bitstream_decoder_push_bit(proc, b) != BLE_VALID_PACKET)
             continue;
         while (out->count < BTS_MAX_FRAMES)
@@ -187,6 +192,7 @@ static void bts_feed_collect(ble_bitstream_decoder_t *proc,
             ble_event_t ev;
             memset(&ev, 0, sizeof(ev));
             ev.meta.channel_index = proc->channel_index;
+            ev.meta.radio_start_sample_index = g_bit_clock;
             ev.frame = f;
             if (ble_registry_submit(registry, &ev, NULL) == 1 &&
                 out->count < BTS_MAX_FRAMES)
@@ -202,6 +208,7 @@ static void bts_feed_collect(ble_bitstream_decoder_t *proc,
         ble_event_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.meta.channel_index = proc->channel_index;
+        ev.meta.radio_start_sample_index = ++g_bit_clock;
         ev.frame = f;
         if (ble_registry_submit(registry, &ev, NULL) == 1 &&
             out->count < BTS_MAX_FRAMES)
@@ -224,8 +231,8 @@ static bool find_conn(const ble_registry_t *r, uint32_t aa,
     return false;
 }
 
-/* Confirm @p aa / @p init over the air: three empty packets promote the AA
- * and seed the candidate, one non-empty packet proves it. */
+/* Confirm @p aa / @p init over the air: one empty packet implies the
+ * CRCInit, a second (non-empty) packet implying the same value confirms. */
 static void confirm_over_air(ble_registry_t *registry, uint32_t aa, uint32_t init)
 {
     ble_bitstream_decoder_t dec;
@@ -234,11 +241,8 @@ static void confirm_over_air(ble_registry_t *registry, uint32_t aa, uint32_t ini
     ble_test_out_t out;
     const uint8_t payload[2] = {0x5Au, 0xA5u};
     bts_reset(&s);
-    for (int i = 0; i < 3; i++)
-    {
-        stream_data_packet(&s, aa, 0x01u, NULL, 0u, CH_DATA, init);
-        stream_zeros(&s, FLUSH_ZEROS);
-    }
+    stream_data_packet(&s, aa, 0x01u, NULL, 0u, CH_DATA, init);
+    stream_zeros(&s, FLUSH_ZEROS);
     stream_data_packet(&s, aa, 0x02u, payload, sizeof(payload), CH_DATA, init);
     stream_zeros(&s, FLUSH_ZEROS);
     bts_feed_collect(&dec, registry, &s, &out);
@@ -349,9 +353,9 @@ static void test_data_unknown_aa_silent(void)
 
     TEST_ASSERT(out.count == 0u);
 
-    /* The registry gates on promote-on-promise: a brand-new access address
-     * must recur (BLE_REGISTRY_PROMOTE_THRESHOLD raw frames) before it
-     * earns a slot, so a one-off unknown AA leaves no entry behind. */
+    /* A brand-new access address must recur (two packets agreeing on the
+     * CRCInit, or BLE_REGISTRY_PROMOTE_THRESHOLD frames) before it earns a
+     * slot, so a one-off unknown AA leaves no entry behind. */
     ble_connection_snapshot_t snap;
     TEST_ASSERT(!find_conn(&registry, AA_DATA, &snap));
 
@@ -359,8 +363,8 @@ static void test_data_unknown_aa_silent(void)
 }
 
 /* ---------------------------------------------------------------------------
- * 4. Empty packet -> candidate -> proof on non-empty packet -> confirmed ->
- *    subsequent empty packet accepted (decoder -> registry gating).
+ * 4. Idle link: empty packets alone confirm (each implies the CRCInit; two
+ *    distinct packets agreeing confirm), then non-empty packets verify.
  * ---------------------------------------------------------------------------*/
 static void test_recovery_lifecycle(void)
 {
@@ -373,42 +377,33 @@ static void test_recovery_lifecycle(void)
     ble_test_stream_t s;
     ble_test_out_t out;
 
-    /* Phase 1: 0-length packets produce a candidate, nothing surfaced. The
-     * AA must first recur enough times to earn a connection slot
-     * (BLE_REGISTRY_PROMOTE_THRESHOLD); the first rounds only bump the
-     * pending tally, the final one reverses the CRC into a candidate. */
-    for (int round = 0; round < 3; round++)
-    {
-        bts_reset(&s);
-        stream_data_packet(&s, AA_DATA, 0x01u, NULL, 0u, CH_DATA, INIT_DATA);
-        stream_zeros(&s, FLUSH_ZEROS);
-        bts_feed_collect(&dec, &registry, &s, &out);
-        TEST_ASSERT(out.count == 0u);
-    }
-
-    ble_connection_snapshot_t snap;
-    TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
-    TEST_ASSERT(snap.state == BLE_CONNECTION_COLLECTING);
-    TEST_ASSERT(snap.candidate_count == 1u);
-
-    /* Phase 2: a non-empty packet proves the candidate -> confirmed, and
-     * the proving packet itself is surfaced. */
-    const uint8_t payload[5] = {9, 8, 7, 6, 5};
+    /* Phase 1: one empty packet: pending only, nothing surfaced. */
     bts_reset(&s);
-    stream_data_packet(&s, AA_DATA, 0x02u, payload, sizeof(payload), CH_DATA,
-                        INIT_DATA);
+    stream_data_packet(&s, AA_DATA, 0x01u, NULL, 0u, CH_DATA, INIT_DATA);
+    stream_zeros(&s, FLUSH_ZEROS);
+    bts_feed_collect(&dec, &registry, &s, &out);
+    TEST_ASSERT(out.count == 0u);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(!find_conn(&registry, AA_DATA, &snap));
+
+    /* Phase 2: a second empty packet (SN/NESN toggled) agrees -> the AA
+     * is promoted and confirmed at once, and the packet is surfaced. */
+    bts_reset(&s);
+    stream_data_packet(&s, AA_DATA, 0x0Du, NULL, 0u, CH_DATA, INIT_DATA);
     stream_zeros(&s, FLUSH_ZEROS);
     bts_feed_collect(&dec, &registry, &s, &out);
     TEST_ASSERT(out.count == 1u);
-
     TEST_ASSERT(find_conn(&registry, AA_DATA, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_CONFIRMED);
     TEST_ASSERT(snap.crc_init == INIT_DATA);
     TEST_ASSERT(snap.candidate_count == 0u);
+    TEST_ASSERT(snap.total_packets == 2u);
 
-    /* Phase 3: now 0-length packets verify against the confirmed CRCInit. */
+    /* Phase 3: non-empty packets verify against the confirmed CRCInit. */
+    const uint8_t payload[5] = {9, 8, 7, 6, 5};
     bts_reset(&s);
-    stream_data_packet(&s, AA_DATA, 0x01u, NULL, 0u, CH_DATA, INIT_DATA);
+    stream_data_packet(&s, AA_DATA, 0x02u, payload, sizeof(payload), CH_DATA,
+                        INIT_DATA);
     stream_zeros(&s, FLUSH_ZEROS);
     bts_feed_collect(&dec, &registry, &s, &out);
     TEST_ASSERT(out.count == 1u);
@@ -891,6 +886,21 @@ static void test_implausible_aa_rejected(void)
     }
 }
 
+/* Spec AA rules (Core Vol 6 Part B 2.1.2), one vector per rule. */
+static void test_aa_rules(void)
+{
+    TEST_ASSERT(ble_data_aa_plausible(AA_DATA));
+    TEST_ASSERT(ble_data_aa_plausible(0x12345678u));
+    TEST_ASSERT(ble_data_aa_plausible(0xAF9A9BB1u));
+    TEST_ASSERT(!ble_data_aa_plausible(0x00000000u));    /* run */
+    TEST_ASSERT(!ble_data_aa_plausible(0x8E89BED6u));    /* advertising AA */
+    TEST_ASSERT(!ble_data_aa_plausible(0x8E89BED7u));    /* 1 bit from it */
+    TEST_ASSERT(!ble_data_aa_plausible(0x5A5A5A5Au));    /* equal octets */
+    TEST_ASSERT(!ble_data_aa_plausible(0x5555A555u));    /* > 24 transitions */
+    TEST_ASSERT(!ble_data_aa_plausible(0x03E9BED6u));    /* < 2 MSB transitions */
+    TEST_ASSERT(!ble_data_aa_plausible(0xF0E9BED6u));
+}
+
 /* ---------------------------------------------------------------------------
  * 15. Implausible data headers are rejected: LLID==00 and RFU!=0.
  * ---------------------------------------------------------------------------*/
@@ -1037,6 +1047,7 @@ int main(void)
     test_adv_crc_fail_still_emitted();
     test_decoder_null_guards();
     test_implausible_aa_rejected();
+    test_aa_rules();
     test_implausible_header_rejected();
     test_preamble_mismatch_rejected();
     test_pending_queue_bounded();

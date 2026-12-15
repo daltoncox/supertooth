@@ -248,6 +248,30 @@ uint32_t ble_crc_reverse_init_len2(const uint8_t header[2], uint32_t rx_crc)
     return init;
 }
 
+uint32_t ble_crc_reverse_init(const uint8_t *pdu, unsigned int len, uint32_t rx_crc)
+{
+    if (!pdu && len)
+        return 0u;
+
+    /* Unwind ble_crc_calc() one bit at a time, last bit first. The forward
+     * step is crc' = (crc << 1) ^ (fb ? POLY : 0) with fb = crc[23] ^ d.
+     * POLY has bit 0 set and the shift clears bit 0, so fb = crc'[0];
+     * then crc[22:0] = (crc' ^ fb*POLY) >> 1 and crc[23] = fb ^ d. */
+    uint32_t crc = rx_crc & BLE_CRC_MASK;
+    for (unsigned int i = len; i-- > 0u;)
+    {
+        for (unsigned int bit = 8u; bit-- > 0u;)
+        {
+            uint32_t d = (uint32_t)((pdu[i] >> bit) & 1u);
+            uint32_t fb = crc & 1u;
+            if (fb)
+                crc ^= BLE_CRC_POLY;
+            crc = (crc >> 1u) | ((fb ^ d) << 23u);
+        }
+    }
+    return crc & BLE_CRC_MASK;
+}
+
 int ble_connect_ind_parse(const uint8_t ll_data[BLE_CONNECT_IND_DATA_MAX_BYTES],
                           ble_connect_ind_params_t *out)
 {

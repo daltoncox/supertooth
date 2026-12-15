@@ -47,7 +47,8 @@ void ble_registry_init(ble_registry_t *r, const ble_registry_config_t *cfg)
     if (cfg)
         r->cfg = *cfg;
     r->next_id = 1u;
-    registry_pending_init(&r->pending, BLE_REGISTRY_PENDING_CAP);
+    r->pending = calloc((size_t)BLE_PENDING_SETS * BLE_PENDING_WAYS,
+                        sizeof(*r->pending));
     pthread_mutex_init(&r->lock, NULL);
 }
 
@@ -66,6 +67,7 @@ void ble_registry_free(ble_registry_t *r)
         return;
     free(r->conns);
     free(r->devices);
+    free(r->pending);
     pthread_mutex_destroy(&r->lock);
     memset(r, 0, sizeof(*r));
 }
@@ -140,52 +142,207 @@ static ble_connection_t *conn_create(ble_registry_t *r, uint32_t aa)
     c->connection_id = r->next_id++;
     c->first_seen_ms = now;
     c->last_seen_ms = now;
+    r->stats.promoted++;
     return c;
 }
 
-/* Connection for @p aa. Unknown AAs are created at once when @p force,
- * otherwise only after BLE_REGISTRY_PROMOTE_THRESHOLD sightings. */
-static ble_connection_t *conn_acquire(ble_registry_t *r, uint32_t aa, bool force)
+/* Confirmed connection whose AA is within two bits of @p aa and whose
+ * CRCInit is @p crc_init: @p aa is then that link's packet with AA bit
+ * errors (a valid CRC under the link's CRCInit cannot be a coincidence),
+ * not a new connection. NULL when none. */
+static ble_connection_t *conn_find_ghost_parent(const ble_registry_t *r,
+                                               uint32_t aa, uint32_t crc_init)
 {
-    ble_connection_t *c = conn_find(r, aa);
-    if (c)
-        return c;
-    if (!force &&
-        registry_pending_bump(&r->pending, aa) < BLE_REGISTRY_PROMOTE_THRESHOLD)
-        return NULL;
-    registry_pending_forget(&r->pending, aa);
-    return conn_create(r, aa);
+    for (size_t i = 0; i < r->conns_count; i++)
+    {
+        const ble_crc_recovery_t *l = &r->conns[i].link;
+        if (l->state == BLE_CONNECTION_CONFIRMED && l->crc_init == crc_init &&
+            __builtin_popcount(l->access_address ^ aa) <= 2)
+            return &r->conns[i];
+    }
+    return NULL;
 }
 
-/* Remember @p crc_init as a candidate (deduplicated; FIFO when full). */
-static void link_add_candidate(ble_crc_recovery_t *link, uint32_t crc_init)
+/* Remember a vote candidate (deduplicated per source; FIFO when full). */
+static void link_add_candidate(ble_crc_recovery_t *link, ble_crc_candidate_t cand)
 {
-    crc_init &= BLE_CRC_MASK;
-
+    cand.crc_init &= BLE_CRC_MASK;
     for (unsigned int i = 0; i < link->candidate_count; i++)
-        if (link->candidates[i] == crc_init)
+        if (link->candidates[i].crc_init == cand.crc_init &&
+            link->candidates[i].src == cand.src)
             return;
 
     if (link->candidate_count < BLE_REGISTRY_MAX_CANDIDATES)
     {
-        link->candidates[link->candidate_count++] = crc_init;
+        link->candidates[link->candidate_count++] = cand;
         return;
     }
+    link->candidates[link->candidate_next] = cand;
+    link->candidate_next = (link->candidate_next + 1u) % BLE_REGISTRY_MAX_CANDIDATES;
+}
 
-    memmove(&link->candidates[0], &link->candidates[1],
-            (BLE_REGISTRY_MAX_CANDIDATES - 1u) * sizeof(link->candidates[0]));
-    link->candidates[BLE_REGISTRY_MAX_CANDIDATES - 1u] = crc_init;
+/* Pin the CONNECT_IND CRCInit (replaces an earlier seed). */
+static void link_set_seed(ble_crc_recovery_t *link, uint32_t crc_init)
+{
+    link->seed.crc_init = crc_init & BLE_CRC_MASK;
+    link->seed.src = BLE_CAND_SRC_SEED;
+    link->has_seed = true;
+}
+
+/* True when two candidates agree and come from different packets (a seed
+ * differs from every packet). */
+static bool cand_agrees(const ble_crc_candidate_t *a, const ble_crc_candidate_t *b)
+{
+    return a->crc_init == b->crc_init && a->src != b->src;
+}
+
+/* ---------------------------------------------------------------------------
+ * First-sight table (caller holds the lock)
+ * ---------------------------------------------------------------------------*/
+
+static ble_pending_entry_t *pending_set(const ble_registry_t *r, uint32_t aa)
+{
+    uint32_t h = (aa * 0x9E3779B1u) >> 17u;   /* 15 bits = 32768 sets */
+    return &r->pending[(size_t)(h % BLE_PENDING_SETS) * BLE_PENDING_WAYS];
+}
+
+static ble_pending_entry_t *pending_find(const ble_registry_t *r, uint32_t aa)
+{
+    if (!r->pending)
+        return NULL;
+    ble_pending_entry_t *set = pending_set(r, aa);
+    for (unsigned int w = 0; w < BLE_PENDING_WAYS; w++)
+        if (set[w].count && set[w].aa == aa)
+            return &set[w];
+    return NULL;
+}
+
+/* Insert @p aa, evicting the set's least recently used entry. */
+static ble_pending_entry_t *pending_insert(ble_registry_t *r, uint32_t aa)
+{
+    ble_pending_entry_t *set = pending_set(r, aa);
+    ble_pending_entry_t *victim = &set[0];
+    for (unsigned int w = 0; w < BLE_PENDING_WAYS; w++)
+    {
+        if (!set[w].count)
+        {
+            victim = &set[w];
+            break;
+        }
+        if (set[w].seq < victim->seq)
+            victim = &set[w];
+    }
+    if (victim->count)
+        r->stats.pending_evictions++;
+    r->stats.pending_inserts++;
+    memset(victim, 0, sizeof(*victim));
+    victim->aa = aa;
+    return victim;
+}
+
+/* Connection for the CONNECT_IND AA @p aa, created at once. Any pending
+ * sightings carry over as vote candidates. */
+static ble_connection_t *conn_acquire_forced(ble_registry_t *r, uint32_t aa)
+{
+    ble_connection_t *c = conn_find(r, aa);
+    if (c)
+        return c;
+    ble_pending_entry_t *e = pending_find(r, aa);
+    c = conn_create(r, aa);
+    if (c && e)
+    {
+        for (unsigned int i = 0; i < e->cand_count; i++)
+            link_add_candidate(&c->link, e->cand[i]);
+        c->first_sample = e->first_sample;
+    }
+    if (e)
+        memset(e, 0, sizeof(*e));
+    return c;
+}
+
+/* Connection for data AA @p aa, or NULL while it is still only pending.
+ * The AA is promoted once two of its packets agree on a CRCInit (the
+ * packet in hand then confirms it in gate_data_pdu) or after
+ * BLE_REGISTRY_PROMOTE_THRESHOLD sightings. */
+static ble_connection_t *conn_acquire_data(ble_registry_t *r, uint32_t aa,
+                                           ble_crc_candidate_t cand,
+                                           uint64_t sample)
+{
+    ble_connection_t *c = conn_find(r, aa);
+    if (c || !r->pending)
+        return c;
+
+    ble_pending_entry_t *e = pending_find(r, aa);
+    if (!e)
+    {
+        e = pending_insert(r, aa);
+        e->first_sample = sample;
+    }
+    e->count++;
+    e->seq = ++r->pending_seq;
+
+    bool agrees = false;
+    for (unsigned int i = 0; i < e->cand_count; i++)
+        if (cand_agrees(&e->cand[i], &cand))
+            agrees = true;
+
+    if (!agrees && e->count < BLE_REGISTRY_PROMOTE_THRESHOLD)
+    {
+        if (e->cand_count < BLE_PENDING_CANDIDATES)
+            e->cand[e->cand_count++] = cand;
+        else
+        {
+            e->cand[e->cand_next] = cand;
+            e->cand_next = (e->cand_next + 1u) % BLE_PENDING_CANDIDATES;
+        }
+        return NULL;
+    }
+
+    /* Earlier sightings become the new link's vote candidates; the packet
+     * in hand is gated against them next. Its own sighting was counted
+     * here, so the link starts at count - 1 packets. */
+    unsigned long earlier = e->count - 1u;
+    uint64_t first = e->first_sample;
+    ble_pending_entry_t saved = *e;
+    memset(e, 0, sizeof(*e));
+    c = conn_create(r, aa);
+    if (!c)
+        return NULL;
+    for (unsigned int i = 0; i < saved.cand_count; i++)
+        link_add_candidate(&c->link, saved.cand[i]);
+    c->link.packets_seen = earlier;
+    c->first_sample = first;
+    return c;
+}
+
+static void note_confirm(ble_registry_t *r, ble_connection_t *c,
+                         uint64_t sample, uint32_t rate_hz, bool via_seed)
+{
+    if (via_seed)
+        r->stats.confirmed_seed++;
+    else
+        r->stats.confirmed_vote++;
+    if (rate_hz && sample >= c->first_sample && c->first_sample)
+    {
+        double dt = (double)(sample - c->first_sample) / (double)rate_hz;
+        r->stats.confirm_latency_sum_s += dt;
+        r->stats.confirm_latency_n++;
+        if (dt > r->stats.confirm_latency_max_s)
+            r->stats.confirm_latency_max_s = dt;
+    }
 }
 
 /* CRC gate for one dewhitened data PDU. Caller holds the lock.
  *
  * A confirmed link accepts PDUs whose CRC matches its CRCInit. An
- * unconfirmed link learns candidates from empty PDUs (whose 2-byte header
- * pins the CRCInit) and confirms the first candidate that verifies a
- * non-empty PDU. Returns true and sets *crc_init_out on accept. */
+ * unconfirmed link confirms the CRCInit implied by @p cand once another
+ * packet (or the CONNECT_IND seed) implied the same value. Returns true
+ * and sets *crc_init_out on accept. */
 static bool gate_data_pdu(ble_registry_t *r, ble_connection_t *c,
                           const uint8_t *pdu, unsigned int pdu_bytes,
-                          uint32_t rx_crc, uint32_t *crc_init_out)
+                          uint32_t rx_crc, ble_crc_candidate_t cand,
+                          uint64_t sample, uint32_t rate_hz,
+                          uint32_t *crc_init_out)
 {
     ble_crc_recovery_t *link = &c->link;
     link->packets_seen++;
@@ -201,25 +358,25 @@ static bool gate_data_pdu(ble_registry_t *r, ble_connection_t *c,
         return true;
     }
 
-    if (pdu_bytes == 2u)
+    bool via_seed = link->has_seed && cand_agrees(&link->seed, &cand);
+    bool agrees = via_seed;
+    for (unsigned int i = 0; !agrees && i < link->candidate_count; i++)
+        agrees = cand_agrees(&link->candidates[i], &cand);
+    if (!agrees)
     {
-        link_add_candidate(link, ble_crc_reverse_init_len2(pdu, rx_crc));
+        link_add_candidate(link, cand);
         return false;
     }
 
-    for (unsigned int i = 0; i < link->candidate_count; i++)
-    {
-        uint32_t cand = link->candidates[i];
-        if (ble_crc_calc(pdu, pdu_bytes, cand) != rx_crc)
-            continue;
-        link->state = BLE_CONNECTION_CONFIRMED;
-        link->crc_init = cand;
-        link->candidate_count = 0u;
-        link->packets_accepted++;
-        *crc_init_out = cand;
-        return true;
-    }
-    return false;
+    link->state = BLE_CONNECTION_CONFIRMED;
+    link->crc_init = cand.crc_init;
+    link->candidate_count = 0u;
+    link->candidate_next = 0u;
+    link->has_seed = false;
+    link->packets_accepted++;
+    note_confirm(r, c, sample, rate_hz, via_seed);
+    *crc_init_out = cand.crc_init;
+    return true;
 }
 
 /* ---------------------------------------------------------------------------
@@ -275,7 +432,7 @@ static void device_ingest_locked(ble_registry_t *r, const ble_advertiser_event_t
     /* CONNECT_IND: link both peers to the connection and seed its CRCInit.
      * The conns table is separate from devices, so c survives the device
      * rows created below; device pointers do not, hence the id. */
-    ble_connection_t *c = conn_acquire(r, ev->conn_access_address, true);
+    ble_connection_t *c = conn_acquire_forced(r, ev->conn_access_address);
     ble_device_entry_t *init = device_ensure(r, ev->conn_initiator_addr);
     uint64_t init_id = init ? init->device_id : 0u;
     ble_device_entry_t *adv = device_ensure(r, ev->conn_advertiser_addr);
@@ -288,7 +445,7 @@ static void device_ingest_locked(ble_registry_t *r, const ble_advertiser_event_t
     c->device_id_peripheral = adv->device_id;
     c->link.last_used_seq = ++r->seq;
     if (c->link.state != BLE_CONNECTION_CONFIRMED)
-        link_add_candidate(&c->link, ev->conn_crc_init);
+        link_set_seed(&c->link, ev->conn_crc_init);
 }
 
 /* Fill one connection snapshot. Caller holds the lock. */
@@ -334,7 +491,7 @@ static void fill_connection_snapshot(const ble_registry_t *r,
     s->access_address = e->access_address;
     s->crc_init_confirmed = (e->state == BLE_CONNECTION_CONFIRMED) ? 1 : 0;
     s->crc_init = e->crc_init;
-    s->candidate_count = e->candidate_count;
+    s->candidate_count = e->candidate_count + (e->has_seed ? 1u : 0u);
     s->state = (int)e->state;
     s->device_id_central = c->device_id_central;
     s->device_id_peripheral = c->device_id_peripheral;
@@ -430,11 +587,34 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
     uint32_t crc_init = 0u;
     bool accepted = false;
 
+    /* Distinct per packet: end sample + channel. */
+    const uint64_t sample = event->meta.radio_start_sample_index;
+    ble_crc_candidate_t cand = {
+        .crc_init = ble_crc_reverse_init(pdu, pdu_bytes, rx_crc),
+        .src = (sample << 6u) ^ (uint64_t)event->meta.channel_index,
+    };
+
     LOCK(r);
-    ble_connection_t *c = conn_acquire(r, event->frame.access_address, false);
+    if (!conn_find(r, event->frame.access_address))
+    {
+        ble_connection_t *parent = conn_find_ghost_parent(
+            r, event->frame.access_address, cand.crc_init);
+        if (parent)
+        {
+            event->frame.access_address = parent->link.access_address;
+            r->stats.ghost_aa_merged++;
+        }
+    }
+    ble_connection_t *c = conn_acquire_data(r, event->frame.access_address,
+                                            cand, sample);
     if (c)
     {
-        accepted = gate_data_pdu(r, c, pdu, pdu_bytes, rx_crc, &crc_init);
+        if (!c->sample_rate_hz)
+            c->sample_rate_hz = event->meta.radio_sample_rate_hz;
+        if (!c->first_sample)
+            c->first_sample = sample;
+        accepted = gate_data_pdu(r, c, pdu, pdu_bytes, rx_crc, cand, sample,
+                                 event->meta.radio_sample_rate_hz, &crc_init);
         c->last_seen_ms = now_ms();
         packet_rate_add(&c->rate, c->last_seen_ms / 1000u);
         if (!isnan(event->meta.rssi_dbr))
@@ -516,6 +696,18 @@ size_t ble_registry_get_devices(const ble_registry_t *r,
     }
     UNLOCK(r);
     return n;
+}
+
+void ble_registry_get_stats(const ble_registry_t *r, ble_registry_stats_t *out)
+{
+    if (!out)
+        return;
+    memset(out, 0, sizeof(*out));
+    if (!r)
+        return;
+    LOCK(r);
+    *out = r->stats;
+    UNLOCK(r);
 }
 
 size_t ble_registry_get_connections(const ble_registry_t *r,

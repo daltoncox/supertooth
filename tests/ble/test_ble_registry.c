@@ -2,9 +2,9 @@
  *
  * The bitstream-decoder suite already covers the decoder->registry path over
  * the air; these tests drive ble_registry_submit() directly with framed
- * events to pin the registry's own contracts: promote-on-promise,
- * candidate FIFO, confirm/prove, enforce_crc, LRU eviction, pending cap,
- * CONNECT_IND linkage, and the getters. All state is observed through the
+ * events to pin the registry's own contracts: confirm on two agreeing
+ * packets, candidate FIFO, enforce_crc, LRU eviction, the first-sight
+ * table, CONNECT_IND linkage, and the getters. All state is observed through the
  * public snapshot API. */
 #include <stdbool.h>
 #include <stdio.h>
@@ -46,6 +46,9 @@ static void make_frame(ble_frame_t *frame, ble_frame_kind_t kind, uint32_t aa,
     frame->raw_pdu_bytes = (uint16_t)(pdu_bytes + BLE_CRC_BYTES);
 }
 
+/* Capture sample index stand-in: every event is a distinct packet. */
+static uint64_t g_sample = 1000u;
+
 static void make_data_event(ble_event_t *ev, uint32_t aa, uint8_t hdr0,
                             const uint8_t *payload, unsigned int payload_len,
                             uint32_t crc_init)
@@ -57,6 +60,8 @@ static void make_data_event(ble_event_t *ev, uint32_t aa, uint8_t hdr0,
         memcpy(&pdu[2], payload, payload_len);
     memset(ev, 0, sizeof(*ev));
     ev->meta.channel_index = CH;
+    ev->meta.radio_start_sample_index = (g_sample += 1000u);
+    ev->meta.radio_sample_rate_hz = 1000000u;
     make_frame(&ev->frame, BLE_FRAME_DATA, aa, pdu, 2u + payload_len, CH,
                crc_init);
 }
@@ -91,16 +96,21 @@ static bool find_conn(const ble_registry_t *r, uint32_t aa,
     return false;
 }
 
-/* Three empty PDUs promote @p aa and seed its CRCInit candidate; one
- * non-empty PDU then confirms it. */
+/* Corrupt a data event's air CRC so it implies a junk CRCInit. */
+static void corrupt_crc(ble_event_t *ev, unsigned int k)
+{
+    unsigned int n = ev->frame.raw_pdu_bytes;
+    ev->frame.raw_pdu[n - 1u] ^= (uint8_t)(0x01u + k * 0x11u);
+    ev->frame.raw_pdu[n - 2u] ^= (uint8_t)(0x23u + k * 0x07u);
+}
+
+/* One empty PDU implies @p aa's CRCInit; one non-empty PDU implying the
+ * same value confirms it. */
 static void confirm_aa(ble_registry_t *r, uint32_t aa, uint32_t init)
 {
     ble_event_t ev;
-    for (int i = 0; i < 3; i++)
-    {
-        make_data_event(&ev, aa, 0x01u, NULL, 0u, init);
-        ble_registry_submit(r, &ev, NULL);
-    }
+    make_data_event(&ev, aa, 0x01u, NULL, 0u, init);
+    TEST_ASSERT(ble_registry_submit(r, &ev, NULL) == 0);
     const uint8_t payload[2] = {0x55u, 0xAAu};
     make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), init);
     TEST_ASSERT(ble_registry_submit(r, &ev, NULL) == 1);
@@ -195,42 +205,33 @@ static void test_data_confirm_lifecycle(void)
     ble_registry_t r;
     ble_registry_init(&r, NULL);
     ble_event_t ev;
-    ble_connection_snapshot_t touched;
+    ble_connection_snapshot_t touched, snap;
 
-    /* Three empty packets promote the AA and seed one candidate. */
-    for (int i = 0; i < 3; i++)
-    {
-        make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
-        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
-    }
-    ble_connection_snapshot_t snap;
-    TEST_ASSERT(find_conn(&r, AA_X, &snap));
-    TEST_ASSERT(snap.state == BLE_CONNECTION_COLLECTING);
-    TEST_ASSERT(snap.candidate_count == 1u);
-    TEST_ASSERT(!snap.crc_init_confirmed);
-    TEST_ASSERT(strcmp(snap.addr_str, "0x9E3C5A77") == 0);
+    /* One empty packet: pending only, no connection. */
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    TEST_ASSERT(!find_conn(&r, AA_X, &snap));
 
-    /* A non-empty packet under the candidate confirms and surfaces, and
-     * the frame is stamped with the CRCInit it verified under. */
-    const uint8_t payload[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
-    make_data_event(&ev, AA_X, 0x02u, payload, sizeof(payload), INIT_X);
+    /* A second empty packet (idle link) agrees: promoted, confirmed and
+     * surfaced, stamped with the CRCInit. */
+    make_data_event(&ev, AA_X, 0x0Du, NULL, 0u, INIT_X);
     memset(&touched, 0xA5, sizeof(touched));
     TEST_ASSERT(ble_registry_submit(&r, &ev, &touched) == 1);
     TEST_ASSERT(ev.frame.crc_ok == 1u && ev.frame.crc_init == INIT_X);
     TEST_ASSERT(touched.access_address == AA_X);
     TEST_ASSERT(touched.crc_init_confirmed && touched.crc_init == INIT_X);
     TEST_ASSERT(touched.candidate_count == 0u);
+    TEST_ASSERT(touched.total_packets == 2u);
+    TEST_ASSERT(strcmp(touched.addr_str, "0x9E3C5A77") == 0);
 
-    /* The decoder trusts the stamp. */
+    /* Non-empty packets verify; the decoder trusts the stamp. */
+    const uint8_t payload[4] = {0xDEu, 0xADu, 0xBEu, 0xEFu};
+    make_data_event(&ev, AA_X, 0x02u, payload, sizeof(payload), INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
     ble_packet_t pkt;
     TEST_ASSERT(ble_decode_frame(&ev.frame, CH, &pkt) == 0);
     TEST_ASSERT(pkt.crc_ok == 1u && pkt.crc_init == INIT_X);
     TEST_ASSERT(pkt.pdu.data.payload_len == sizeof(payload));
-
-    /* The first two empties only bumped the pending tally (no connection
-     * yet), so seen counts the promoting empty plus the verified frames. */
-    make_data_event(&ev, AA_X, 0x02u, payload, sizeof(payload), INIT_X);
-    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
     TEST_ASSERT(find_conn(&r, AA_X, &snap));
     TEST_ASSERT(snap.total_packets == 3u);
 
@@ -241,12 +242,68 @@ static void test_data_confirm_lifecycle(void)
     TEST_ASSERT(ev.frame.crc_ok == 0u);
 
     /* Enforced registries hide collecting links but show confirmed ones. */
-    ble_registry_set_enforce_crc(&r, 1);
+    for (int k = 0; k < 3; k++)
+    {
+        make_data_event(&ev, AA_X + 2u, 0x01u, NULL, 0u, INIT_X);
+        corrupt_crc(&ev, (unsigned)k);
+        ble_registry_submit(&r, &ev, NULL);
+    }
     ble_connection_snapshot_t conns[4];
+    TEST_ASSERT(ble_registry_get_connections(&r, conns, 4u) == 2u);
+    ble_registry_set_enforce_crc(&r, 1);
     TEST_ASSERT(ble_registry_get_connections(&r, conns, 4u) == 1u);
     TEST_ASSERT(conns[0].crc_init_confirmed);
     ble_registry_set_enforce_crc(&r, 0);
 
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.confirmed_vote == 1u && st.confirmed_seed == 0u);
+    TEST_ASSERT(st.promoted == 2u);
+    TEST_ASSERT(st.confirm_latency_n == 1u);
+    TEST_ASSERT(st.confirm_latency_max_s > 0.0009 && st.confirm_latency_max_s < 0.0011);
+
+    ble_registry_free(&r);
+}
+
+/* A packet whose AA has a bit error but whose CRC verifies under a
+ * confirmed link's CRCInit belongs to that link: no ghost connection. */
+static void test_ghost_aa_merged(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    confirm_aa(&r, AA_X, INIT_X);
+    ble_event_t ev;
+    for (int k = 0; k < 3; k++)
+    {
+        make_data_event(&ev, AA_X ^ 0x00001000u, 0x01u, NULL, 0u, INIT_X);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+        TEST_ASSERT(ev.frame.access_address == AA_X);
+    }
+    /* Same CRCInit but far AA: a different connection, left alone. */
+    make_data_event(&ev, 0x12345678u, 0x01u, NULL, 0u, INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    ble_connection_snapshot_t conns[4];
+    TEST_ASSERT(ble_registry_get_connections(&r, conns, 4u) == 1u);
+    TEST_ASSERT(conns[0].total_packets == 5u);
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.ghost_aa_merged == 3u);
+    ble_registry_free(&r);
+}
+
+/* The same packet delivered twice (same sample + channel) never confirms. */
+static void test_same_packet_no_self_confirm(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    ble_event_t ev;
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    ble_event_t dup = ev;
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    ev = dup;
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    ble_connection_snapshot_t snap;
+    TEST_ASSERT(!find_conn(&r, AA_X, &snap) || !snap.crc_init_confirmed);
     ble_registry_free(&r);
 }
 
@@ -256,32 +313,72 @@ static void test_candidate_fifo_cap(void)
     ble_registry_init(&r, NULL);
     ble_event_t ev;
 
-    /* Three identical empties promote + seed candidate #1. */
-    for (int i = 0; i < 3; i++)
+    /* One good packet, then enough corrupt ones to promote the AA and push
+     * the good candidate out of the FIFO. */
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    ble_registry_submit(&r, &ev, NULL);
+    for (unsigned int k = 0u; k < BLE_REGISTRY_MAX_CANDIDATES + 2u; k++)
     {
         make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
-        ble_registry_submit(&r, &ev, NULL);
+        corrupt_crc(&ev, k);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
     }
-    /* Four more empties with distinct air CRCs seed distinct candidates. */
-    for (unsigned int i = 1u; i <= 4u; i++)
-    {
-        make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
-        ev.frame.raw_pdu[2] ^= (uint8_t)(i * 0x11u);
-        ev.frame.raw_pdu[3] ^= (uint8_t)(i * 0x23u);
-        ble_registry_submit(&r, &ev, NULL);
-    }
-
     ble_connection_snapshot_t snap;
     TEST_ASSERT(find_conn(&r, AA_X, &snap));
     TEST_ASSERT(snap.state == BLE_CONNECTION_COLLECTING);
     TEST_ASSERT(snap.candidate_count == BLE_REGISTRY_MAX_CANDIDATES);
 
-    /* FIFO: the oldest (true) candidate was evicted, so a valid non-empty
-     * packet no longer confirms. */
+    /* The good candidate was evicted, so the next good packet only votes;
+     * the one after it confirms. */
     const uint8_t payload[2] = {0x01u, 0x02u};
     make_data_event(&ev, AA_X, 0x02u, payload, sizeof(payload), INIT_X);
     TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    TEST_ASSERT(find_conn(&r, AA_X, &snap));
+    TEST_ASSERT(snap.crc_init_confirmed && snap.crc_init == INIT_X);
 
+    ble_registry_free(&r);
+}
+
+/* A slow link (one sighting, then tens of thousands of junk AAs, then a
+ * second sighting) still confirms: the first-sight table must not forget
+ * it. Random junk never confirms anything. */
+static void test_slow_link_under_junk(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    ble_event_t ev;
+    uint32_t lcg = 0xC0FFEEu;
+
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    ble_registry_submit(&r, &ev, NULL);
+    for (unsigned int i = 0; i < 200000u; i++)
+    {
+        lcg = lcg * 1664525u + 1013904223u;
+        uint32_t aa = lcg;
+        lcg = lcg * 1664525u + 1013904223u;
+        uint8_t pl[4] = {(uint8_t)lcg, (uint8_t)(lcg >> 8),
+                         (uint8_t)(lcg >> 16), (uint8_t)(lcg >> 24)};
+        lcg = lcg * 1664525u + 1013904223u;
+        make_data_event(&ev, aa, 0x02u, pl, (lcg >> 8) % 5u, lcg & 0xFFFFFFu);
+        corrupt_crc(&ev, lcg >> 28);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+        if (i == 30000u)
+        {
+            /* ~6 s of junk at 5k/s later, the link is heard again. */
+            make_data_event(&ev, AA_X, 0x09u, NULL, 0u, INIT_X);
+            TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+        }
+    }
+    ble_registry_set_enforce_crc(&r, 1);
+    ble_connection_snapshot_t conns[4];
+    TEST_ASSERT(ble_registry_get_connections(&r, conns, 4u) == 1u);
+    TEST_ASSERT(conns[0].access_address == AA_X);
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.confirmed_vote == 1u);
+    TEST_ASSERT(st.pending_inserts > 190000u);
     ble_registry_free(&r);
 }
 
@@ -334,12 +431,14 @@ static void test_connect_ind_linkage(void)
         }
     }
 
-    /* One non-empty data packet confirms the seeded CRCInit. */
-    const uint8_t data[3] = {0x01u, 0x02u, 0x03u};
-    make_data_event(&ev, AA_X, 0x02u, data, sizeof(data), INIT_X);
+    /* One empty data packet (idle link) confirms the seeded CRCInit. */
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
     TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
     TEST_ASSERT(find_conn(&r, AA_X, &c));
     TEST_ASSERT(c.crc_init_confirmed && c.crc_init == INIT_X);
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.confirmed_seed == 1u);
 
     /* With no data-frame RSSI, the connection averages its peers' RSSI. */
     ble_registry_free(&r);
@@ -356,7 +455,7 @@ static void test_connect_ind_linkage(void)
 
 static void test_pending_cap_and_lru_eviction(void)
 {
-    /* Junk path: distinct AAs seen once never allocate (pending cap 1024). */
+    /* Junk path: distinct AAs seen once never allocate. */
     {
         ble_registry_t r;
         ble_registry_init(&r, NULL);
@@ -371,8 +470,9 @@ static void test_pending_cap_and_lru_eviction(void)
         ble_registry_free(&r);
     }
 
-    /* Overflow: 513 promoted AAs exceed the 512 connection slots; the
-     * confirmed link must survive victim selection. */
+    /* Overflow: 513 promoted (unconfirmed: their packets disagree) AAs
+     * exceed the 512 connection slots; the confirmed link must survive
+     * victim selection. */
     {
         ble_registry_t r;
         ble_registry_init(&r, NULL);
@@ -384,6 +484,7 @@ static void test_pending_cap_and_lru_eviction(void)
             {
                 make_data_event(&ev, 0x20000000u + i, 0x01u, NULL, 0u,
                                 INIT_X);
+                corrupt_crc(&ev, (unsigned)k);
                 ble_registry_submit(&r, &ev, NULL);
             }
         }
@@ -402,7 +503,10 @@ int main(void)
     test_adv_ingest_and_device();
     test_enforce_crc();
     test_data_confirm_lifecycle();
+    test_same_packet_no_self_confirm();
+    test_ghost_aa_merged();
     test_candidate_fifo_cap();
+    test_slow_link_under_junk();
     test_connect_ind_linkage();
     test_pending_cap_and_lru_eviction();
 

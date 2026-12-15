@@ -1131,6 +1131,8 @@ int session_destroy(session_t *session)
 
     bredr_registry_hop_stats(&session->bredr_registry, &session->bredr_hop_jobs,
                              &session->bredr_hop_ms);
+    ble_registry_get_stats(&session->ble_registry,
+                           &session->ble_discovery_stats);
     ble_registry_free(&session->ble_registry);
     bredr_registry_free(&session->bredr_registry);
     session->ble_collector_dropped =
@@ -1276,6 +1278,24 @@ void session_ble_frame_counts(const session_t *session,
 {
     if (emitted) *emitted = session ? session->ble_frames_emitted : 0ul;
     if (confirmed) *confirmed = session ? session->ble_frames_confirmed : 0ul;
+}
+
+void session_ble_discovery_stats(const session_t *session,
+                                 ble_registry_stats_t *out)
+{
+    if (!out)
+        return;
+    if (!session)
+    {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    if (session->torn_down)
+    {
+        *out = session->ble_discovery_stats;
+        return;
+    }
+    ble_registry_get_stats(&session->ble_registry, out);
 }
 
 unsigned long session_bredr_frame_count(const session_t *session)

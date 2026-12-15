@@ -199,6 +199,7 @@ typedef struct session {
      * registry is freed (same pattern as the counters above). */
     unsigned long bredr_hop_jobs;
     double bredr_hop_ms;
+    ble_registry_stats_t ble_discovery_stats;
 
     /* Active Info Collection (session_enable_bredr_active_info()). */
     hci_backend_t       *hci_backend;
@@ -389,6 +390,12 @@ void session_ble_frame_counts(const session_t *session,
                               unsigned long *confirmed);
 
 unsigned long session_bredr_frame_count(const session_t *session);
+
+/** BLE connection-discovery counters (first-sight table, promotions,
+ *  confirmations, confirm latency); after teardown, the snapshot from
+ *  session_destroy(). */
+void session_ble_discovery_stats(const session_t *session,
+                                 ble_registry_stats_t *out);
 
 /** Hop-sequence windows solved (full clock / AFH map) and the solver time
  *  in ms; after teardown, the snapshot from session_destroy(). */

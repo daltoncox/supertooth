@@ -63,6 +63,13 @@ uint32_t ble_extract_crc(const uint8_t crc_bytes[3]);
  */
 uint32_t ble_crc_reverse_init_len2(const uint8_t header[2], uint32_t rx_crc);
 
+/**
+ * Recover the CRCInit that produces @p rx_crc over any @p len byte PDU
+ * (header + payload, dewhitened) by running the CRC LFSR backward.
+ * Equivalent to ble_crc_reverse_init_len2() for len == 2.
+ */
+uint32_t ble_crc_reverse_init(const uint8_t *pdu, unsigned int len, uint32_t rx_crc);
+
 #define BLE_ADDR_LEN 6u
 /** "XX:XX:XX:XX:XX:XX" plus NUL. */
 #define BLE_ADDR_STR_LEN 18u

@@ -167,11 +167,28 @@ static unsigned int ble_aa_max_run(uint32_t aa)
     return best;
 }
 
-/* Data AA structural rules (Core Vol 6 2.1.2): never all-zero/all-one and
- * never more than six consecutive zeros or ones. */
-static bool ble_data_aa_plausible(uint32_t aa)
+/* Data AA structural rules (Core Vol 6 Part B 2.1.2) every conforming
+ * controller follows: no more than six consecutive zeros or ones, not the
+ * advertising AA nor one bit away from it, not four equal octets, no more
+ * than 24 transitions, and at least two transitions in the six MSBs. Each
+ * rule also cuts the junk rate random bits produce. */
+bool ble_data_aa_plausible(uint32_t aa)
 {
-    return aa != 0u && aa != 0xFFFFFFFFu && ble_aa_max_run(aa) <= 6u;
+    if (ble_aa_max_run(aa) > 6u)
+        return false;
+    uint32_t adv_diff = aa ^ BLE_ADVERTISING_AA;
+    if ((adv_diff & (adv_diff - 1u)) == 0u)   /* 0 or 1 bit differs */
+        return false;
+    uint32_t b0 = aa & 0xFFu;
+    if (((aa >> 8u) & 0xFFu) == b0 && ((aa >> 16u) & 0xFFu) == b0 &&
+        (aa >> 24u) == b0)
+        return false;
+    uint32_t edges = aa ^ (aa >> 1u);         /* bit i: bit i != bit i+1 */
+    if (__builtin_popcount(edges & 0x7FFFFFFFu) > 24)
+        return false;
+    if (__builtin_popcount(edges & 0x7C000000u) < 2)  /* pairs in bits 31..26 */
+        return false;
+    return true;
 }
 
 /* Dewhitened LL header plausibility for the classified kind. Data: LLID 00

@@ -226,6 +226,10 @@ typedef struct
  * API
  * ---------------------------------------------------------------------------*/
 
+/** True when @p aa satisfies the Core Vol 6 Part B 2.1.2 data access
+ * address rules (decoder pre-filter; exposed for tests). */
+bool ble_data_aa_plausible(uint32_t aa);
+
 /** Reset @p dec for LE channel @p channel_index (whitening seed). */
 void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
                                 uint8_t channel_index);

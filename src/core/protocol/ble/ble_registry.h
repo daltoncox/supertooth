@@ -8,10 +8,12 @@
  *                 victim eviction preserves confirmed connections.
  *   - devices[] : dynamic advertiser rows; a CONNECT_IND links a
  *                 connection to its two peers' rows.
- *   - pending   : static bounded tally (1024) of first-sight AAs so one-off
- *                 junk never allocates a connection slot. No heap is touched
- *                 on the junk path, by design: LE processors emit thousands
- *                 of false positives per second.
+ *   - pending   : set-associative first-sight table keyed by AA (allocated
+ *                 once at init) so one-off junk never allocates a connection
+ *                 slot. LE processors emit thousands of false positives per
+ *                 second; the table is sized so a real AA survives ~10 s of
+ *                 that between sightings, and every sighting records the
+ *                 CRCInit its CRC implies, so two agreeing packets confirm.
  *
  * Threading: single internal mutex. The collector thread calls
  * ble_registry_submit(); the poll thread calls get_connections/get_devices.
@@ -22,6 +24,7 @@
 #define BLE_REGISTRY_H
 
 #include "packet_rate.h"
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <pthread.h>
@@ -42,12 +45,18 @@ extern "C" {
 #define BLE_REGISTRY_DEVICES_INIT_CAP 16u
 /** Hard ceiling for the connections table (then LRU-evict). */
 #define BLE_REGISTRY_CONNS_MAX 512u
-/** First-sight AA tally capacity. */
-#define BLE_REGISTRY_PENDING_CAP 1024u
-/** CRCInit candidates kept per access address (dedup, FIFO). */
-#define BLE_REGISTRY_MAX_CANDIDATES 4u
-/** Frames an AA must accumulate before it earns a connection slot. */
+/** First-sight table geometry: sets x ways (LRU within a set). */
+#define BLE_PENDING_SETS 32768u
+#define BLE_PENDING_WAYS 4u
+/** CRCInit candidates a pending AA remembers (FIFO). */
+#define BLE_PENDING_CANDIDATES 2u
+/** CRCInit vote candidates kept per unconfirmed connection (FIFO). */
+#define BLE_REGISTRY_MAX_CANDIDATES 8u
+/** Frames an AA must accumulate before it earns an (unconfirmed) connection
+ * slot; two frames agreeing on the CRCInit promote and confirm at once. */
 #define BLE_REGISTRY_PROMOTE_THRESHOLD 3u
+/** Candidate source for a CONNECT_IND seed: matches any data packet. */
+#define BLE_CAND_SRC_SEED UINT64_MAX
 
 typedef enum {
     BLE_CONNECTION_COLLECTING = 0,
@@ -58,13 +67,27 @@ typedef struct {
     int enforce_crc;            /**< drop CRC-failing adv frames; hide unconfirmed conns. */
 } ble_registry_config_t;
 
-/** CRCInit recovery state for one access address. */
+/** A CRCInit implied by one packet (or a CONNECT_IND seed). */
+typedef struct {
+    uint32_t crc_init;
+    uint64_t src;               /**< packet sample index, or BLE_CAND_SRC_SEED */
+} ble_crc_candidate_t;
+
+/** CRCInit recovery state for one access address.
+ *
+ * Every data PDU (empty or not) implies exactly one CRCInit (the CRC is
+ * invertible in its init). Two different packets implying the same value
+ * confirm it (a 2^-24 coincidence on an AA that already matched 32 bits);
+ * a CONNECT_IND seed counts as one of the two. */
 typedef struct {
     uint32_t access_address;
     ble_connection_state_t state;
     uint32_t crc_init;          /**< valid when state == CONFIRMED. */
-    uint32_t candidates[BLE_REGISTRY_MAX_CANDIDATES];
-    unsigned int candidate_count;
+    ble_crc_candidate_t seed;   /**< CONNECT_IND CRCInit; pinned */
+    bool has_seed;
+    ble_crc_candidate_t candidates[BLE_REGISTRY_MAX_CANDIDATES];
+    unsigned int candidate_count;   /**< vote candidates (excl. seed) */
+    unsigned int candidate_next;    /**< FIFO slot to overwrite when full */
     unsigned long packets_seen;
     unsigned long packets_accepted;
     uint64_t last_used_seq;     /**< LRU clock. */
@@ -78,7 +101,33 @@ typedef struct {
     rssi_tracker_t rssi;        /**< data-frame RSSI. */
     uint64_t first_seen_ms, last_seen_ms;
     packet_rate_t rate;         /**< by wall-clock second */
+    uint64_t first_sample;      /**< capture sample of first sighting */
+    uint32_t sample_rate_hz;    /**< capture rate (for confirm latency) */
 } ble_connection_t;
+
+/** One first-sight table entry (count == 0: empty). */
+typedef struct {
+    uint32_t aa;
+    uint32_t count;
+    uint64_t seq;               /**< LRU clock */
+    uint64_t first_sample;
+    ble_crc_candidate_t cand[BLE_PENDING_CANDIDATES];
+    uint32_t cand_count, cand_next;
+} ble_pending_entry_t;
+
+/** Connection-discovery counters (monotonic, for --debug). */
+typedef struct {
+    unsigned long pending_inserts;     /**< new AAs entered the table */
+    unsigned long pending_evictions;   /**< live entries pushed out */
+    unsigned long promoted;            /**< AAs given a connection slot */
+    unsigned long confirmed_vote;      /**< confirmed by two agreeing packets */
+    unsigned long confirmed_seed;      /**< confirmed against a CONNECT_IND */
+    unsigned long ghost_aa_merged;     /**< AA bit-error frames folded into
+                                            their confirmed link */
+    double confirm_latency_sum_s;      /**< first sighting -> confirm */
+    double confirm_latency_max_s;
+    unsigned long confirm_latency_n;
+} ble_registry_stats_t;
 
 /** One advertiser device row. */
 typedef struct {
@@ -100,7 +149,9 @@ typedef struct ble_registry {
     uint64_t seq;               /**< connection LRU clock. */
     ble_device_entry_t *devices;
     size_t devices_count, devices_cap;
-    registry_pending_t pending; /**< first-sight AA tally */
+    ble_pending_entry_t *pending; /**< BLE_PENDING_SETS * BLE_PENDING_WAYS */
+    uint64_t pending_seq;
+    ble_registry_stats_t stats;
     uint64_t next_id;           /**< monotonic id allocator (starts at 1). */
     ble_registry_config_t cfg;
     pthread_mutex_t lock;
@@ -125,6 +176,9 @@ void ble_registry_set_enforce_crc(ble_registry_t *r, int on);
  */
 int ble_registry_submit(ble_registry_t *r, ble_event_t *event,
                         ble_connection_snapshot_t *touched_out);
+
+/** Copy the connection-discovery counters. */
+void ble_registry_get_stats(const ble_registry_t *r, ble_registry_stats_t *out);
 
 /** Fill out[] with at most max device snapshots; returns count. */
 size_t ble_registry_get_devices(const ble_registry_t *r,
