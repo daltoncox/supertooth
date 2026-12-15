@@ -976,6 +976,22 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
 }
 
 /* Active info columns of a BR/EDR connection row. */
+/* List the non-zero packet-type counters (BR/EDR snapshot type_counts). */
+static void backend_fill_pkt_types(backend_entity_t *e, const uint32_t counts[2][32],
+                                   bool esco_lt)
+{
+    e->pkt_type_count = 0u;
+    for (unsigned int k = 0; k < 32u && e->pkt_type_count < BACKEND_PKT_TYPE_MAX; k++)
+    {
+        if (!counts[0][k] && !counts[1][k])
+            continue;
+        backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
+        snprintf(t->name, sizeof(t->name), "%s", bredr_packet_key_name(k, esco_lt));
+        t->from_central = counts[0][k];
+        t->to_central = counts[1][k];
+    }
+}
+
 static void backend_fill_active_info(backend_entity_t *e, const bredr_remote_info_t *ri)
 {
     static const char *const states[] = {"", "pending", "querying", "complete",
@@ -1374,6 +1390,14 @@ size_t backend_session_poll_entities(backend_session_t *session,
         snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
         e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
         e->lt_slot = (int)bd[i].lt_addr;
+        e->esco_state = bd[i].esco_state;
+        e->esco_interval_slots = bd[i].esco_interval_slots;
+        bool esco_names = bd[i].esco_state == BACKEND_ESCO_YES;
+        if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
+            for (size_t j = 0; j < np; j++)
+                if (bp[j].id == bd[i].connection_id)
+                    esco_names = bp[j].esco_lt_mask != 0u;
+        backend_fill_pkt_types(e, bd[i].type_counts, esco_names);
         snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
         snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
         if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
@@ -1417,6 +1441,9 @@ size_t backend_session_poll_entities(backend_session_t *session,
         e->afh_used = bp[i].afh_used;
         e->afh_unused = bp[i].afh_unused;
         bredr_format_phy_mix(&bp[i], e->phy_mix, sizeof(e->phy_mix));
+        /* Basic-rate 0x7 reads EV3 once an LT_ADDR is known to be eSCO (SCO
+         * HV3 and eSCO EV3 in one piconet at once is not expected). */
+        backend_fill_pkt_types(e, bp[i].type_counts, bp[i].esco_lt_mask != 0u);
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {
@@ -1498,6 +1525,7 @@ static device_list_node_t node_from_backend(const backend_device_node_t *n)
         .group_id = n->group_id,
         .lt_slot  = n->lt_slot,
         .inquiry  = n->inquiry != 0,
+        .esco     = n->esco != 0,
         .is_last_child = n->is_last_child != 0,
         .has_children  = n->has_children != 0,
     };

@@ -25,6 +25,70 @@ Item {
     // device lands at the old row number. deviceId 0 means "no selection".
     property real selectedDeviceId: 0  // 64-bit entity id; exact as a double
 
+    // Chart pane tab: 0 = RSSI over time, 1 = packet-type pie.
+    property int chartTab: 0
+    // Packet-type direction for LT_ADDR rows: 0 both, 1 sent by the
+    // central (to the LT_ADDR), 2 sent by the LT_ADDR.
+    property int pktDirection: 0
+    // Slice names currently in the pie, in order (to update in place).
+    property var pieNames: []
+    // One color per type: up to 32 TYPE keys can occur, but a piconet shows
+    // far fewer; 20 distinct colors before any repeat.
+    readonly property var pieColors: ["#4EC9B0", "#569CD6", "#C586C0", "#DCDCAA",
+        "#CE9178", "#9CDCFE", "#D16969", "#B5CEA8", "#D7BA7D", "#608B4E",
+        "#646695", "#F44747", "#4FC1FF", "#FFB86C", "#BD93F9", "#50FA7B",
+        "#FF79C6", "#8BE9FD", "#E9D66B", "#A0A0A0"]
+
+    function loadPie(idx) {
+        var lt = deviceModel && idx >= 0 && deviceModel.isLtAddrRow(idx)
+        pktDirectionRow.visible = lt
+        var dir = lt ? root.pktDirection : 0
+        var items = (deviceModel && idx >= 0) ? deviceModel.packetTypesFor(idx, dir) : []
+        var total = 0
+        for (var i = 0; i < items.length; i++) total += items[i].count
+        if (items.length === 0) {
+            pieSeries.clear()
+            pieLegend.clear()
+            root.pieNames = []
+            pieEmptyLabel.text = idx < 0 ? "Select a BR/EDR device to view its packet types"
+                                         : "No packet types counted yet (needs a tracked clock)"
+            pieEmptyLabel.visible = true
+            pieTotalLabel.text = ""
+            return
+        }
+        pieEmptyLabel.visible = false
+        pieTotalLabel.text = total + " packets" +
+            (deviceModel.isCentralRow(idx) ? " sent by the central" : "")
+        var same = items.length === root.pieNames.length
+        for (i = 0; same && i < items.length; i++)
+            same = items[i].name === root.pieNames[i]
+        if (!same) {
+            pieSeries.clear()
+            var names = []
+            for (i = 0; i < items.length; i++) {
+                var sl = pieSeries.append(items[i].name, items[i].count)
+                sl.color = root.pieColors[i % root.pieColors.length]
+                sl.borderColor = "#1e1e1e"
+                // No on-slice labels: Qt Graphs places outside labels by
+                // angle only, so neighbouring small slices overlap. The
+                // legend beside the pie names every slice instead.
+                sl.labelVisible = false
+                names.push(items[i].name)
+            }
+            root.pieNames = names
+            pieLegend.clear()
+            for (i = 0; i < items.length; i++)
+                pieLegend.append({ name: items[i].name, swatch: root.pieColors[i % root.pieColors.length],
+                                   count: 0, pct: "" })
+        }
+        for (i = 0; i < items.length; i++) {
+            pieSeries.at(i).value = items[i].count
+            pieLegend.setProperty(i, "count", items[i].count)
+            var share = 100 * items[i].count / total
+            pieLegend.setProperty(i, "pct", share < 0.05 ? "<0.1%" : share.toFixed(1) + "%")
+        }
+    }
+
     // Selectable chart time window (seconds). Defaults to 60s.
     property real chartRangeSec: 60.0
 
@@ -118,6 +182,8 @@ Item {
     }
 
     function loadChart(idx) {
+        if (root.chartTab === 1)
+            loadPie(idx)
         if (!deviceModel || idx < 0) {
             rssiSeries.clear()
             rssiRawSeries.clear()
@@ -517,18 +583,78 @@ ListModel {
                         Layout.preferredHeight: 24
                         color: "#2d2d2d"
 
-                        Label {
+                        Row {
                             anchors.left: parent.left
-                            anchors.verticalCenter: parent.verticalCenter
-                            leftPadding: 8
-                            text: "RSSI over time"
-                            color: "#cccccc"
-                            verticalAlignment: Text.AlignVCenter
-                            font.bold: true
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            leftPadding: 4
+                            spacing: 2
+                            Repeater {
+                                model: ["RSSI over time", "Packet Types"]
+                                delegate: Rectangle {
+                                    required property int index
+                                    required property string modelData
+                                    height: parent.height
+                                    width: tabLabel.implicitWidth + 16
+                                    color: root.chartTab === index ? "#1e1e1e" : "transparent"
+                                    Label {
+                                        id: tabLabel
+                                        anchors.centerIn: parent
+                                        text: modelData
+                                        font.bold: true
+                                        color: root.chartTab === index ? "#ffffff"
+                                               : tabMA.containsMouse ? "#cccccc" : "#858585"
+                                    }
+                                    MouseArea {
+                                        id: tabMA
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            root.chartTab = index
+                                            root.loadChart(root.selectedRow())
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Row {
+                            id: pktDirectionRow
+                            visible: false
+                            anchors.right: parent.right
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            rightPadding: 8
+                            spacing: 10
+                            Repeater {
+                                model: ["Both", "To LT_ADDR", "From LT_ADDR"]
+                                delegate: Label {
+                                    required property int index
+                                    required property string modelData
+                                    visible: root.chartTab === 1
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData
+                                    font.bold: root.pktDirection === index
+                                    color: root.pktDirection === index ? "#ffffff"
+                                           : dirMA.containsMouse ? "#cccccc" : "#858585"
+                                    MouseArea {
+                                        id: dirMA
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            root.pktDirection = index
+                                            root.loadPie(root.selectedRow())
+                                        }
+                                    }
+                                }
+                            }
                         }
 
         		Label {
                             id: chartRangeHintLabel
+                            visible: root.chartTab === 0
                             anchors.right: chartRangeValueLabel.left
                             anchors.verticalCenter: parent.verticalCenter
                             leftPadding: 8
@@ -540,6 +666,7 @@ ListModel {
 
                         Label {
                             id: chartRangeValueLabel
+                            visible: root.chartTab === 0
                             anchors.right: parent.right
                             anchors.leftMargin: 4
                             anchors.verticalCenter: parent.verticalCenter
@@ -552,6 +679,7 @@ ListModel {
 
                         MouseArea {
                             id: rangeSelectMA
+                            enabled: root.chartTab === 0
                             hoverEnabled: true
                             cursorShape: Qt.PointingHandCursor
                             anchors.left: chartRangeValueLabel.left
@@ -617,8 +745,142 @@ ListModel {
                         color: "#000000"
                     }
 
+                    ListModel { id: pieLegend }
+
+                    Item {
+                        id: piePane
+                        visible: root.chartTab === 1
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+
+                        RowLayout {
+                            anchors.fill: parent
+                            spacing: 0
+                            visible: !pieEmptyLabel.visible
+
+                            GraphsView {
+                                id: pieView
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+
+                                theme: GraphsTheme {
+                                    colorScheme: GraphsTheme.ColorScheme.Dark
+                                }
+
+                                PieSeries {
+                                    id: pieSeries
+                                    pieSize: 0.85
+                                    holeSize: 0.45
+                                }
+                            }
+
+                            // Legend: every slice by name, share and count.
+                            // Hovering a row pulls its slice out of the pie.
+                            FontMetrics {
+                                id: legendMetrics
+                                font.family: "monospace"
+                            }
+
+                            ListView {
+                                id: pieLegendView
+                                Layout.preferredWidth: 250
+                                Layout.fillHeight: true
+                                Layout.topMargin: 8
+                                Layout.bottomMargin: 8
+                                Layout.rightMargin: 8
+                                clip: true
+                                model: pieLegend
+                                boundsBehavior: Flickable.StopAtBounds
+                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                delegate: Rectangle {
+                                    required property int index
+                                    required property string name
+                                    required property color swatch
+                                    required property var count
+                                    required property string pct
+                                    width: pieLegendView.width
+                                    height: 20
+                                    color: legendMA.containsMouse ? "#2d2d2d" : "transparent"
+                                    Rectangle {
+                                        id: swatchBox
+                                        anchors.left: parent.left
+                                        anchors.leftMargin: 4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: 10; height: 10; radius: 2
+                                        color: swatch
+                                    }
+                                    Label {
+                                        anchors.left: swatchBox.right
+                                        anchors.leftMargin: 6
+                                        anchors.right: pctLabel.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: name
+                                        elide: Text.ElideRight
+                                        color: "#cccccc"
+                                    }
+                                    // Share and count in separate fixed-width,
+                                    // right-aligned monospace columns: a count
+                                    // gaining a digit cannot shift the share.
+                                    Label {
+                                        id: pctLabel
+                                        anchors.right: countLabel.left
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: legendMetrics.advanceWidth("100.0%")
+                                        horizontalAlignment: Text.AlignRight
+                                        text: pct
+                                        color: "#cccccc"
+                                        font: legendMetrics.font
+                                    }
+                                    Label {
+                                        id: countLabel
+                                        anchors.right: parent.right
+                                        anchors.rightMargin: 4
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: legendMetrics.advanceWidth("  99999999")
+                                        horizontalAlignment: Text.AlignRight
+                                        text: count
+                                        color: "#858585"
+                                        font: legendMetrics.font
+                                    }
+                                    MouseArea {
+                                        id: legendMA
+                                        anchors.fill: parent
+                                        hoverEnabled: true
+                                        onContainsMouseChanged: {
+                                            if (index < pieSeries.count)
+                                                pieSeries.at(index).exploded = containsMouse
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Total in the hole. A sibling overlay, not a GraphsView
+                        // child: those render beneath the series.
+                        Label {
+                            id: pieTotalLabel
+                            visible: !pieEmptyLabel.visible
+                            width: Math.min(pieView.width, pieView.height) * 0.3
+                            x: pieView.x + (pieView.width - width) / 2
+                            y: pieView.y + (pieView.height - height) / 2
+                            color: "#cccccc"
+                            horizontalAlignment: Text.AlignHCenter
+                            wrapMode: Text.WordWrap
+                            text: ""
+                        }
+
+                        Label {
+                            id: pieEmptyLabel
+                            anchors.centerIn: parent
+                            text: "Select a BR/EDR device to view its packet types"
+                            color: "#858585"
+                            visible: true
+                        }
+                    }
+
                     GraphsView {
                         id: graphsView
+                        visible: root.chartTab === 0
                         Layout.fillWidth: true
                         Layout.fillHeight: true
 			marginRight: 24

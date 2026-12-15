@@ -45,6 +45,10 @@ static void test_type_labels(void)
     check_label("bredr conn", device_list_type_label(&conn, NULL), "CONN");
     check_label("inquiry", device_list_type_label(&inq, NULL), "INQUIRY");
     check_label("member", device_list_type_label(&mem, NULL), "LT_ADDR");
+    device_list_node_t esco = mem;
+    esco.esco = true;
+    check_label("esco member", device_list_type_label(&esco, NULL), "eSCO");
+    CHECK_TRUE("esco is a member", device_list_is_piconet_member(&esco));
     check_label("le adv subtype", device_list_type_label(&adv, "PUBLIC"), "PUBLIC");
     check_label("le adv unknown", device_list_type_label(&adv, ""), "ADV_ADDR");
     check_label("le conn", device_list_type_label(&lec, "PUBLIC"), "CONN");

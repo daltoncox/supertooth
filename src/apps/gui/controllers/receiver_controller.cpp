@@ -432,6 +432,21 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("afhUsed"), (int)e->afh_used);
         m.insert(QStringLiteral("afhUnused"), (int)e->afh_unused);
         m.insert(QStringLiteral("phyMix"), QString::fromUtf8(e->phy_mix));
+        m.insert(QStringLiteral("escoState"), e->esco_state);
+        m.insert(QStringLiteral("escoInterval"), (int)e->esco_interval_slots);
+        if (e->pkt_type_count > 0u)
+        {
+            QVariantList types;
+            for (unsigned int t = 0; t < e->pkt_type_count; t++)
+            {
+                QVariantMap pt;
+                pt.insert(QStringLiteral("name"), QString::fromUtf8(e->pkt_types[t].name));
+                pt.insert(QStringLiteral("fromCentral"), (qulonglong)e->pkt_types[t].from_central);
+                pt.insert(QStringLiteral("toCentral"), (qulonglong)e->pkt_types[t].to_central);
+                types.append(pt);
+            }
+            m.insert(QStringLiteral("pktTypes"), types);
+        }
         if (e->active_state != 0)
         {
             m.insert(QStringLiteral("activeStatus"), QString::fromUtf8(e->active_status));

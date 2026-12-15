@@ -175,6 +175,14 @@ typedef struct {
     bredr_remote_info_t remote;
     /** Central only: it answered an HCI inquiry (is discoverable). */
     int      discoverable;
+    /** Header packets by TYPE key (bredr_packet_key_name()), [direction:
+     *  0 sent by the central, 1 by a peripheral]. An LT_ADDR row: its own
+     *  traffic both ways; the central: everything it sent. */
+    uint32_t type_counts[2][32];
+    /** LT_ADDR rows: bredr_esco_state_t, and the eSCO interval in slots
+     *  (0 = not estimated). */
+    int      esco_state;
+    unsigned int esco_interval_slots;
 } bredr_device_snapshot_t;
 
 /* ---------------------------------------------------------------------------
@@ -218,6 +226,11 @@ typedef struct {
      *  unclassified (BREDR_LINK_PHY_* order). */
     unsigned long phy_packets[5];
     int      edr_seen;              /**< any EDR packet: the link uses EDR */
+    /** Header packets by TYPE key over every LT_ADDR, [direction] as in
+     *  bredr_device_snapshot_t.type_counts. */
+    uint32_t type_counts[2][32];
+    /** Bit LT_ADDR set: that LT_ADDR carries eSCO (BREDR_ESCO_YES). */
+    uint8_t  esco_lt_mask;
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------

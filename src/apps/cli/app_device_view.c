@@ -24,6 +24,7 @@
 
 #include "app_common.h"
 #include "bredr_codec.h"
+#include "bredr_link.h"
 #include "bredr_display.h"
 #include "device_list.h"
 #include "device_models.h"
@@ -208,6 +209,7 @@ static size_t collect(app_device_view_t *v, dev_entity_t *out)
         /* Device snapshots always belong to a live connection (ids >= 1). */
         e->node.group_id = bd[i].connection_id;
         e->node.lt_slot = (int)bd[i].lt_addr;
+        e->node.esco = bd[i].esco_state == BREDR_ESCO_YES;
         e->discoverable = bd[i].discoverable != 0;
         snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
         snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);

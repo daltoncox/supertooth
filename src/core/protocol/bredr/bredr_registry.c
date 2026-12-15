@@ -694,6 +694,18 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
                    "snapshot PHY counters mirror the link's");
     memcpy(s->phy_packets, p->phy_packets, sizeof(s->phy_packets));
     s->edr_seen = p->edr_seen;
+    _Static_assert(sizeof(s->type_counts[0]) == sizeof(p->type_counts[0][0]),
+                   "snapshot type counters mirror the link's");
+    memset(s->type_counts, 0, sizeof(s->type_counts));
+    s->esco_lt_mask = 0u;
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+    {
+        for (unsigned int dir = 0; dir < 2u; dir++)
+            for (unsigned int k = 0; k < BREDR_PKT_KEYS; k++)
+                s->type_counts[dir][k] += p->type_counts[lt][dir][k];
+        if (bredr_link_esco_state(p, lt, NULL) == BREDR_ESCO_YES)
+            s->esco_lt_mask |= (uint8_t)(1u << lt);
+    }
 
     /* Full-clock solving off: nothing is being solved (the link still
      * collects windows, but no solver takes them). */
@@ -928,6 +940,10 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
                                  "0x%04X", ri->manufacturer);
                 }
             }
+            for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+                for (unsigned int k = 0; k < BREDR_PKT_KEYS; k++)
+                    s->type_counts[BREDR_DIR_FROM_CENTRAL][k] +=
+                        p->type_counts[lt][BREDR_DIR_FROM_CENTRAL][k];
             s->rssi_valid = rssi_tracker_average(&p->central_rssi_track, &s->rssi_db);
             s->total_packets = p->central_pkts;
             s->packet_rate = packet_rate_get(&p->central_rate, now_sec(r));
@@ -935,6 +951,10 @@ size_t bredr_registry_get_devices(const bredr_registry_t *r,
         else
         {
             snprintf(s->label, sizeof(s->label), "LT_ADDR %d", d->lt_addr);
+            memcpy(s->type_counts, p->type_counts[d->lt_addr], sizeof(s->type_counts));
+            unsigned int tesco = 0u;
+            s->esco_state = (int)bredr_link_esco_state(p, d->lt_addr, &tesco);
+            s->esco_interval_slots = tesco;
             s->rssi_valid = rssi_tracker_average(
                 &p->peripheral_rssi_track[d->lt_addr], &s->rssi_db);
             s->total_packets = p->peripheral_pkts[d->lt_addr];

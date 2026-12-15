@@ -135,6 +135,14 @@ receiver_phy_t bredr_edr_type_phy(uint8_t type);
 const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy);
 
 /**
+ * @brief Name of packet-type key @p key (bredr_link_t.type_counts): TYPE
+ *        code @p key & 0xF, read as its EDR packet when bit 4 is set.
+ *
+ * On an eSCO LT_ADDR (@p esco_lt) the basic-rate 0x7 is EV3, not HV3.
+ */
+const char *bredr_packet_key_name(unsigned int key, bool esco_lt);
+
+/**
  * @brief Reconcile the signal's PHY verdict with a decoded header TYPE.
  *
  * The signal tells GFSK from DPSK robustly, its rate less so; the

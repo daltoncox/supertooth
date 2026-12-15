@@ -75,7 +75,7 @@ const char *device_list_type_label(const device_list_node_t *n,
     case ENTITY_BREDR_CONNECTION:
         return n->inquiry ? "INQUIRY" : "CONN";
     case ENTITY_BREDR_DEVICE:
-        return "LT_ADDR";
+        return n->esco ? "eSCO" : "LT_ADDR";
     case ENTITY_BREDR_DISCOVERED:
         return "DISCOVERABLE";
     }

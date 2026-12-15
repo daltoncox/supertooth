@@ -91,15 +91,23 @@ void bredr_recovery_reset(bredr_link_t *link)
 
 /* Slot-role sanity: the central transmits in even slots (CLK1 0), the
  * peripheral in odd slots. Broadcast (LT_ADDR 0), POLL and FHS never come
- * from a peripheral, and SCO headers reserve FLOW/ARQN/SEQN as 0. */
-static bool header_plausible(const bredr_decoded_header_t *hdr, uint8_t clk6)
+ * from a peripheral, and SCO headers (HV1/HV2/HV3) reserve FLOW/ARQN/SEQN
+ * as 0. That last rule prunes many wrong candidates on ACL links, but codes
+ * 0x6/0x7 are also eSCO packets (2-EV3, EV3/3-EV3), whose headers carry
+ * ARQ bits: when the payload's signal is DPSK (@p signal_phy EDR) they can
+ * only be 2-EV3/3-EV3, so the rule does not apply. A basic-rate EV3 link
+ * still loses its true clock to it (known limitation: HV3 and EV3 share
+ * 0x7 and only the payload's eSCO CRC tells them apart). */
+static bool header_plausible(const bredr_decoded_header_t *hdr, uint8_t clk6,
+                             receiver_phy_t signal_phy)
 {
     if ((clk6 & 1u) &&
         (hdr->lt_addr == 0u || hdr->type == BREDR_PT_POLL ||
          hdr->type == BREDR_PT_FHS))
         return false;
     if (bredr_type_info(hdr->type)->family == BREDR_PAYLOAD_FAMILY_SCO &&
-        (hdr->flow || hdr->arqn || hdr->seqn))
+        (hdr->flow || hdr->arqn || hdr->seqn) &&
+        !(bredr_phy_is_edr(signal_phy) && hdr->type != BREDR_PT_HV1))
         return false;
     return true;
 }
@@ -235,7 +243,7 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
             uap == (uint8_t)link->recovery_candidates[count])
             v = verify_payload(frame, clk6, hdr.type, uap);
         if ((link->uap_valid && uap != link->uap) ||
-            !header_plausible(&hdr, clk6))
+            !header_plausible(&hdr, clk6, frame->phy))
             v = VERDICT_PRUNE;
         verdict[count] = v;
 

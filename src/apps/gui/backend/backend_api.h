@@ -121,6 +121,20 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
 #define BACKEND_ID_NS_BREDR 1u
 #define BACKEND_ID_NS_LE    2u
 
+/** One packet type seen in a piconet (backend_entity_t.pkt_types). */
+#define BACKEND_PKT_TYPE_MAX 32
+typedef struct
+{
+    char     name[12];       /**< "DM1", "2-DH5", "EV3" ... */
+    uint32_t from_central;   /**< sent by the central */
+    uint32_t to_central;     /**< sent by a peripheral */
+} backend_pkt_type_t;
+
+/** backend_entity_t.esco_state values (LT_ADDR rows). */
+#define BACKEND_ESCO_NONE        0
+#define BACKEND_ESCO_YES         1
+#define BACKEND_ESCO_SCO_OR_ESCO 2
+
 typedef struct
 {
     uint64_t id;                       /**< stable entity id (see BACKEND_ID_NS_*) */
@@ -192,6 +206,15 @@ typedef struct
     int      lmp_pages_valid;       /**< bit p = lmp_features[p] read */
     int      discoverable;          /**< BR/EDR Central that answered an HCI
                                          inquiry (DISCOVERABLE rows are kind 4) */
+    /* BR/EDR packet types (header TYPE on a tracked clock): connection
+     * rows the whole piconet, Central rows what it sent, LT_ADDR rows the
+     * traffic with that LT_ADDR. Only types seen are listed. */
+    unsigned int       pkt_type_count;
+    backend_pkt_type_t pkt_types[BACKEND_PKT_TYPE_MAX];
+    /* BR/EDR LT_ADDR rows: eSCO logical transport (BACKEND_ESCO_*) and its
+     * estimated interval in slots (0 unknown). */
+    int          esco_state;
+    unsigned int esco_interval_slots;
 } backend_entity_t;
 
 /** "<3-slot packets> <5-slot packets> ..." for LMP feature page @p page;
@@ -223,6 +246,7 @@ typedef struct
     uint64_t group_id;
     int      lt_slot;
     int      inquiry;
+    int      esco;           /**< LT_ADDR row carrying eSCO (esco_state YES) */
     int      is_last_child;  /**< last member of its piconet (└─) */
     int      has_children;   /**< connection with members beneath it */
 } backend_device_node_t;

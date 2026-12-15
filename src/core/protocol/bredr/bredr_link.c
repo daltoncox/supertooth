@@ -11,6 +11,8 @@
 #include "bredr_clock_recovery.h"
 #include "bredr_codec.h"
 
+static void types_reset(bredr_link_t *link);
+
 /* Ring index of the @p pos-th oldest of @p fill stored events. */
 static unsigned int queue_index_at(const bredr_link_t *link, unsigned int fill,
                                    unsigned int pos)
@@ -72,6 +74,7 @@ void bredr_link_init(bredr_link_t *link, uint32_t lap)
         rssi_tracker_init(&link->peripheral_rssi_track[i]);
 
     bredr_recovery_reset(link);
+    types_reset(link);
 
     if (bredr_lap_is_inquiry(link->lap))
     {
@@ -178,10 +181,17 @@ static bool type_fits_signal_at(const bredr_frame_t *frame, uint8_t clk6)
     return bredr_type_fits_signal(hdr.type, frame->phy, frame->payload_presence);
 }
 
+receiver_phy_t bredr_link_packet_phy(const bredr_link_t *link,
+                                     receiver_phy_t signal_phy, uint8_t type)
+{
+    receiver_phy_t phy = bredr_phy_for_type(signal_phy, type);
+    if (phy == RECEIVER_PHY_UNKNOWN && link && link->edr_seen)
+        phy = bredr_edr_type_phy(type);
+    return phy;
+}
+
 /* Count a header packet by PHY. With the clock locked (@p locked) the
- * header TYPE refines the signal's verdict: it fixes the EDR rate, overrides
- * EDR for always-GFSK types, and, on a link already seen using EDR, resolves
- * an ambiguous signal for an EDR-capable TYPE. */
+ * header TYPE refines the signal's verdict (bredr_link_packet_phy()). */
 static void count_phy(bredr_link_t *link, const bredr_frame_t *frame,
                       int locked, uint32_t slot)
 {
@@ -192,11 +202,7 @@ static void count_phy(bredr_link_t *link, const bredr_frame_t *frame,
         uint8_t clk6 = bredr_link_central_clk_1_6(link, slot);
         if (bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr) >= 0 &&
             bredr_header_uap(&hdr) == link->uap)
-        {
-            phy = bredr_phy_for_type(phy, hdr.type);
-            if (phy == RECEIVER_PHY_UNKNOWN && link->edr_seen)
-                phy = bredr_edr_type_phy(hdr.type);
-        }
+            phy = bredr_link_packet_phy(link, phy, hdr.type);
     }
 
     unsigned int idx;
@@ -211,6 +217,149 @@ static void count_phy(bredr_link_t *link, const bredr_frame_t *frame,
     link->phy_packets[idx]++;
     if (bredr_phy_is_edr(phy))
         link->edr_seen = 1;
+}
+
+/* --- packet types and eSCO ------------------------------------------------ */
+
+/** Sync packets on an LT_ADDR before it is called eSCO. */
+#define ESCO_MIN_PKTS 8u
+/** ACL/SCO packets tolerated per this many eSCO ones (header bit errors
+ * that still pass the HEC). */
+#define ESCO_OTHER_RATIO 16u
+/** Central SEQN changes that show eSCO's ARQ on 0x7 (EV3, not HV3). */
+#define ESCO_MIN_SEQN_FLIPS 4u
+/** New-payload slots needed for a Tesco estimate, and the share of them
+ * that must fall on one residue. */
+#define ESCO_TESCO_MIN_SLOTS 6u
+#define ESCO_TESCO_SHARE_NUM 7u
+#define ESCO_TESCO_SHARE_DEN 10u
+/** Largest Tesco considered (Core Vol 2 Part B 8.6.3: even, <= 254). */
+#define ESCO_TESCO_MAX 254u
+
+static void types_reset(bredr_link_t *link)
+{
+    memset(link->type_counts, 0, sizeof(link->type_counts));
+    memset(link->esco, 0, sizeof(link->esco));
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+        link->esco[lt].last_seqn = -1;
+}
+
+/* Largest even interval on which most stored new-payload slots share one
+ * residue: eSCO instants are CLK mod Tesco = Desco. Divisors of Tesco also
+ * concentrate, multiples split the samples, so the largest passing one is
+ * Tesco; a retransmission taken for a new payload (its original missed) only
+ * dilutes the share. */
+static unsigned int estimate_tesco(const bredr_esco_track_t *e)
+{
+    if (e->nslots < ESCO_TESCO_MIN_SLOTS)
+        return 0u;
+    uint8_t count[ESCO_TESCO_MAX];
+    memset(count, 0, sizeof(count));
+    for (unsigned int t = ESCO_TESCO_MAX; t >= 2u; t -= 2u)
+    {
+        unsigned int best = 0u;
+        for (unsigned int i = 0; i < e->nslots; i++)
+        {
+            unsigned int c = ++count[e->slots[i] % t];
+            if (c > best)
+                best = c;
+        }
+        for (unsigned int i = 0; i < e->nslots; i++)
+            count[e->slots[i] % t] = 0u;
+        if (best * ESCO_TESCO_SHARE_DEN >= e->nslots * ESCO_TESCO_SHARE_NUM)
+            return t;
+    }
+    return 0u;
+}
+
+/* Record the TYPE of a header packet attributed on the tracked clock:
+ * @p hdr decoded at central CLK1-6 @p clk6, link slot @p slot. */
+static void count_type(bredr_link_t *link, const bredr_frame_t *frame,
+                       const bredr_decoded_header_t *hdr, uint8_t clk6,
+                       uint32_t slot)
+{
+    if (!link->types_uap_valid || link->types_uap != link->uap)
+    {
+        types_reset(link);
+        link->types_uap = link->uap;
+        link->types_uap_valid = 1;
+    }
+
+    const uint8_t t = hdr->type & 0x0Fu;
+    const unsigned int lt = hdr->lt_addr & 0x07u;
+    const unsigned int dir = (clk6 & 1u) ? BREDR_DIR_TO_CENTRAL : BREDR_DIR_FROM_CENTRAL;
+    const receiver_phy_t phy = bredr_link_packet_phy(link, frame->phy, t);
+    const bool edr = bredr_phy_is_edr(phy) && bredr_edr_type_phy(t) != RECEIVER_PHY_BR;
+    link->type_counts[lt][dir][t + (edr ? 16u : 0u)]++;
+
+    if (lt == 0u)
+        return; /* broadcast: no logical transport of its own */
+    bredr_esco_track_t *e = &link->esco[lt];
+    bool sync;
+    switch (t)
+    {
+    case BREDR_PT_NULL:
+    case BREDR_PT_POLL:
+        return; /* neutral */
+    case BREDR_PT_EV4:
+    case BREDR_PT_EV5:
+        e->esco_pkts++;
+        sync = true;
+        break;
+    case BREDR_PT_HV3: /* HV3/EV3, or 3-EV3 */
+        if (edr)
+            e->esco_pkts++;
+        else
+            e->ev3_pkts++;
+        sync = true;
+        break;
+    case BREDR_PT_HV2: /* 2-EV3 on EDR; HV2 (SCO, on the ACL LT_ADDR) else */
+        sync = edr;
+        if (edr)
+            e->esco_pkts++;
+        else
+            e->other_pkts++;
+        break;
+    default:
+        e->other_pkts++;
+        sync = false;
+        break;
+    }
+    if (!sync || dir != BREDR_DIR_FROM_CENTRAL)
+        return;
+
+    /* Central sync packet: a SEQN change marks a new payload (eSCO ARQ; a
+     * retransmission repeats it). The first one seen counts as new too. */
+    bool fresh = e->last_seqn < 0 || (int)hdr->seqn != e->last_seqn;
+    if (e->last_seqn >= 0 && fresh)
+        e->seqn_flips++;
+    e->last_seqn = hdr->seqn;
+    if (!fresh)
+        return;
+    e->slots[e->slot_head] = slot + (uint32_t)link->clock_offset_total;
+    e->slot_head = (e->slot_head + 1u) % BREDR_ESCO_SLOT_RING;
+    if (e->nslots < BREDR_ESCO_SLOT_RING)
+        e->nslots++;
+    e->tesco = estimate_tesco(e);
+}
+
+bredr_esco_state_t bredr_link_esco_state(const bredr_link_t *link,
+                                         unsigned int lt, unsigned int *tesco)
+{
+    if (tesco)
+        *tesco = 0u;
+    if (!link || lt == 0u || lt >= BREDR_LT_ADDR_COUNT || !link->types_uap_valid ||
+        link->types_uap != link->uap)
+        return BREDR_ESCO_NONE;
+    const bredr_esco_track_t *e = &link->esco[lt];
+    const bool arq = e->seqn_flips >= ESCO_MIN_SEQN_FLIPS;
+    const uint32_t esco = e->esco_pkts + (arq ? e->ev3_pkts : 0u);
+    const uint32_t sync = e->esco_pkts + e->ev3_pkts;
+    if (sync < ESCO_MIN_PKTS || e->other_pkts * ESCO_OTHER_RATIO > sync)
+        return BREDR_ESCO_NONE;
+    if (tesco)
+        *tesco = e->tesco;
+    return esco >= ESCO_MIN_PKTS ? BREDR_ESCO_YES : BREDR_ESCO_SCO_OR_ESCO;
 }
 
 int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
@@ -244,19 +393,17 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     if (frame->has_header)
         count_phy(link, frame, lock_ok, slot);
 
-    /* Per-role RSSI only for packets validated on an already-active track
-     * (the packet that first establishes the clock is not attributed). */
-    if (!tracked || !lock_ok || !have_rssi)
+    /* Attribution (types, per-role RSSI) only for packets validated on an
+     * already-active track (the packet that first establishes the clock is
+     * not attributed). */
+    if (!tracked || !lock_ok)
         return 1;
 
     uint8_t clk6 = bredr_link_central_clk_1_6(link, slot);
     unsigned int member = member_at(frame, clk6);
     int alias = bredr_clk6_alias(clk6);
-    if (alias < 0)
-    {
-        link->members_seen |= (uint16_t)member;
-    }
-    else
+    bool unambiguous = alias < 0;
+    if (!unambiguous)
     {
         /* Aliased slot: the packet is equally valid one slot over. The two
          * readings decode to different TYPEs: when the signal (EDR verdict,
@@ -266,10 +413,10 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
         unsigned int other = member_at(frame, (uint8_t)alias);
         bool fit_here = type_fits_signal_at(frame, clk6);
         bool fit_there = type_fits_signal_at(frame, (uint8_t)alias);
+        bool use_there;
         if (fit_here != fit_there)
         {
-            if (fit_there)
-                member = other;
+            use_there = fit_there;
         }
         else
         {
@@ -277,10 +424,25 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
             bool there = (link->members_seen & other) != 0u;
             if (here == there)
                 return 1;
-            if (there)
-                member = other;
+            use_there = there;
+        }
+        if (use_there)
+        {
+            member = other;
+            clk6 = (uint8_t)alias;
         }
     }
+
+    bredr_decoded_header_t hdr;
+    if (frame->has_header &&
+        bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr) >= 0 &&
+        bredr_header_uap(&hdr) == link->uap)
+        count_type(link, frame, &hdr, clk6, slot);
+
+    if (!have_rssi)
+        return 1;
+    if (unambiguous)
+        link->members_seen |= (uint16_t)member;
 
     if (member == BREDR_LINK_MEMBER_CENTRAL)
     {

@@ -39,6 +39,7 @@ typedef struct
      *  DEVICE_LIST_LT_NONE. */
     int lt_slot;
     bool inquiry;        /**< BR/EDR connection row for GIAC/LIAC traffic */
+    bool esco;           /**< BR/EDR LT_ADDR row carrying eSCO */
     /* Outputs of device_list_assign_tree_flags(). */
     bool is_last_child;  /**< last member of its piconet (└─, not ├─) */
     bool has_children;   /**< connection with member rows beneath it */
@@ -57,7 +58,7 @@ int device_list_tree_rank(const device_list_node_t *n);
  *  (@p rows[i] point at the callers' nodes). */
 void device_list_assign_tree_flags(device_list_node_t *const *rows, size_t n);
 
-/** Type column: CONN, INQUIRY, LT_ADDR, DISCOVERABLE (a BR/EDR device found
+/** Type column: CONN, INQUIRY, LT_ADDR (eSCO for an eSCO LT_ADDR), DISCOVERABLE (a BR/EDR device found
  *  by HCI inquiry, in no piconet), or for LE advertisers the address
  *  subtype @p addr_type (ADV_ADDR when unknown). */
 const char *device_list_type_label(const device_list_node_t *n,

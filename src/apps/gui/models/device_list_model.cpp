@@ -114,6 +114,9 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
     r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
     r.phyMix = m.value(QStringLiteral("phyMix")).toString();
+    r.pktTypes = m.value(QStringLiteral("pktTypes")).toList();
+    r.escoState = m.value(QStringLiteral("escoState")).toInt();
+    r.escoInterval = m.value(QStringLiteral("escoInterval")).toInt();
     r.discoverable = m.value(QStringLiteral("discoverable")).toBool() ? 1 : 0;
     r.activeStatus = m.value(QStringLiteral("activeStatus")).toString();
     r.lmpVersion = m.value(QStringLiteral("lmpVersion")).toString();
@@ -123,6 +126,7 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.node.group_id = m.value(QStringLiteral("groupId")).toULongLong();
     r.node.lt_slot = m.value(QStringLiteral("ltSlot"), -1).toInt();
     r.node.inquiry = m.value(QStringLiteral("inquiry")).toBool() ? 1 : 0;
+    r.node.esco = r.escoState == BACKEND_ESCO_YES ? 1 : 0;
     return r;
 }
 
@@ -503,6 +507,29 @@ QVariantList DeviceListModel::detailFor(int index) const
         }
     }
 
+    if (isPiconetMember(r) && r.node.lt_slot != BACKEND_LT_SLOT_CENTRAL &&
+        r.escoState != BACKEND_ESCO_NONE)
+    {
+        section = QStringLiteral("Logical Transport");
+        if (r.escoState == BACKEND_ESCO_YES)
+        {
+            add(QStringLiteral("Transport"), QStringLiteral("eSCO (synchronous, own LT_ADDR)"));
+            add(QStringLiteral("Interval"),
+                r.escoInterval > 0
+                    ? QStringLiteral("\u2248 %1 slots (%2 ms)")
+                          .arg(r.escoInterval)
+                          .arg(r.escoInterval * 0.625, 0, 'f', 2)
+                    : QStringLiteral("--"));
+            add(QStringLiteral("Same device"),
+                QStringLiteral("also has an ACL LT_ADDR in this piconet (not identified)"));
+        }
+        else
+        {
+            add(QStringLiteral("Transport"),
+                QStringLiteral("HV3 or EV3 (SCO/eSCO undetermined)"));
+        }
+    }
+
     if (isPiconetConnection(r))
     {
         section = QStringLiteral("Link");
@@ -537,6 +564,53 @@ QVariantList DeviceListModel::detailFor(int index) const
     }
 
     return out;
+}
+
+QVariantList DeviceListModel::packetTypesFor(int index, int direction) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return {};
+    struct Slice { QString name; qulonglong count; };
+    QVector<Slice> slices;
+    for (const QVariant &v : m_rows.at(index).pktTypes)
+    {
+        const QVariantMap t = v.toMap();
+        const qulonglong from = t.value(QStringLiteral("fromCentral")).toULongLong();
+        const qulonglong to = t.value(QStringLiteral("toCentral")).toULongLong();
+        const qulonglong n = direction == 1 ? from : direction == 2 ? to : from + to;
+        if (n == 0)
+            continue;
+        slices.append({t.value(QStringLiteral("name")).toString(), n});
+    }
+    std::sort(slices.begin(), slices.end(),
+              [](const Slice &a, const Slice &b) {
+                  return a.count != b.count ? a.count > b.count : a.name < b.name;
+              });
+    QVariantList out;
+    for (const Slice &s : slices)
+    {
+        QVariantMap m;
+        m.insert(QStringLiteral("name"), s.name);
+        m.insert(QStringLiteral("count"), s.count);
+        out.append(m);
+    }
+    return out;
+}
+
+bool DeviceListModel::isLtAddrRow(int index) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return false;
+    const Row &r = m_rows.at(index);
+    return isPiconetMember(r) && r.node.lt_slot != BACKEND_LT_SLOT_CENTRAL;
+}
+
+bool DeviceListModel::isCentralRow(int index) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return false;
+    const Row &r = m_rows.at(index);
+    return isPiconetMember(r) && r.node.lt_slot == BACKEND_LT_SLOT_CENTRAL;
 }
 
 QVariantList DeviceListModel::rssiSeriesFor(int index) const

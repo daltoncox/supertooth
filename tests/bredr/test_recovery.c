@@ -154,6 +154,41 @@ static int syn_run(const bredr_frame_t frames[SYN_COUNT], int skip, uint8_t *uap
     return locked_at;
 }
 
+/* An EDR eSCO call: 2-EV3 (0x6), 3-EV3 (0x7) and 3-EV5 (0xD), whose
+ * headers carry ARQN/SEQN, plus NULLs, with the signal's DPSK verdict on the
+ * payloads. Read as HV2/HV3 those codes would reserve the ARQ bits, ruling
+ * the true clock out. */
+static void test_esco_headers_acquire(void)
+{
+    static const uint8_t types[] = {BREDR_PT_NULL, 0x7u, 0x6u, 0xDu};
+    static bredr_frame_t frames[SYN_COUNT];
+    int locked = 0;
+    for (uint32_t seed = 1; seed <= 8; seed++)
+    {
+        uint32_t st = seed;
+        for (int k = 0; k < SYN_COUNT; k++)
+        {
+            uint32_t r = test_lcg_next(&st);
+            bredr_frame_t *f = &frames[k];
+            memset(f, 0, sizeof(*f));
+            uint8_t t = types[(r >> 3) % 4u];
+            f->phy = t == BREDR_PT_NULL ? RECEIVER_PHY_UNKNOWN : bredr_edr_type_phy(t);
+            f->has_header = 1u;
+            f->header_raw = test_encode_header(
+                (uint8_t)(1u + r % 7u), t, 0u,
+                (uint8_t)((r >> 9) & 1u), (uint8_t)((r >> 10) & 1u), SYN_UAP,
+                (uint8_t)(k & 0x3F));
+        }
+        uint8_t uap = 0u;
+        if (syn_run(frames, -1, &uap) >= 0)
+        {
+            locked++;
+            CHECK(uap == SYN_UAP, "eSCO seed %u: UAP 0x%02X", (unsigned)seed, uap);
+        }
+    }
+    CHECK(locked == 8, "eSCO headers: %d/8 locked", locked);
+}
+
 static void test_unverifiable_frames_are_neutral(void)
 {
     static bredr_frame_t frames[SYN_COUNT], probe[SYN_COUNT];
@@ -349,8 +384,11 @@ static void strip_evidence(bredr_frame_t frames[SYN_COUNT])
     }
 }
 
-/* Correct evidence only ever removes wrong candidates: the right UAP, never
- * later than without it, and sooner on some links. With wrong verdicts mixed
+/* Correct evidence mostly removes wrong candidates: the right UAP, sooner on
+ * many links. It is not strictly monotonic: a DPSK verdict lifts the SCO
+ * reserved-header-bits rule for 0x6/0x7 (they are 2-EV3/3-EV3 then; see
+ * header_plausible()), so a wrong candidate reading those codes can survive
+ * a packet or two longer; that is bounded here. With wrong verdicts mixed
  * in (5%, 20%: the classifier's real rate is ~0.5%), never a wrong UAP
  * (syn_run checks the UAP and tracking). Two strikes failed this at 2%. */
 static void test_signal_evidence(void)
@@ -358,7 +396,7 @@ static void test_signal_evidence(void)
     static bredr_frame_t with[SYN_COUNT], without[SYN_COUNT];
     for (int edr = 0; edr <= 1; edr++)
     {
-        int sooner = 0;
+        int sooner = 0, later = 0;
         for (uint32_t seed = 1; seed <= 40; seed++)
         {
             sig_build(with, seed * 104729u, edr, 0u);
@@ -369,11 +407,14 @@ static void test_signal_evidence(void)
             int b = syn_run(without, -1, &u2);
             CHECK(a > 0 && u1 == SYN_UAP, "%s seed %u: evidence run: %d %02X",
                   edr ? "EDR" : "BR", seed, a, u1);
-            CHECK(b < 0 || (a > 0 && a <= b), "%s seed %u: evidence %d vs %d packets",
+            CHECK(b < 0 || (a > 0 && a <= b + 2), "%s seed %u: evidence %d vs %d packets",
                   edr ? "EDR" : "BR", seed, a, b);
             if (a > 0 && (b < 0 || a < b))
                 sooner++;
+            if (a > 0 && b > 0 && a > b)
+                later++;
         }
+        CHECK(later <= 4, "%s link: evidence later on %d/40", edr ? "EDR" : "BR", later);
         printf("signal evidence (%s link): sooner on %d/40\n", edr ? "EDR" : "BR",
                sooner);
         CHECK(sooner > 0, "%s link: evidence never helped", edr ? "EDR" : "BR");
@@ -642,6 +683,7 @@ int main(void)
     for (size_t i = 0; i < n; i++)
         if (golden_cases[i].n > 0)
             run_case(&golden_cases[i]);
+    test_esco_headers_acquire();
     test_unverifiable_frames_are_neutral();
     test_dm_crc_confirms();
     test_alias_attribution();

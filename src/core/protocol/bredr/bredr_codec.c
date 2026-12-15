@@ -82,6 +82,16 @@ const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy)
     return bredr_packet_type_name(type);
 }
 
+const char *bredr_packet_key_name(unsigned int key, bool esco_lt)
+{
+    const unsigned int t = key & 0x0Fu;
+    if ((key & 0x10u) && s_edr_type[t].name)
+        return s_edr_type[t].name;
+    if (esco_lt && t == BREDR_PT_HV3)
+        return "EV3";
+    return bredr_packet_type_name((uint8_t)t);
+}
+
 bool bredr_type_fits_signal(uint8_t type, receiver_phy_t phy, uint8_t presence)
 {
     const uint8_t t = type & 0x0Fu;

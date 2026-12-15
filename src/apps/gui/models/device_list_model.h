@@ -98,6 +98,14 @@ public:
     /// Raw per-frame RSSI series (no longer collected; returns empty).
     Q_INVOKABLE QVariantList rssiRawSeriesFor(int index) const;
     Q_INVOKABLE qint64 firstFrameMsFor(int index) const;
+    /// BR/EDR packet types of row @p index as [{name, count}], every type
+    /// seen, largest first. @p direction: 0 both,
+    /// 1 sent by the central, 2 sent by peripherals.
+    Q_INVOKABLE QVariantList packetTypesFor(int index, int direction) const;
+    /// Row @p index is a BR/EDR LT_ADDR row (a To/From split applies).
+    Q_INVOKABLE bool isLtAddrRow(int index) const;
+    /// Row @p index is a BR/EDR Central row (only what it sent is counted).
+    Q_INVOKABLE bool isCentralRow(int index) const;
 
 signals:
     void countChanged();
@@ -143,6 +151,9 @@ private:
         int afhUsed = 0;
         int afhUnused = 0;
         QString phyMix;                 // header packets per PHY ("--": none)
+        QVariantList pktTypes;          // [{name, fromCentral, toCentral}]
+        int escoState = 0;              // BACKEND_ESCO_* (LT_ADDR rows)
+        int escoInterval = 0;           // eSCO interval in slots (0 unknown)
 
         int discoverable = 0;           // answered an HCI inquiry
         QString activeStatus;           // active info state ("" when off)
