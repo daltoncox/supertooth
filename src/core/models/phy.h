@@ -54,6 +54,17 @@ typedef enum
     RECEIVER_PHY_EDR,           /* EDR, 2M or 3M not yet known */
 } receiver_phy_t;
 
+/** Whether the packet carries a payload at all (dsp/edr_detect.c):
+ *  ABSENT only for a signal that ends right at the header (NULL/POLL),
+ *  PRESENT only for a structured payload. Zero is UNKNOWN, so a
+ *  zero-initialised frame makes no claim. */
+typedef enum
+{
+    EDR_PAYLOAD_UNKNOWN = 0,
+    EDR_PAYLOAD_ABSENT,
+    EDR_PAYLOAD_PRESENT,
+} edr_payload_presence_t;
+
 /**
  * @brief Return a short human-readable name for @p phy (e.g. "BR", "LE 1M").
  *

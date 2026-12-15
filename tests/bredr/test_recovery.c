@@ -297,6 +297,224 @@ static void test_alias_attribution(void)
     free(link);
 }
 
+/* --- signal evidence (EDR verdict / payload presence) --------------------- */
+
+/* The signal evidence a correct classifier gives for TYPE @p t on a link
+ * that does (@p edr) or does not use EDR. */
+static void sig_truth(uint8_t t, bool edr, receiver_phy_t *phy, uint8_t *pres)
+{
+    *pres = t <= BREDR_PT_POLL ? EDR_PAYLOAD_ABSENT : EDR_PAYLOAD_PRESENT;
+    *phy = edr ? bredr_edr_type_phy(t) : RECEIVER_PHY_BR;
+}
+
+/* Like syn_build, with signal evidence: correct, except @p fault_pct % of
+ * packets get a random verdict. @p edr picks an EDR link's TYPE mix. */
+static void sig_build(bredr_frame_t frames[SYN_COUNT], uint32_t seed, bool edr,
+                      unsigned int fault_pct)
+{
+    static const uint8_t br_types[] = {BREDR_PT_NULL, BREDR_PT_DH1, BREDR_PT_DM1,
+                                       BREDR_PT_DH3, BREDR_PT_DH5};
+    /* NULL, DM1, 2-DH1, 3-DH1, 2-DH3, 3-DH3 */
+    static const uint8_t edr_types[] = {0x0, 0x3, 0x4, 0x8, 0xA, 0xB};
+    static const receiver_phy_t any_phy[] = {RECEIVER_PHY_UNKNOWN, RECEIVER_PHY_BR,
+                                             RECEIVER_PHY_EDR, RECEIVER_PHY_EDR_2M,
+                                             RECEIVER_PHY_EDR_3M};
+    for (int k = 0; k < SYN_COUNT; k++)
+    {
+        uint32_t r = test_lcg_next(&seed);
+        uint8_t t = edr ? edr_types[(r >> 3) % 6u] : br_types[(r >> 3) % 5u];
+        bredr_frame_t *f = &frames[k];
+        memset(f, 0, sizeof(*f));
+        f->has_header = 1u;
+        f->header_raw = test_encode_header(
+            (uint8_t)(1u + r % 7u), t, (uint8_t)((r >> 8) & 1u),
+            (uint8_t)((r >> 9) & 1u), (uint8_t)((r >> 10) & 1u), SYN_UAP,
+            (uint8_t)(k & 0x3F));
+        sig_truth(t, edr, &f->phy, &f->payload_presence);
+        uint32_t q = test_lcg_next(&seed);
+        if ((q >> 8) % 100u < fault_pct)
+        {
+            f->phy = any_phy[(q >> 16) % 5u];
+            f->payload_presence = (uint8_t)((q >> 20) % 3u);
+        }
+    }
+}
+
+static void strip_evidence(bredr_frame_t frames[SYN_COUNT])
+{
+    for (int k = 0; k < SYN_COUNT; k++)
+    {
+        frames[k].phy = RECEIVER_PHY_UNKNOWN;
+        frames[k].payload_presence = EDR_PAYLOAD_UNKNOWN;
+    }
+}
+
+/* Correct evidence only ever removes wrong candidates: the right UAP, never
+ * later than without it, and sooner on some links. With wrong verdicts mixed
+ * in (5%, 20%: the classifier's real rate is ~0.5%), never a wrong UAP
+ * (syn_run checks the UAP and tracking). Two strikes failed this at 2%. */
+static void test_signal_evidence(void)
+{
+    static bredr_frame_t with[SYN_COUNT], without[SYN_COUNT];
+    for (int edr = 0; edr <= 1; edr++)
+    {
+        int sooner = 0;
+        for (uint32_t seed = 1; seed <= 40; seed++)
+        {
+            sig_build(with, seed * 104729u, edr, 0u);
+            memcpy(without, with, sizeof(with));
+            strip_evidence(without);
+            uint8_t u1 = 0, u2 = 0;
+            int a = syn_run(with, -1, &u1);
+            int b = syn_run(without, -1, &u2);
+            CHECK(a > 0 && u1 == SYN_UAP, "%s seed %u: evidence run: %d %02X",
+                  edr ? "EDR" : "BR", seed, a, u1);
+            CHECK(b < 0 || (a > 0 && a <= b), "%s seed %u: evidence %d vs %d packets",
+                  edr ? "EDR" : "BR", seed, a, b);
+            if (a > 0 && (b < 0 || a < b))
+                sooner++;
+        }
+        printf("signal evidence (%s link): sooner on %d/40\n", edr ? "EDR" : "BR",
+               sooner);
+        CHECK(sooner > 0, "%s link: evidence never helped", edr ? "EDR" : "BR");
+
+        for (unsigned int pct = 5u; pct <= 20u; pct += 15u)
+            for (uint32_t seed = 1; seed <= 300; seed++)
+            {
+                sig_build(with, seed * 7919u + pct, edr, pct);
+                uint8_t u = 0;
+                int a = syn_run(with, -1, &u);
+                CHECK(a < 0 || u == SYN_UAP, "%s %u%% faults seed %u: UAP %02X",
+                      edr ? "EDR" : "BR", pct, seed, u);
+            }
+    }
+}
+
+/* Feed frames[0..n) straight to recovery (slot k = frame k). */
+static void sig_feed(bredr_link_t *link, const bredr_frame_t *frames, int n)
+{
+    for (int k = 0; k < n; k++)
+    {
+        bredr_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.meta.radio_sample_rate_hz = 3200u;
+        ev.meta.radio_start_sample_index = 2u * (uint64_t)k;
+        ev.frame = frames[k];
+        bredr_link_add_packet(link, &ev);
+    }
+}
+
+/* One contradiction never prunes; evidence that fits no candidate is
+ * ignored outright. */
+static void test_signal_strike_rules(void)
+{
+    static bredr_frame_t f[2];
+    bredr_link_t *ref = malloc(sizeof(*ref)), *link = malloc(sizeof(*link));
+    TEST_ASSERT(ref && link);
+    if (!ref || !link)
+    {
+        free(ref);
+        free(link);
+        return;
+    }
+    memset(f, 0, sizeof(f));
+    for (int k = 0; k < 2; k++)
+    {
+        f[k].has_header = 1u;
+        f[k].header_raw = test_encode_header(1u, BREDR_PT_NULL, 0u, 1u, 0u, SYN_UAP,
+                                             (uint8_t)k);
+    }
+    bredr_link_init(ref, SYN_LAP);
+    sig_feed(ref, f, 2);
+
+    /* A false EDR verdict on the NULL: one strike for the true candidate,
+     * which survives; the surviving set is the same as without it. */
+    f[1].phy = RECEIVER_PHY_EDR;
+    bredr_link_init(link, SYN_LAP);
+    sig_feed(link, f, 2);
+    TEST_ASSERT(memcmp(ref->recovery_candidates, link->recovery_candidates,
+                       sizeof(ref->recovery_candidates)) == 0);
+    unsigned int struck = 0u;
+    for (int c = 0; c < BREDR_CLK6_CANDIDATES; c++)
+        struck += link->recovery_strikes[c];
+    TEST_ASSERT(struck > 0u);
+
+    /* EDR and no payload at once fits no TYPE: ignored, no strikes. */
+    f[1].payload_presence = EDR_PAYLOAD_ABSENT;
+    bredr_link_init(link, SYN_LAP);
+    sig_feed(link, f, 2);
+    TEST_ASSERT(memcmp(ref->recovery_candidates, link->recovery_candidates,
+                       sizeof(ref->recovery_candidates)) == 0);
+    struck = 0u;
+    for (int c = 0; c < BREDR_CLK6_CANDIDATES; c++)
+        struck += link->recovery_strikes[c];
+    TEST_ASSERT(struck == 0u);
+    free(ref);
+    free(link);
+}
+
+/* Feed like attr_feed, with signal evidence. */
+static void attr_feed_sig(bredr_link_t *link, uint8_t lt, uint8_t type,
+                          uint8_t true_clk6, uint32_t rx, receiver_phy_t phy,
+                          uint8_t presence)
+{
+    bredr_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.meta.radio_sample_rate_hz = 1600u;
+    ev.meta.radio_start_sample_index = rx;
+    ev.meta.rssi_dbr = -40.0f;
+    ev.frame.has_header = 1u;
+    ev.frame.phy = phy;
+    ev.frame.payload_presence = presence;
+    ev.frame.header_raw = test_encode_header(lt, type, 1u, 0u, 1u, ATTR_UAP, true_clk6);
+    bredr_link_add_packet(link, &ev);
+}
+
+/* A +-1 drift hit whose TYPE the signal contradicts is not drift. */
+static void test_signal_drift(void)
+{
+    bredr_link_t *link = attr_link();
+    if (!link)
+        return;
+    /* Sent in slot 11, stamped at slot 10: a +1 hit, a DH1. */
+    attr_feed_sig(link, 1u, BREDR_PT_DH1, 11u, 1010u, RECEIVER_PHY_UNKNOWN,
+                  EDR_PAYLOAD_UNKNOWN);
+    TEST_ASSERT(link->drift_candidate == 1);
+    free(link);
+
+    link = attr_link();
+    if (!link)
+        return;
+    attr_feed_sig(link, 1u, BREDR_PT_DH1, 11u, 1010u, RECEIVER_PHY_UNKNOWN,
+                  EDR_PAYLOAD_ABSENT); /* a DH1 always has a payload */
+    TEST_ASSERT(link->drift_candidate == 0);
+    free(link);
+}
+
+/* At an aliased slot, the reading whose TYPE fits the signal is credited
+ * even with no role heard yet. */
+static void test_signal_alias_attribution(void)
+{
+    /* A 2-DH1 from the central in slot 0; read at slot 63 it is another
+     * TYPE from LT_ADDR 7. */
+    bredr_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.has_header = 1u;
+    f.header_raw = test_encode_header(1u, 0x4u, 1u, 0u, 1u, ATTR_UAP, 0u);
+    bredr_decoded_header_t alias;
+    TEST_ASSERT(bredr_header_decode(&f, 63u, BREDR_HEADER_FEC_TOLERANT, &alias) >= 0);
+    TEST_ASSERT(!bredr_type_fits_signal(alias.type, RECEIVER_PHY_EDR_2M,
+                                        EDR_PAYLOAD_PRESENT));
+
+    bredr_link_t *link = attr_link();
+    if (!link)
+        return;
+    attr_feed_sig(link, 1u, 0x4u, 0u, 1000u, RECEIVER_PHY_EDR_2M, EDR_PAYLOAD_PRESENT);
+    TEST_ASSERT(link->central_pkts == 1u);
+    TEST_ASSERT(link->peripheral_pkts[7] == 0u);
+    free(link);
+}
+
 /* --- slot phase ----------------------------------------------------------- */
 
 /* Rate giving 1000 samples per slot, so sub-slot phases are exact. */
@@ -427,6 +645,10 @@ int main(void)
     test_unverifiable_frames_are_neutral();
     test_dm_crc_confirms();
     test_alias_attribution();
+    test_signal_evidence();
+    test_signal_strike_rules();
+    test_signal_drift();
+    test_signal_alias_attribution();
     test_slot_phase_rounding();
     test_acquire_on_rounding_edge();
 

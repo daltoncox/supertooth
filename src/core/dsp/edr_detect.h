@@ -69,6 +69,7 @@ typedef struct
     float env_cv;         /**< envelope std/mean over the analysed symbols */
     float power_ratio;    /**< their mean power / the access code's */
     unsigned int nsym;    /**< payload symbols analysed */
+    edr_payload_presence_t presence;
 } edr_detect_result_t;
 
 /**

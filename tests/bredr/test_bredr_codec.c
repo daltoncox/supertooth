@@ -342,6 +342,56 @@ static void test_bt_bits(void)
     TEST_ASSERT(bt_sample_to_ticks(5u, 0u, 1600u) == 0u);
 }
 
+/* bredr_type_fits_signal against a table written out independently. */
+static bool in_set(const uint8_t *set, size_t n, uint8_t t)
+{
+    for (size_t i = 0; i < n; i++)
+        if (set[i] == t)
+            return true;
+    return false;
+}
+
+static void test_type_fits_signal(void)
+{
+    /* Core Vol 2 Part B 6.5: always GFSK; EDR 2M / 3M codes on ptt=1. */
+    static const uint8_t gfsk_only[] = {0x0, 0x1, 0x2, 0x3, 0x5, 0x9};
+    static const uint8_t rate2[] = {0x4, 0x6, 0xA, 0xC, 0xE};
+    static const uint8_t rate3[] = {0x7, 0x8, 0xB, 0xD, 0xF};
+    static const receiver_phy_t phys[] = {RECEIVER_PHY_UNKNOWN, RECEIVER_PHY_BR,
+                                          RECEIVER_PHY_EDR, RECEIVER_PHY_EDR_2M,
+                                          RECEIVER_PHY_EDR_3M};
+#define IN(set, t) in_set(set, sizeof(set), t)
+    for (uint8_t t = 0; t < 16u; t++)
+    {
+        for (unsigned int pi = 0; pi < sizeof(phys) / sizeof(phys[0]); pi++)
+        {
+            for (uint8_t pres = EDR_PAYLOAD_UNKNOWN; pres <= EDR_PAYLOAD_PRESENT; pres++)
+            {
+                const receiver_phy_t phy = phys[pi];
+                bool want = true;
+                const bool control = t <= 0x1u;
+                if (pres == EDR_PAYLOAD_ABSENT && !control)
+                    want = false;
+                if (pres == EDR_PAYLOAD_PRESENT && control)
+                    want = false;
+                if (phy == RECEIVER_PHY_EDR && IN(gfsk_only, t))
+                    want = false;
+                if (phy == RECEIVER_PHY_EDR_2M && !IN(rate2, t))
+                    want = false;
+                if (phy == RECEIVER_PHY_EDR_3M && !IN(rate3, t))
+                    want = false;
+                CHECK(bredr_type_fits_signal(t, phy, pres) == want,
+                      "type 0x%X %s presence %u: want %d", t,
+                      receiver_phy_name(phy), pres, want);
+            }
+        }
+    }
+#undef IN
+    /* Only the low 4 bits are the TYPE. */
+    CHECK(!bredr_type_fits_signal(0x13u, RECEIVER_PHY_EDR, EDR_PAYLOAD_UNKNOWN),
+          "type masks to 4 bits");
+}
+
 int main(void)
 {
     test_clk6_alias();
@@ -351,6 +401,7 @@ int main(void)
     test_format();
     test_decode_frame();
     test_edr_types();
+    test_type_fits_signal();
     test_bt_bits();
     return test_finish("test_bredr_codec");
 }

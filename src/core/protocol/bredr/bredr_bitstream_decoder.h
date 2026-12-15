@@ -101,6 +101,11 @@ typedef struct
     /** Physical-layer modulation/coding of the captured packet. */
     receiver_phy_t phy;
 
+    /** Payload presence read off the signal (edr_payload_presence_t;
+     *  0 = unknown). With phy, it constrains the header TYPE
+     *  (bredr_type_fits_signal()). */
+    uint8_t payload_presence;
+
     /** LAP extracted from the access-code sync word. */
     uint32_t lap;
 

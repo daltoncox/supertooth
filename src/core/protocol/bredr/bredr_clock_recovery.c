@@ -21,6 +21,21 @@
  * permanent clock aliases (e.g. a link active only every 24 slots) win
  * often enough to produce wrong UAPs.
  *
+ * Signal evidence: the channel processor reads the payload's modulation and
+ * presence off the signal (frame->phy / payload_presence), independently of
+ * the header. A candidate whose dewhitened TYPE contradicts it (an EDR
+ * payload under a GFSK-only TYPE, a payload under NULL/POLL, none under
+ * anything else, a 2M payload under a 3M TYPE...; bredr_type_fits_signal())
+ * gets a strike. It is pruned once its strikes reach BREDR_SIGNAL_STRIKES
+ * plus BREDR_SIGNAL_STRIKE_RATIO times the fewest any surviving candidate
+ * has: a single verdict can be wrong (collisions), and on a tie that lasts
+ * thousands of packets rare wrong verdicts pile up on every candidate, so
+ * only a clear lead in contradictions, not a fixed count, may decide it
+ * (one wrong prune leaves an alias as the lone, wrongly solved survivor).
+ * Evidence that contradicts every surviving candidate is ignored as the
+ * likelier error, so it never empties the set. The CLK1-6 choice for a solved UAP and drift tracking use the
+ * same check (see narrow_clock_via_history, recover_clock_drift).
+ *
  * Once locked, tracking verifies each header against the tracked offset and
  * its +-1/+-2 neighbours (see recover_clock_drift).
  *
@@ -30,10 +45,24 @@
 
 #include "bredr_clock_recovery.h"
 
+#include <limits.h>
+#include <stdint.h>
 #include <string.h>
 
 #include "bredr_codec.h"
 #include "bt_bits.h"
+
+/** Contradicting packets that prune a candidate: BREDR_SIGNAL_STRIKES more
+ *  than BREDR_SIGNAL_STRIKE_RATIO times the least-contradicted survivor's
+ *  count (see the file comment). */
+#define BREDR_SIGNAL_STRIKES      3u
+#define BREDR_SIGNAL_STRIKE_RATIO 3u
+
+/* Prune threshold given the fewest strikes among the survivors. */
+static unsigned int signal_prune_at(unsigned int min_strikes)
+{
+    return BREDR_SIGNAL_STRIKES + BREDR_SIGNAL_STRIKE_RATIO * min_strikes;
+}
 
 typedef enum
 {
@@ -47,7 +76,10 @@ void bredr_recovery_reset(bredr_link_t *link)
     if (!link)
         return;
     for (int i = 0; i < BREDR_CLK6_CANDIDATES; i++)
+    {
         link->recovery_candidates[i] = -1;
+        link->recovery_strikes[i] = 0u;
+    }
     /* link->uap keeps the last known value for device-row display. */
     link->uap_valid = 0;
     link->clock_offset = 0;
@@ -70,6 +102,25 @@ static bool header_plausible(const bredr_decoded_header_t *hdr, uint8_t clk6)
         (hdr->flow || hdr->arqn || hdr->seqn))
         return false;
     return true;
+}
+
+/* --- signal evidence ----------------------------------------------------- */
+
+/* Does the frame carry signal evidence that can contradict a TYPE? */
+static bool frame_has_signal_evidence(const bredr_frame_t *frame)
+{
+    return bredr_phy_is_edr(frame->phy) ||
+           frame->payload_presence != EDR_PAYLOAD_UNKNOWN;
+}
+
+/* The frame's header TYPE under @p clk6 agrees with its signal evidence
+ * (true when the header does not decode: no evidence either way). */
+static bool frame_fits_signal(const bredr_frame_t *frame, uint8_t clk6)
+{
+    bredr_decoded_header_t hdr;
+    if (bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr) < 0)
+        return true;
+    return bredr_type_fits_signal(hdr.type, frame->phy, frame->payload_presence);
 }
 
 /* --- payload checks ------------------------------------------------------ */
@@ -155,12 +206,21 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
         return 0;
 
     if (!link->recovery_got_first_packet)
+    {
         link->recovery_first_pkt_time = clk1;
+        memset(link->recovery_strikes, 0, sizeof(link->recovery_strikes));
+    }
 
-    int remaining = 0;
-    int last_kept = 0;
+    /* Pass 1: header/payload verdict and TYPE fit of every candidate. */
+    recovery_verdict_t verdict[BREDR_CLK6_CANDIDATES];
+    uint8_t cand_uap[BREDR_CLK6_CANDIDATES];
+    bool fits[BREDR_CLK6_CANDIDATES];
+    const bool evidence = frame_has_signal_evidence(frame);
+    int kept_fitting = 0;
     for (int count = 0; count < BREDR_CLK6_CANDIDATES; count++)
     {
+        verdict[count] = VERDICT_PRUNE;
+        fits[count] = true;
         if (link->recovery_got_first_packet && link->recovery_candidates[count] < 0)
             continue;
 
@@ -168,32 +228,62 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
         bredr_decoded_header_t hdr;
         (void)bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_STRICT, &hdr);
         uint8_t uap = bredr_header_uap(&hdr);
+        cand_uap[count] = uap;
 
-        recovery_verdict_t verdict = VERDICT_PRUNE;
+        recovery_verdict_t v = VERDICT_PRUNE;
         if (!link->recovery_got_first_packet ||
             uap == (uint8_t)link->recovery_candidates[count])
-            verdict = verify_payload(frame, clk6, hdr.type, uap);
+            v = verify_payload(frame, clk6, hdr.type, uap);
         if ((link->uap_valid && uap != link->uap) ||
             !header_plausible(&hdr, clk6))
-            verdict = VERDICT_PRUNE;
+            v = VERDICT_PRUNE;
+        verdict[count] = v;
 
-        switch (verdict)
+        if (v == VERDICT_CONFIRM)
         {
-        case VERDICT_PRUNE:
-            link->recovery_candidates[count] = -1;
-            break;
-        case VERDICT_KEEP:
-            link->recovery_candidates[count] = uap;
-            last_kept = count;
-            remaining++;
-            break;
-        case VERDICT_CONFIRM:
+            /* Solved by the payload CRC. */
             link->clock_offset =
                 (count - (int)(link->recovery_first_pkt_time & 0x3Fu)) & 0x3F;
             link->uap = uap;
             link->uap_valid = 1;
             return 1;
         }
+        if (evidence)
+            fits[count] = bredr_type_fits_signal(hdr.type, frame->phy,
+                                                 frame->payload_presence);
+        if (v == VERDICT_KEEP && fits[count])
+            kept_fitting++;
+    }
+
+    /* Pass 2: apply. Signal evidence that fits no surviving candidate is
+     * the likelier error and is ignored. */
+    const bool use_signal = evidence && kept_fitting > 0;
+    unsigned int min_strikes = UINT8_MAX;
+    for (int count = 0; count < BREDR_CLK6_CANDIDATES; count++)
+    {
+        if (verdict[count] != VERDICT_KEEP)
+            continue;
+        if (use_signal && !fits[count] && link->recovery_strikes[count] < UINT8_MAX)
+            link->recovery_strikes[count]++;
+        if (link->recovery_strikes[count] < min_strikes)
+            min_strikes = link->recovery_strikes[count];
+    }
+    const unsigned int prune_at = signal_prune_at(min_strikes);
+    int remaining = 0;
+    int last_kept = 0;
+    for (int count = 0; count < BREDR_CLK6_CANDIDATES; count++)
+    {
+        recovery_verdict_t v = verdict[count];
+        if (v == VERDICT_KEEP && link->recovery_strikes[count] >= prune_at)
+            v = VERDICT_PRUNE;
+        if (v == VERDICT_KEEP)
+        {
+            link->recovery_candidates[count] = cand_uap[count];
+            last_kept = count;
+            remaining++;
+        }
+        else
+            link->recovery_candidates[count] = -1;
     }
     link->recovery_got_first_packet = 1;
 
@@ -212,6 +302,66 @@ static int solve_uap_clock_candidates(bredr_link_t *link,
 
 /** Maximum age of history packets used to narrow CLK1-6 (~5 s of slots). */
 #define CLK6_HISTORY_CUTOFF_SLOTS 8000u
+
+/* Drop CLK1-6 candidates (at the current packet) under which clearly more
+ * of the link's recent packets, the current one included, decode to a TYPE
+ * their signal contradicts than under the best one (signal_prune_at()).
+ * Returns the surviving count. */
+static int narrow_clock_via_signal(const bredr_link_t *link,
+                                   const bredr_event_t *cur_event,
+                                   int candidates[64], int n)
+{
+    if (n <= 1)
+        return n;
+    unsigned int misfits[64] = {0};
+    const uint32_t cur_clk = bredr_link_slot(link, cur_event);
+    bool any = false;
+
+    /* The current packet, then history newest first (the queue holds the
+     * current packet as its newest entry when it was inserted). */
+    for (unsigned int i = 0; i <= link->queue_fill; i++)
+    {
+        const bredr_event_t *ev = cur_event;
+        uint32_t age = 0u;
+        if (i > 0u)
+        {
+            if (link->queue_fill < 2u || i >= link->queue_fill)
+                break;
+            unsigned int idx = (link->queue_head + BREDR_LINK_QUEUE_SIZE - 1u - i) %
+                               BREDR_LINK_QUEUE_SIZE;
+            ev = &link->queue[idx];
+            age = cur_clk - bredr_link_slot(link, ev);
+            if (age > CLK6_HISTORY_CUTOFF_SLOTS)
+                break;
+        }
+        if (!ev->frame.has_header || !frame_has_signal_evidence(&ev->frame))
+            continue;
+        for (int k = 0; k < n; k++)
+        {
+            uint8_t clk6_then = (uint8_t)((candidates[k] - (int)(age & 0x3Fu) + 64) & 0x3F);
+            if (!frame_fits_signal(&ev->frame, clk6_then))
+            {
+                misfits[k]++;
+                any = true;
+            }
+        }
+    }
+    if (!any)
+        return n;
+
+    /* The least-contradicted candidate always survives, so this never
+     * empties the set. */
+    unsigned int min_misfits = UINT_MAX;
+    for (int k = 0; k < n; k++)
+        if (misfits[k] < min_misfits)
+            min_misfits = misfits[k];
+    const unsigned int prune_at = signal_prune_at(min_misfits);
+    int kept = 0;
+    for (int k = 0; k < n; k++)
+        if (misfits[k] < prune_at)
+            candidates[kept++] = candidates[k];
+    return kept;
+}
 
 /* Keep only the CLK1-6 candidates under which the link's recent header
  * packets also pass their HEC (CLK1-6 advances one tick per slot). Returns
@@ -285,6 +435,7 @@ static int acquire_uap_and_clock(bredr_link_t *link, const bredr_event_t *event,
     n = narrow_clock_via_history(link, event, uap, valid, n);
     if (n == 0)
         return 0; /* the UAP may be wrong: keep accumulating */
+    n = narrow_clock_via_signal(link, event, valid, n);
 
     int best = valid[0];
     for (int i = 1; i < n; i++)
@@ -311,11 +462,18 @@ static int recover_clock_drift(bredr_link_t *link, const bredr_frame_t *frame,
     static const int offsets[] = {0, 1, -1, 2, -2};
     uint8_t base = (uint8_t)((slot + link->clock_offset) & 0x3Fu);
 
+    /* A +-1/+-2 hit must also agree with the packet's signal evidence;
+     * the base offset is never rejected on it (one wrong verdict must not
+     * decay tracking). */
+    const bool evidence = frame_has_signal_evidence(frame);
     int k = 0;
-    while (k < 5 && !bredr_header_hec_ok(frame, link->uap,
-                                         (uint8_t)((base + offsets[k] + 64) % 64),
-                                         BREDR_HEADER_FEC_STRICT))
-        k++;
+    for (; k < 5; k++)
+    {
+        uint8_t clk6 = (uint8_t)((base + offsets[k] + 64) % 64);
+        if (bredr_header_hec_ok(frame, link->uap, clk6, BREDR_HEADER_FEC_STRICT) &&
+            (k == 0 || !evidence || frame_fits_signal(frame, clk6)))
+            break;
+    }
 
     if (k == 5)
     {

@@ -218,6 +218,62 @@ static void test_header_only(void)
     edr_detect_result_t r = run_case(&p, 0, EDR_DETECT_CAPTURE_SAMPLES);
     CHECK(r.phy == RECEIVER_PHY_BR, "header-only: got %s (n=%u)",
           receiver_phy_name(r.phy), r.nsym);
+    CHECK(r.presence == EDR_PAYLOAD_ABSENT, "header-only: presence %d",
+          (int)r.presence);
+}
+
+/* Payload presence: ABSENT only right after the header, PRESENT on GFSK
+ * and DPSK payloads (an empty DM1 and an empty 3-DH1 included), UNKNOWN
+ * when the capture stops before the payload could show. */
+static void test_presence(void)
+{
+    /* min_pct: PRESENT at least this often (short EDR payloads are often
+     * UNKNOWN, which is fine; ABSENT never is). */
+    static const struct { receiver_phy_t phy; unsigned int sym, min_pct; } cases[] = {
+        {RECEIVER_PHY_BR, 36u, 80u}, /* empty DM1: 24 bits behind 2/3 FEC */
+        {RECEIVER_PHY_BR, 60u, 80u},
+        {RECEIVER_PHY_EDR_2M, 16u, 40u},
+        {RECEIVER_PHY_EDR_2M, 60u, 80u},
+        {RECEIVER_PHY_EDR_3M, 60u, 80u},
+    };
+    for (unsigned int c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+    {
+        unsigned int absent = 0u, present = 0u;
+        for (uint32_t seed = 1; seed <= 40u; seed++)
+        {
+            edr_sig_params_t p = {.phy = cases[c].phy, .h = 0.32f, .snr_db = 20.0f,
+                                  .guard_us = 5.0f, .payload_symbols = cases[c].sym,
+                                  .seed = seed};
+            edr_detect_result_t r = run_case(&p, 0, EDR_DETECT_CAPTURE_SAMPLES);
+            absent += r.presence == EDR_PAYLOAD_ABSENT;
+            present += r.presence == EDR_PAYLOAD_PRESENT;
+        }
+        printf("presence %s %u symbols: %u/40 present, %u absent\n",
+               receiver_phy_name(cases[c].phy), cases[c].sym, present, absent);
+        CHECK(absent == 0u, "%s %u symbols: %u ABSENT",
+              receiver_phy_name(cases[c].phy), cases[c].sym, absent);
+        CHECK(present * 100u >= 40u * cases[c].min_pct, "%s %u symbols: only %u/40 PRESENT",
+              receiver_phy_name(cases[c].phy), cases[c].sym, present);
+    }
+
+    /* Empty 3-DH1: never ABSENT. */
+    for (uint32_t seed = 1; seed <= 40u; seed++)
+    {
+        edr_sig_params_t p = {.phy = RECEIVER_PHY_EDR_3M, .h = 0.32f, .snr_db = 20.0f,
+                              .guard_us = 5.0f, .payload_symbols = 11u, .seed = seed};
+        edr_detect_result_t r = run_case(&p, 0, EDR_DETECT_CAPTURE_SAMPLES);
+        CHECK(r.presence != EDR_PAYLOAD_ABSENT, "empty 3-DH1 seed %u: ABSENT", seed);
+    }
+
+    /* Capture cut short (a block gap): no claim either way. */
+    edr_sig_params_t p = {.phy = RECEIVER_PHY_BR, .h = 0.32f, .snr_db = 20.0f,
+                          .payload_symbols = 0u, .seed = 3u};
+    edr_detect_result_t r = run_case(&p, 0, 2u * EDR_DETECT_SKIP_SYMBOLS);
+    CHECK(r.presence == EDR_PAYLOAD_UNKNOWN, "truncated header-only: presence %d",
+          (int)r.presence);
+    p.payload_symbols = 60u;
+    r = run_case(&p, 0, 2u * (EDR_DETECT_SKIP_SYMBOLS + 4u));
+    CHECK(r.presence != EDR_PAYLOAD_ABSENT, "truncated payload: ABSENT");
 }
 
 /* Noise after a payload-less header detected at 4-8 dB SNR: louder than
@@ -233,7 +289,7 @@ static void test_noise(void)
     {
         /* Noise power 2 (unit-variance I and Q); ref = S + N. */
         const float ref = 2.0f * (1.0f + powf(10.0f, snr_db[k] / 10.0f));
-        unsigned int false_edr = 0u;
+        unsigned int false_edr = 0u, false_present = 0u;
         for (unsigned int rep = 0; rep < 500u; rep++)
         {
             for (unsigned int i = 0; i < EDR_DETECT_CAPTURE_SAMPLES; i++)
@@ -241,6 +297,8 @@ static void test_noise(void)
             edr_detect_result_t r = edr_detect_classify(x, EDR_DETECT_CAPTURE_SAMPLES, ref);
             if (is_edr(r.phy))
                 false_edr++;
+            if (r.presence == EDR_PAYLOAD_PRESENT)
+                false_present++;
         }
         printf("noise after a %.0f dB header: %u/500 false EDR\n", snr_db[k], false_edr);
         /* At 4 dB the noise is ~0.3x the access code's power, near a weak
@@ -249,6 +307,9 @@ static void test_noise(void)
         const unsigned int allowed = snr_db[k] < 5.0f ? 5u : 0u;
         CHECK(false_edr <= allowed, "noise after %.0f dB header: %u/500 false EDR",
               snr_db[k], false_edr);
+        /* Noise is no structured payload: PRESENT only with a false EDR. */
+        CHECK(false_present <= allowed, "noise after %.0f dB header: %u/500 PRESENT",
+              snr_db[k], false_present);
     }
 
     unsigned int false_edr = 0u;
@@ -279,6 +340,7 @@ int main(void)
     g_verbose = v && *v == '1';
     test_guards();
     test_header_only();
+    test_presence();
     test_noise();
     test_short_payloads();
     test_clean_and_noisy();

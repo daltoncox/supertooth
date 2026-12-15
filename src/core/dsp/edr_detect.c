@@ -12,6 +12,7 @@
 
 #include "edr_detect.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <string.h>
@@ -116,11 +117,25 @@ static inline float complex at_half(const float complex *x, unsigned int h)
     return (h & 1u) ? 0.5f * (x[h / 2u] + x[h / 2u + 1u]) : x[h / 2u];
 }
 
+/* Payload presence. ABSENT: the signal is already quiet within
+ * ABSENT_QUIET_MAX symbols of the first one scanned. Nothing with a payload
+ * ends that early (the shortest, an empty 3-DH1, keeps DPSK up to ~26
+ * symbols past the header; the shortest GFSK payload, an empty DM1, 36), so
+ * only NULL/POLL do. PRESENT: a DPSK verdict (the constellation itself was
+ * checked, at any power), or a GFSK one at LOW_POWER or more (a GFSK
+ * payload arrives at the access code's power; the noise after a weak
+ * NULL/POLL, below it, now and then passes for GFSK), over at least
+ * EDR_DETECT_MIN_SYMBOLS. */
+#define ABSENT_QUIET_MAX 2u
+
 /* One past the last analysable symbol: the window end, or the start of the
- * first END_SYMBOLS-long quiet run, less the trailer/ramp tail. */
+ * first END_SYMBOLS-long quiet run, less the trailer/ramp tail. The quiet
+ * run's first symbol goes to @p quiet_start (UINT_MAX: none, the window or
+ * the capture ran out first). */
 static unsigned int find_end_symbol(const float complex *x, unsigned int n,
-                                    float ref_power)
+                                    float ref_power, unsigned int *quiet_start)
 {
+    *quiet_start = UINT_MAX;
     const float end = END_FRACTION * ref_power;
     unsigned int last = EDR_DETECT_SKIP_SYMBOLS + EDR_DETECT_MAX_SYMBOLS;
     if (n / 2u < last + 1u)
@@ -134,6 +149,7 @@ static unsigned int find_end_symbol(const float complex *x, unsigned int n,
             if (++quiet >= END_SYMBOLS)
             {
                 unsigned int k_end = k + 1u - END_SYMBOLS;
+                *quiet_start = k_end;
                 return k_end > TAIL_SYMBOLS ? k_end - TAIL_SYMBOLS : 0u;
             }
         }
@@ -228,8 +244,8 @@ static void moments(const phase_acc_t *a, float m[3], float *cv)
     *cv = mean > 0.0f ? sqrtf(var > 0.0f ? var : 0.0f) / mean : 0.0f;
 }
 
-edr_detect_result_t edr_detect_classify(const float complex *x, unsigned int n,
-                                        float ref_power)
+static edr_detect_result_t classify(const float complex *x, unsigned int n,
+                                    float ref_power)
 {
     edr_detect_result_t r;
     memset(&r, 0, sizeof(r));
@@ -237,7 +253,8 @@ edr_detect_result_t edr_detect_classify(const float complex *x, unsigned int n,
     if (!x || !(ref_power > 0.0f))
         return r;
 
-    const unsigned int k_end = find_end_symbol(x, n, ref_power);
+    unsigned int quiet_start;
+    const unsigned int k_end = find_end_symbol(x, n, ref_power, &quiet_start);
 
     /* Pick the sampling phase nearest the symbol centres. There the DPSK
      * envelope is flattest (between symbols it swings through the RRC
@@ -272,6 +289,8 @@ edr_detect_result_t edr_detect_classify(const float complex *x, unsigned int n,
      * (NULL/POLL) is GFSK, as is one whose "payload" is far weaker than
      * the access code (noise). A payload too short to analyse (an empty
      * 3-DH1 leaves ~7 symbols) is UNKNOWN. */
+    if (quiet_start <= EDR_DETECT_SKIP_SYMBOLS + ABSENT_QUIET_MAX)
+        r.presence = EDR_PAYLOAD_ABSENT;
     if (k_end <= EDR_DETECT_SKIP_SYMBOLS || r.power_ratio < PAYLOAD_POWER_MIN)
     {
         r.phy = RECEIVER_PHY_BR;
@@ -317,5 +336,18 @@ edr_detect_result_t edr_detect_classify(const float complex *x, unsigned int n,
         r.phy = RECEIVER_PHY_EDR_3M;
     else
         r.phy = RECEIVER_PHY_EDR;
+    return r;
+}
+
+edr_detect_result_t edr_detect_classify(const float complex *x, unsigned int n,
+                                        float ref_power)
+{
+    edr_detect_result_t r = classify(x, n, ref_power);
+    const bool dpsk = r.phy == RECEIVER_PHY_EDR || r.phy == RECEIVER_PHY_EDR_2M ||
+                      r.phy == RECEIVER_PHY_EDR_3M;
+    const bool gfsk = r.phy == RECEIVER_PHY_BR && r.power_ratio >= LOW_POWER;
+    if (r.presence != EDR_PAYLOAD_ABSENT && (dpsk || gfsk) &&
+        r.nsym >= EDR_DETECT_MIN_SYMBOLS && r.power_ratio >= PAYLOAD_POWER_MIN)
+        r.presence = EDR_PAYLOAD_PRESENT;
     return r;
 }

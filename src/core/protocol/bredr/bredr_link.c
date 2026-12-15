@@ -168,6 +168,16 @@ static unsigned int member_at(const bredr_frame_t *frame, uint8_t clk6)
     return 1u << (hdr.lt_addr & 0x07u);
 }
 
+/* The header's TYPE under @p clk6 agrees with the frame's signal evidence
+ * (EDR verdict / payload presence; see bredr_type_fits_signal()). */
+static bool type_fits_signal_at(const bredr_frame_t *frame, uint8_t clk6)
+{
+    bredr_decoded_header_t hdr;
+    if (bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr) < 0)
+        return true;
+    return bredr_type_fits_signal(hdr.type, frame->phy, frame->payload_presence);
+}
+
 /* Count a header packet by PHY. With the clock locked (@p locked) the
  * header TYPE refines the signal's verdict: it fixes the EDR rate, overrides
  * EDR for always-GFSK types, and, on a link already seen using EDR, resolves
@@ -248,16 +258,28 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
     }
     else
     {
-        /* Aliased slot: the packet is equally valid one slot over. Keep the
-         * reading that names a role already heard on an unambiguous slot;
-         * if both or neither do, do not attribute it. */
+        /* Aliased slot: the packet is equally valid one slot over. The two
+         * readings decode to different TYPEs: when the signal (EDR verdict,
+         * payload presence) agrees with exactly one, that one is right.
+         * Otherwise keep the reading that names a role already heard on an
+         * unambiguous slot; if both or neither do, do not attribute it. */
         unsigned int other = member_at(frame, (uint8_t)alias);
-        bool here = (link->members_seen & member) != 0u;
-        bool there = (link->members_seen & other) != 0u;
-        if (here == there)
-            return 1;
-        if (there)
-            member = other;
+        bool fit_here = type_fits_signal_at(frame, clk6);
+        bool fit_there = type_fits_signal_at(frame, (uint8_t)alias);
+        if (fit_here != fit_there)
+        {
+            if (fit_there)
+                member = other;
+        }
+        else
+        {
+            bool here = (link->members_seen & member) != 0u;
+            bool there = (link->members_seen & other) != 0u;
+            if (here == there)
+                return 1;
+            if (there)
+                member = other;
+        }
     }
 
     if (member == BREDR_LINK_MEMBER_CENTRAL)

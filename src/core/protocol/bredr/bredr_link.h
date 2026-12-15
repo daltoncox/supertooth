@@ -113,6 +113,10 @@ typedef struct
 
     /** Per CLK1-6 candidate: its tentative UAP, or -1 once pruned. */
     int recovery_candidates[BREDR_CLK6_CANDIDATES];
+    /** Per CLK1-6 candidate: packets whose signal (EDR verdict / payload
+     *  presence) contradicted the TYPE it decodes; pruned at
+     *  BREDR_SIGNAL_STRIKES (bredr_clock_recovery.c). */
+    uint8_t recovery_strikes[BREDR_CLK6_CANDIDATES];
     /** Link slot of the first acquisition packet (anchors the candidates). */
     uint32_t recovery_first_pkt_time;
     int recovery_got_first_packet;

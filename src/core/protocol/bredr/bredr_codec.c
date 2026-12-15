@@ -82,6 +82,21 @@ const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy)
     return bredr_packet_type_name(type);
 }
 
+bool bredr_type_fits_signal(uint8_t type, receiver_phy_t phy, uint8_t presence)
+{
+    const uint8_t t = type & 0x0Fu;
+    const bool control = t == BREDR_PT_NULL || t == BREDR_PT_POLL;
+    if (presence == EDR_PAYLOAD_ABSENT && !control)
+        return false;
+    if (presence == EDR_PAYLOAD_PRESENT && control)
+        return false;
+    if (phy == RECEIVER_PHY_EDR_2M || phy == RECEIVER_PHY_EDR_3M)
+        return s_edr_type[t].name && s_edr_type[t].phy == phy;
+    if (phy == RECEIVER_PHY_EDR)
+        return s_edr_type[t].name != NULL;
+    return true;
+}
+
 receiver_phy_t bredr_phy_for_type(receiver_phy_t signal_phy, uint8_t type)
 {
     if (!bredr_phy_is_edr(signal_phy))

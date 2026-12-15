@@ -45,6 +45,7 @@ int bredr_channel_processor_init(bredr_channel_processor_t *proc,
     proc->edr_capturing        = false;
     proc->edr_ref_power        = 0.0f;
     proc->pending_phy          = RECEIVER_PHY_BR;
+    proc->pending_presence     = EDR_PAYLOAD_UNKNOWN;
     return 0;
 }
 
@@ -72,6 +73,7 @@ static void bredr_channel_latch_access_code(bredr_channel_processor_t *proc,
     proc->edr_ref_power = rssi_mean_linear_power(samples, start, end);
     proc->pending_rssi_dbr = rssi_from_linear_power(proc->edr_ref_power);
     proc->pending_phy = RECEIVER_PHY_BR;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
     proc->edr_capturing = false;
 
     /* The sync word starts BREDR_SYNC_WORD_SAMPLES before ac_end; when that
@@ -108,11 +110,12 @@ static void bredr_channel_classify_edr(bredr_channel_processor_t *proc)
     edr_detect_result_t r = edr_detect_classify(proc->edr_buf, proc->edr_fill,
                                                 proc->edr_ref_power);
     proc->pending_phy = r.phy;
+    proc->pending_presence = (uint8_t)r.presence;
     if (proc->rx.debug)
         fprintf(stderr, "[edr ch=%u] %s m1=%.2f wide=%.2f m4=%.2f m8=%.2f "
-                "cv=%.2f pwr=%.2f n=%u\n", proc->rf_channel_index,
+                "cv=%.2f pwr=%.2f n=%u presence=%d\n", proc->rf_channel_index,
                 receiver_phy_name(r.phy), r.m1, r.wide, r.m4, r.m8, r.env_cv,
-                r.power_ratio, r.nsym);
+                r.power_ratio, r.nsym, (int)r.presence);
 }
 
 /* Copy samples [from, count) of the current block into the EDR capture,
@@ -145,6 +148,7 @@ static void bredr_channel_start_capture(bredr_channel_processor_t *proc,
     proc->edr_fill = 0u;
     proc->edr_capturing = true;
     proc->pending_phy = RECEIVER_PHY_UNKNOWN;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
     if (origin < 0)
     {
         unsigned int lead = (unsigned int)(-origin);
@@ -174,8 +178,10 @@ static void bredr_channel_emit(bredr_channel_processor_t *proc,
         if (proc->edr_capturing)
             bredr_channel_classify_edr(proc);
         event.frame.phy = proc->pending_phy;
+        event.frame.payload_presence = proc->pending_presence;
     }
     proc->pending_phy = RECEIVER_PHY_BR;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
 
     float rssi_dbr = proc->pending_rssi_dbr;
     proc->pending_rssi_dbr = RSSI_INVALID;
@@ -258,6 +264,7 @@ void bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
                 proc->pending_header_valid = false;
                 proc->edr_capturing = false;
                 proc->pending_phy = RECEIVER_PHY_BR;
+                proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
             }
             else if (bredr_bitstream_decoder_header_complete(&proc->decoder))
             {

@@ -144,6 +144,21 @@ const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy);
  */
 receiver_phy_t bredr_phy_for_type(receiver_phy_t signal_phy, uint8_t type);
 
+/**
+ * @brief Whether header TYPE @p type is possible for a packet whose payload
+ *        the signal read as @p phy / @p presence (edr_payload_presence_t).
+ *
+ * The signal is independent of the header, so this is evidence against a
+ * UAP/CLK1-6 candidate that dewhitens the header to @p type:
+ *  - payload ABSENT  => NULL or POLL; PRESENT => neither;
+ *  - an EDR verdict  => an EDR-capable code (never NULL/POLL/FHS/DM1/HV1/
+ *                       AUX1), of the verdict's rate when it names one.
+ * BR and UNKNOWN verdicts constrain nothing (on a ptt=0 link every code is
+ * a basic-rate packet). Single verdicts can be wrong (collisions): callers
+ * must not act on one contradiction alone.
+ */
+bool bredr_type_fits_signal(uint8_t type, receiver_phy_t phy, uint8_t presence);
+
 /** EDR of any (or unknown) rate. */
 static inline bool bredr_phy_is_edr(receiver_phy_t phy)
 {

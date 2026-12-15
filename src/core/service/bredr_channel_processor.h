@@ -74,6 +74,7 @@ typedef struct {
     bool           edr_capturing; /**< more samples wanted */
     float          edr_ref_power;
     receiver_phy_t pending_phy;
+    uint8_t        pending_presence; /**< edr_payload_presence_t */
 } bredr_channel_processor_t;
 
 /** proc->rx.reader must be configured by the channelizer service first.

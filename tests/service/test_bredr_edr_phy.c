@@ -4,7 +4,8 @@
  * header in GFSK, then a BR (GFSK) or EDR 2M / 3M (guard + DPSK sync +
  * payload) body -- runs them through the channelizer bank and
  * bredr_channel_processor in ragged blocks, and checks:
- *  - the emitted frame's phy matches the transmitted PHY;
+ *  - the emitted frame's phy matches the transmitted PHY, and it is
+ *    tagged as carrying a payload;
  *  - the EDR capture starts at the header end (calibrates
  *    BREDR_HEADER_END_OFFSET): the captured samples match the stream from
  *    the true header end;
@@ -51,13 +52,14 @@ static void build_ac_header(uint8_t *bits, uint32_t seed)
 typedef struct
 {
     receiver_phy_t phy;   /* emitted frame's phy (UNKNOWN if none) */
+    uint8_t presence;     /* emitted frame's payload_presence */
     int frames;
     int align;            /* capture offset vs true header end; 99 = none */
 } run_result_t;
 
 static run_result_t run_packet(const edr_sig_params_t *p, unsigned int block)
 {
-    run_result_t res = {RECEIVER_PHY_UNKNOWN, 0, 99};
+    run_result_t res = {.phy = RECEIVER_PHY_UNKNOWN, .frames = 0, .align = 99};
     uint8_t bits[AC_HDR_BITS];
     build_ac_header(bits, p->seed);
 
@@ -121,6 +123,7 @@ static run_result_t run_packet(const edr_sig_params_t *p, unsigned int block)
             continue;
         res.frames++;
         res.phy = ev.frame.phy;
+        res.presence = ev.frame.payload_presence;
     }
     bredr_channel_processor_destroy(proc);
     free(proc);
@@ -154,6 +157,8 @@ static void test_phy_tagging(void)
                       "block=%u %s", receiver_phy_name(phys[i]), guards[g],
                       blocks[b], receiver_phy_name(r.phy), blocks[0],
                       receiver_phy_name(first[i][g]));
+                CHECK(r.presence == EDR_PAYLOAD_PRESENT, "%s block=%u: presence %u",
+                      receiver_phy_name(phys[i]), blocks[b], r.presence);
                 CHECK(r.frames == 1, "%s block=%u: %d frames",
                       receiver_phy_name(phys[i]), blocks[b], r.frames);
                 /* 8DPSK may come out as EDR of unknown rate. */
