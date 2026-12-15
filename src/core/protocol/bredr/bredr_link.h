@@ -158,7 +158,7 @@ typedef struct
 
     /* -- RSSI -------------------------------------------------------------- */
 
-    /** All packets, used before the clock is tracked. */
+    /** All packets of the piconet, tracked clock or not. */
     rssi_tracker_t combined_rssi_track;
     /** Central transmissions (CLK1 == 0). */
     rssi_tracker_t central_rssi_track;
@@ -190,6 +190,13 @@ typedef struct
     uint32_t type_counts[BREDR_LT_ADDR_COUNT][2][BREDR_PKT_KEYS];
     /** eSCO evidence per LT_ADDR. */
     bredr_esco_track_t esco[BREDR_LT_ADDR_COUNT];
+    /** Packets counted in type_counts so far (never reset). */
+    unsigned long typed_total;
+    /** Header packets whose TYPE is unknown: received before the clock was
+     * tracked (the header cannot be dewhitened yet), failing the tracked
+     * clock, or on an ambiguous aliased slot; plus packets typed under a UAP
+     * that was later replaced. */
+    unsigned long unidentified_pkts;
     /** UAP the type counters belong to (cleared when it changes). */
     uint8_t types_uap;
     int types_uap_valid;

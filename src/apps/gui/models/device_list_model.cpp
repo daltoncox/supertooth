@@ -577,7 +577,8 @@ QVariantList DeviceListModel::packetTypesFor(int index, int direction) const
         const QVariantMap t = v.toMap();
         const qulonglong from = t.value(QStringLiteral("fromCentral")).toULongLong();
         const qulonglong to = t.value(QStringLiteral("toCentral")).toULongLong();
-        const qulonglong n = direction == 1 ? from : direction == 2 ? to : from + to;
+        const qulonglong und = t.value(QStringLiteral("undirected")).toULongLong();
+        const qulonglong n = direction == 1 ? from : direction == 2 ? to : from + to + und;
         if (n == 0)
             continue;
         slices.append({t.value(QStringLiteral("name")).toString(), n});

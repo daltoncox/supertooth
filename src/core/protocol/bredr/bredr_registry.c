@@ -698,6 +698,7 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
                    "snapshot type counters mirror the link's");
     memset(s->type_counts, 0, sizeof(s->type_counts));
     s->esco_lt_mask = 0u;
+    s->unidentified_pkts = p->unidentified_pkts;
     for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
     {
         for (unsigned int dir = 0; dir < 2u; dir++)

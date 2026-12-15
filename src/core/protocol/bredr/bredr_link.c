@@ -280,11 +280,17 @@ static void count_type(bredr_link_t *link, const bredr_frame_t *frame,
 {
     if (!link->types_uap_valid || link->types_uap != link->uap)
     {
+        /* Typed under another UAP: their TYPEs are unknown after all. */
+        for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+            for (unsigned int dir = 0; dir < 2u; dir++)
+                for (unsigned int k = 0; k < BREDR_PKT_KEYS; k++)
+                    link->unidentified_pkts += link->type_counts[lt][dir][k];
         types_reset(link);
         link->types_uap = link->uap;
         link->types_uap_valid = 1;
     }
 
+    link->typed_total++;
     const uint8_t t = hdr->type & 0x0Fu;
     const unsigned int lt = hdr->lt_addr & 0x07u;
     const unsigned int dir = (clk6 & 1u) ? BREDR_DIR_TO_CENTRAL : BREDR_DIR_FROM_CENTRAL;
@@ -362,10 +368,21 @@ bredr_esco_state_t bredr_link_esco_state(const bredr_link_t *link,
     return esco >= ESCO_MIN_PKTS ? BREDR_ESCO_YES : BREDR_ESCO_SCO_OR_ESCO;
 }
 
+static int add_packet(bredr_link_t *link, const bredr_event_t *event);
+
 int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
 {
     if (!link || !event)
         return 0;
+    unsigned long typed = link->typed_total;
+    int newest = add_packet(link, event);
+    if (event->frame.has_header && link->typed_total == typed)
+        link->unidentified_pkts++;
+    return newest;
+}
+
+static int add_packet(bredr_link_t *link, const bredr_event_t *event)
+{
 
     const bredr_frame_t *frame = &event->frame;
     const rx_metadata_t *meta = &event->meta;
@@ -385,7 +402,9 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
 
     int tracked = link->uap_valid && link->clk_known && link->tracking_state > 0;
     int have_rssi = !isnan(meta->rssi_dbr);
-    if (!tracked && have_rssi)
+    /* The piconet's RSSI: every member, before and after the clock is
+     * tracked (per-role trackers below only take attributed packets). */
+    if (have_rssi)
         rssi_tracker_add_frame(&link->combined_rssi_track, meta);
 
     int lock_ok = frame->has_header ? bredr_recovery_process(link, event) : 0;

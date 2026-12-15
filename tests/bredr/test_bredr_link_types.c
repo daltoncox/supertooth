@@ -174,6 +174,62 @@ static void test_reset_on_uap_change(void)
     free(link);
 }
 
+/* Packets the link cannot dewhiten are Unidentified; the piconet RSSI keeps
+ * taking every packet once the clock is tracked. */
+static void test_unidentified_and_rssi(void)
+{
+    memset(s_expect, 0, sizeof(s_expect));
+    bredr_link_t *link = malloc(sizeof(*link));
+    TEST_ASSERT(link != NULL);
+    if (!link)
+        return;
+    bredr_link_init(link, T_LAP); /* no clock: headers stay whitened */
+    for (uint32_t k = 0; k < 5u; k++)
+    {
+        bredr_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.meta.radio_sample_rate_hz = 1600u;
+        ev.meta.radio_start_sample_index = T_BASE + 2u + 2u * k;
+        ev.meta.rssi_dbr = -40.0f;
+        ev.frame.has_header = 1u;
+        ev.frame.header_raw = test_encode_header(1u, BREDR_PT_DM1, 1u, 1u, 0u, T_UAP,
+                                                 (uint8_t)(2u + 2u * k));
+        bredr_link_add_packet(link, &ev);
+    }
+    unsigned long typed = 0u;
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+        for (unsigned int k = 0; k < BREDR_PKT_KEYS; k++)
+            typed += link->type_counts[lt][0][k] + link->type_counts[lt][1][k];
+    CHECK(link->unidentified_pkts + typed == 5u && link->unidentified_pkts >= 1u,
+          "untracked: %lu unidentified, %lu typed", link->unidentified_pkts, typed);
+
+    /* Tracked: typed, not unidentified, and the piconet RSSI still moves. */
+    bredr_link_set_uap(link, T_UAP, 0u, T_BASE);
+    unsigned long unid = link->unidentified_pkts;
+    size_t rssi_before = link->combined_rssi_track.count;
+    feed(link, T_BASE + 100u, 1u, BREDR_PT_DM1, 0u, RECEIVER_PHY_BR);
+    feed(link, T_BASE + 101u, 1u, BREDR_PT_DM1, 0u, RECEIVER_PHY_BR);
+    TEST_ASSERT(link->unidentified_pkts == unid);
+    TEST_ASSERT(link->type_counts[1][0][BREDR_PT_DM1] >= 1u);
+    CHECK(link->combined_rssi_track.count == rssi_before + 2u,
+          "piconet RSSI after lock: %zu -> %zu", rssi_before,
+          link->combined_rssi_track.count);
+
+    /* A replaced UAP turns its typed packets into Unidentified ones. */
+    unsigned long before = link->unidentified_pkts + link->typed_total;
+    link->uap = (uint8_t)(T_UAP ^ 0x11u);
+    bredr_link_set_uap(link, link->uap, 0u, T_BASE);
+    feed(link, T_BASE + 102u, 1u, BREDR_PT_DM1, 0u, RECEIVER_PHY_BR); /* fails: other UAP */
+    unsigned long typed_now = 0u;
+    for (unsigned int lt = 0; lt < BREDR_LT_ADDR_COUNT; lt++)
+        for (unsigned int k = 0; k < BREDR_PKT_KEYS; k++)
+            typed_now += link->type_counts[lt][0][k] + link->type_counts[lt][1][k];
+    CHECK(link->unidentified_pkts + typed_now >= before,
+          "no packet lost from the pie: %lu + %lu < %lu", link->unidentified_pkts,
+          typed_now, before);
+    free(link);
+}
+
 int main(void)
 {
     test_key_names();
@@ -182,5 +238,6 @@ int main(void)
         run_acl_plus_esco(50u, seed);
     test_hv3_ev3();
     test_reset_on_uap_change();
+    test_unidentified_and_rssi();
     return test_finish("test_bredr_link_types");
 }

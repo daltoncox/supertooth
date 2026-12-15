@@ -99,7 +99,8 @@ public:
     Q_INVOKABLE QVariantList rssiRawSeriesFor(int index) const;
     Q_INVOKABLE qint64 firstFrameMsFor(int index) const;
     /// BR/EDR packet types of row @p index as [{name, count}], every type
-    /// seen, largest first. @p direction: 0 both,
+    /// seen (piconet rows include "Unidentified": packets whose header was
+    /// not dewhitened yet), largest first. @p direction: 0 both,
     /// 1 sent by the central, 2 sent by peripherals.
     Q_INVOKABLE QVariantList packetTypesFor(int index, int direction) const;
     /// Row @p index is a BR/EDR LT_ADDR row (a To/From split applies).

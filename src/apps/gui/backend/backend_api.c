@@ -1444,6 +1444,12 @@ size_t backend_session_poll_entities(backend_session_t *session,
         /* Basic-rate 0x7 reads EV3 once an LT_ADDR is known to be eSCO (SCO
          * HV3 and eSCO EV3 in one piconet at once is not expected). */
         backend_fill_pkt_types(e, bp[i].type_counts, bp[i].esco_lt_mask != 0u);
+        if (bp[i].unidentified_pkts > 0u && e->pkt_type_count < BACKEND_PKT_TYPE_MAX)
+        {
+            backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
+            snprintf(t->name, sizeof(t->name), "%s", BACKEND_PKT_TYPE_UNIDENTIFIED);
+            t->undirected = bp[i].unidentified_pkts;
+        }
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {

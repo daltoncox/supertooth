@@ -128,7 +128,12 @@ typedef struct
     char     name[12];       /**< "DM1", "2-DH5", "EV3" ... */
     uint32_t from_central;   /**< sent by the central */
     uint32_t to_central;     /**< sent by a peripheral */
+    unsigned long undirected; /**< direction unknown ("Unidentified": the
+                                   header could not be dewhitened) */
 } backend_pkt_type_t;
+
+/** backend_pkt_type_t.name of packets whose TYPE is not known yet. */
+#define BACKEND_PKT_TYPE_UNIDENTIFIED "Unidentified"
 
 /** backend_entity_t.esco_state values (LT_ADDR rows). */
 #define BACKEND_ESCO_NONE        0
@@ -208,7 +213,9 @@ typedef struct
                                          inquiry (DISCOVERABLE rows are kind 4) */
     /* BR/EDR packet types (header TYPE on a tracked clock): connection
      * rows the whole piconet, Central rows what it sent, LT_ADDR rows the
-     * traffic with that LT_ADDR. Only types seen are listed. */
+     * traffic with that LT_ADDR. Only types seen are listed. Connection rows
+     * add BACKEND_PKT_TYPE_UNIDENTIFIED for packets heard before (or
+     * outside) clock tracking, whose header could not be dewhitened. */
     unsigned int       pkt_type_count;
     backend_pkt_type_t pkt_types[BACKEND_PKT_TYPE_MAX];
     /* BR/EDR LT_ADDR rows: eSCO logical transport (BACKEND_ESCO_*) and its

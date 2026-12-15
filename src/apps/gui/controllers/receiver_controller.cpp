@@ -443,6 +443,7 @@ void ReceiverController::pollDevices()
                 pt.insert(QStringLiteral("name"), QString::fromUtf8(e->pkt_types[t].name));
                 pt.insert(QStringLiteral("fromCentral"), (qulonglong)e->pkt_types[t].from_central);
                 pt.insert(QStringLiteral("toCentral"), (qulonglong)e->pkt_types[t].to_central);
+                pt.insert(QStringLiteral("undirected"), (qulonglong)e->pkt_types[t].undirected);
                 types.append(pt);
             }
             m.insert(QStringLiteral("pktTypes"), types);

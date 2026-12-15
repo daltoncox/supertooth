@@ -205,8 +205,9 @@ typedef struct {
     float    peripheral_rssi[8];    /**< RSSI per peripheral LT_ADDR (0..7) */
     int      peripheral_rssi_seen[8];
 
-    int      combined_rssi_seen;    /**< nonzero once any member RSSI seen */
-    float    combined_rssi;         /**< combined (central+peripheral) RSSI */
+    int      combined_rssi_seen;    /**< nonzero once any packet RSSI seen */
+    float    combined_rssi;         /**< 1 s average over every packet of the
+                                         piconet (all members, any clock state) */
 
     uint64_t central_device_id;     /**< linkage to member device */
     uint64_t peripheral_device_id[8]; /**< linkage to member devices */
@@ -229,6 +230,9 @@ typedef struct {
     /** Header packets by TYPE key over every LT_ADDR, [direction] as in
      *  bredr_device_snapshot_t.type_counts. */
     uint32_t type_counts[2][32];
+    /** Header packets whose TYPE is not known (bredr_link_t.unidentified_pkts):
+     *  mostly those heard before the header could be dewhitened. */
+    unsigned long unidentified_pkts;
     /** Bit LT_ADDR set: that LT_ADDR carries eSCO (BREDR_ESCO_YES). */
     uint8_t  esco_lt_mask;
 } bredr_connection_snapshot_t;

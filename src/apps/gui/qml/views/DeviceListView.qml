@@ -39,6 +39,11 @@ Item {
         "#646695", "#F44747", "#4FC1FF", "#FFB86C", "#BD93F9", "#50FA7B",
         "#FF79C6", "#8BE9FD", "#E9D66B", "#A0A0A0"]
 
+    // "Unidentified" (header not dewhitened yet) is always a neutral grey.
+    function sliceColor(name, i) {
+        return name === "Unidentified" ? "#5a5a5a" : root.pieColors[i % root.pieColors.length]
+    }
+
     function loadPie(idx) {
         var lt = deviceModel && idx >= 0 && deviceModel.isLtAddrRow(idx)
         pktDirectionRow.visible = lt
@@ -67,7 +72,7 @@ Item {
             var names = []
             for (i = 0; i < items.length; i++) {
                 var sl = pieSeries.append(items[i].name, items[i].count)
-                sl.color = root.pieColors[i % root.pieColors.length]
+                sl.color = root.sliceColor(items[i].name, i)
                 sl.borderColor = "#1e1e1e"
                 // No on-slice labels: Qt Graphs places outside labels by
                 // angle only, so neighbouring small slices overlap. The
@@ -78,7 +83,7 @@ Item {
             root.pieNames = names
             pieLegend.clear()
             for (i = 0; i < items.length; i++)
-                pieLegend.append({ name: items[i].name, swatch: root.pieColors[i % root.pieColors.length],
+                pieLegend.append({ name: items[i].name, swatch: root.sliceColor(items[i].name, i),
                                    count: 0, pct: "" })
         }
         for (i = 0; i < items.length; i++) {
