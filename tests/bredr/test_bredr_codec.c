@@ -2,7 +2,8 @@
  * @file test_bredr_codec.c
  * @brief BR/EDR codec: packet-type table, header decode/HEC, whitening,
  *        FEC block counting, address formatting, and full-frame decode of
- *        synthetic DH1/DM1/DM3/AUX1 packets. Also covers the shared bt_bits helpers.
+ *        synthetic DH1/DM1/DM3/AUX1 packets, EDR type names and PHY
+ *        reconciliation. Also covers the shared bt_bits helpers.
  */
 
 #include <stdint.h>
@@ -244,6 +245,75 @@ static void test_decode_frame(void)
     TEST_ASSERT(bredr_decode_frame(NULL, UAP, CLK6, &pkt) == -1);
 }
 
+/* EDR: names and rates per TYPE (Core Vol 2 Part B 6.5), the reconciliation
+ * of the signal's verdict with the decoded TYPE, and the decode path. */
+static void test_edr_types(void)
+{
+    static const struct { uint8_t type; const char *name; receiver_phy_t phy; } edr[] = {
+        {0x4, "2-DH1", RECEIVER_PHY_EDR_2M}, {0x6, "2-EV3", RECEIVER_PHY_EDR_2M},
+        {0x7, "3-EV3", RECEIVER_PHY_EDR_3M}, {0x8, "3-DH1", RECEIVER_PHY_EDR_3M},
+        {0xA, "2-DH3", RECEIVER_PHY_EDR_2M}, {0xB, "3-DH3", RECEIVER_PHY_EDR_3M},
+        {0xC, "2-EV5", RECEIVER_PHY_EDR_2M}, {0xD, "3-EV5", RECEIVER_PHY_EDR_3M},
+        {0xE, "2-DH5", RECEIVER_PHY_EDR_2M}, {0xF, "3-DH5", RECEIVER_PHY_EDR_3M},
+    };
+    for (unsigned int i = 0; i < sizeof(edr) / sizeof(edr[0]); i++)
+    {
+        CHECK(bredr_edr_type_phy(edr[i].type) == edr[i].phy, "type %u rate", edr[i].type);
+        /* Either EDR verdict names the packet by TYPE. */
+        CHECK(strcmp(bredr_packet_type_name_phy(edr[i].type, RECEIVER_PHY_EDR_2M),
+                     edr[i].name) == 0, "type %u name", edr[i].type);
+        CHECK(bredr_phy_for_type(RECEIVER_PHY_EDR_3M, edr[i].type) == edr[i].phy,
+              "type %u reconcile", edr[i].type);
+    }
+    /* Always GFSK: an EDR verdict is overridden, the BR name kept. */
+    static const uint8_t gfsk[] = {0x0, 0x1, 0x2, 0x3, 0x5, 0x9};
+    for (unsigned int i = 0; i < sizeof(gfsk); i++)
+    {
+        CHECK(bredr_edr_type_phy(gfsk[i]) == RECEIVER_PHY_BR, "type %u", gfsk[i]);
+        CHECK(bredr_phy_for_type(RECEIVER_PHY_EDR_2M, gfsk[i]) == RECEIVER_PHY_BR,
+              "type %u override", gfsk[i]);
+        CHECK(strcmp(bredr_packet_type_name_phy(gfsk[i], RECEIVER_PHY_EDR_3M),
+                     bredr_packet_type_name(gfsk[i])) == 0, "type %u name", gfsk[i]);
+    }
+    /* EDR of unknown rate takes it from TYPE. */
+    TEST_ASSERT(bredr_phy_for_type(RECEIVER_PHY_EDR, 0xB) == RECEIVER_PHY_EDR_3M);
+    TEST_ASSERT(bredr_phy_for_type(RECEIVER_PHY_EDR, 0xE) == RECEIVER_PHY_EDR_2M);
+    TEST_ASSERT(bredr_phy_for_type(RECEIVER_PHY_EDR, 0x1) == RECEIVER_PHY_BR);
+    TEST_ASSERT(strcmp(bredr_packet_type_name_phy(0xB, RECEIVER_PHY_EDR), "3-DH3") == 0);
+    /* BR / UNKNOWN verdicts are kept and use the basic-rate names. */
+    TEST_ASSERT(bredr_phy_for_type(RECEIVER_PHY_BR, 0xF) == RECEIVER_PHY_BR);
+    TEST_ASSERT(bredr_phy_for_type(RECEIVER_PHY_UNKNOWN, 0xF) == RECEIVER_PHY_UNKNOWN);
+    TEST_ASSERT(strcmp(bredr_packet_type_name_phy(0xF, RECEIVER_PHY_BR), "DH5") == 0);
+    TEST_ASSERT(strcmp(bredr_packet_type_name_phy(0xF, RECEIVER_PHY_UNKNOWN), "DH5") == 0);
+
+    /* Decode: an EDR-tagged DH5 code is 3-DH5, its (DPSK) payload is not
+     * parsed; the same frame tagged BR still decodes its CRC. */
+    uint8_t user[40];
+    for (unsigned int i = 0; i < sizeof(user); i++)
+        user[i] = (uint8_t)(i * 7u);
+    bredr_frame_t f;
+    bredr_packet_t pkt;
+    build_acl_frame(&f, BREDR_PT_DH5, user, sizeof(user));
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.phy == RECEIVER_PHY_BR);
+    TEST_ASSERT(pkt.payload.acl.crc_ok);
+
+    f.phy = RECEIVER_PHY_EDR_2M; /* signal said DQPSK; TYPE says 3 Mb/s */
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.phy == RECEIVER_PHY_EDR_3M);
+    TEST_ASSERT(pkt.family == BREDR_PAYLOAD_FAMILY_ACL);
+    TEST_ASSERT(pkt.status == BREDR_DECODE_FAMILY_ONLY);
+    TEST_ASSERT(pkt.limit == BREDR_DECODE_LIMIT_EDR_PAYLOAD);
+    TEST_ASSERT(!pkt.payload.acl.has_crc);
+
+    /* DM1 is GFSK even on an EDR link: decoded normally. */
+    build_acl_frame(&f, BREDR_PT_DM1, user, 10u);
+    f.phy = RECEIVER_PHY_EDR_3M;
+    TEST_ASSERT(bredr_decode_frame(&f, UAP, CLK6, &pkt) == 0);
+    TEST_ASSERT(pkt.phy == RECEIVER_PHY_BR);
+    TEST_ASSERT(pkt.payload.acl.crc_ok);
+}
+
 static void test_bt_bits(void)
 {
     TEST_ASSERT(bt_reverse8(0x01u) == 0x80u);
@@ -280,6 +350,7 @@ int main(void)
     test_whitening_and_fec_counts();
     test_format();
     test_decode_frame();
+    test_edr_types();
     test_bt_bits();
     return test_finish("test_bredr_codec");
 }

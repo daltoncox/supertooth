@@ -162,6 +162,8 @@ add_library(supertooth_core STATIC
     dsp/channelizer_slice.h
     dsp/gfsk_demod.c
     dsp/gfsk_demod.h
+    dsp/edr_detect.c
+    dsp/edr_detect.h
     models/receive_event_models.h
     models/device_list.c
     models/device_list.h

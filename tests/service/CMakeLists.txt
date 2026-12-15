@@ -2,6 +2,7 @@
 
 supertooth_add_test(test_channel_layout)
 supertooth_add_test(test_collector_blocking)
+supertooth_add_test(test_collector_ordered)
 supertooth_add_test(test_exhaustive_replay)
 supertooth_add_test(test_channelizer_service)
 supertooth_add_test(test_channelizer_pipeline)
@@ -9,3 +10,4 @@ supertooth_add_test(test_e2e_ble_wideband DEFINES E2E_HAVE_PFB_WORKERS)
 supertooth_add_test(test_device_list)
 supertooth_add_test(test_packet_rate)
 supertooth_add_test(test_bredr_active_info)
+supertooth_add_test(test_bredr_edr_phy)

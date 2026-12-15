@@ -44,6 +44,10 @@ typedef struct
     float        rssi_cal_db;
 
     collector_t *out;        /**< destination of decoded events */
+    /** Ordered-collector tags (exhaustive replay): this processor's source
+     *  index and the RF base of the block being processed. */
+    uint32_t     source;
+    uint64_t     epoch;
     bool         debug;
     unsigned int debug_blocks_seen;
 } channel_rx_t;
@@ -62,6 +66,14 @@ static inline int channel_rx_init(channel_rx_t *rx, collector_t *out, bool debug
     rx->debug = debug;
     rx->debug_blocks_seen = 0u;
     return 0;
+}
+
+/** Submit a decoded event (RF sample index @p key) to the collector,
+ *  tagged for ordered mode (see collector_set_ordered()). */
+static inline int channel_rx_submit(channel_rx_t *rx, const void *event,
+                                    uint64_t key)
+{
+    return collector_submit_ordered(rx->out, event, rx->source, rx->epoch, key);
 }
 
 /** Pre-channelization sample rate of the source radio. */

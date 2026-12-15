@@ -211,7 +211,8 @@ void app_summary_view_print_bredr(unsigned long packet_no,
     bredr_packet_t pkt;
     if (bredr_decode_with_connection(frame, connection, m, &pkt) == 0)
     {
-        snprintf(type, sizeof(type), "%s", bredr_packet_type_name(pkt.header.type));
+        snprintf(type, sizeof(type), "%s",
+                 bredr_packet_type_name_phy(pkt.header.type, pkt.phy));
         bredr_format_direction(&pkt.header, connection->central_clk_1_6,
                                src, sizeof(src), dst, sizeof(dst));
     }

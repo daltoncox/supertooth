@@ -51,6 +51,7 @@ extern "C" {
 #define BACKEND_COD_TEXT_LEN    96
 #define BACKEND_CLOCK_TEXT_LEN  16
 #define BACKEND_AFH_TEXT_LEN    80 /* 79 channels + NUL */
+#define BACKEND_PHY_TEXT_LEN    96
 #define BACKEND_LMP_TEXT_LEN    64
 #define BACKEND_BDADDR_TEXT_LEN 48
 #define BACKEND_ACTIVE_TEXT_LEN 96
@@ -179,6 +180,8 @@ typedef struct
                                          '.' unused, '?' unknown */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
+    char     phy_mix[BACKEND_PHY_TEXT_LEN]; /**< header packets per PHY,
+                                         "BR 12, EDR 3M 840" ("--": none) */
     /* Active Info Collection (BR/EDR Central rows: the central's identity
      * queried over the local HCI adapter). */
     int      active_state;          /**< 0 none, 1 pending, 2 querying,

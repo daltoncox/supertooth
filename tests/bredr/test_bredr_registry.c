@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "bredr_link.h"
+#include "bredr_display.h"
 #include "bredr_registry.h"
 #include "device_models.h"
 #include "receive_event_models.h"
@@ -232,6 +233,82 @@ static void test_registry_acquire_and_idle_reset(void)
     bredr_registry_free(&r);
 }
 
+/* Per-piconet PHY counters: untracked packets count by the signal's
+ * verdict; once the clock is tracked the header TYPE refines it (the EDR
+ * rate, or BR for always-GFSK types). */
+static void test_registry_phy_counts(void)
+{
+    bredr_registry_t r;
+    bredr_registry_init(&r, NULL);
+    static const receiver_phy_t verdicts[] = {
+        RECEIVER_PHY_BR, RECEIVER_PHY_BR, RECEIVER_PHY_EDR_3M,
+        RECEIVER_PHY_EDR_3M, RECEIVER_PHY_EDR_3M, RECEIVER_PHY_UNKNOWN,
+        RECEIVER_PHY_EDR,
+    };
+    bredr_event_t ev;
+    for (unsigned int i = 0; i < sizeof(verdicts) / sizeof(verdicts[0]); i++)
+    {
+        make_event(&ev, TEST_LAP, 100u + 2u * i, 1, 0x123456789ABull + i);
+        ev.frame.phy = verdicts[i];
+        TEST_ASSERT(bredr_registry_submit(&r, &ev, NULL, NULL) == 0);
+    }
+    /* A shortened access code (no header) is not counted. */
+    make_event(&ev, TEST_LAP, 200u, 0, 0u);
+    TEST_ASSERT(bredr_registry_submit(&r, &ev, NULL, NULL) == 0);
+
+    bredr_connection_snapshot_t conns[4];
+    TEST_ASSERT(bredr_registry_get_connections(&r, conns, 4u) == 1u);
+    CHECK_U64("phy BR", conns[0].phy_packets[BREDR_LINK_PHY_BR], 2u);
+    CHECK_U64("phy 2M", conns[0].phy_packets[BREDR_LINK_PHY_EDR_2M], 0u);
+    CHECK_U64("phy 3M", conns[0].phy_packets[BREDR_LINK_PHY_EDR_3M], 3u);
+    CHECK_U64("phy EDR", conns[0].phy_packets[BREDR_LINK_PHY_EDR], 1u);
+    CHECK_U64("phy ?", conns[0].phy_packets[BREDR_LINK_PHY_UNKNOWN], 1u);
+    TEST_ASSERT(conns[0].edr_seen);
+    char mix[96];
+    bredr_format_phy_mix(&conns[0], mix, sizeof(mix));
+    CHECK(strcmp(mix, "BR 2, EDR 3M 3, EDR 1, ? 1") == 0, "mix: %s", mix);
+    bredr_registry_free(&r);
+
+    bredr_connection_snapshot_t empty;
+    memset(&empty, 0, sizeof(empty));
+    bredr_format_phy_mix(&empty, mix, sizeof(mix));
+    CHECK(strcmp(mix, "--") == 0, "empty mix: %s", mix);
+
+    /* Tracked: acquire on the golden capture (no signal verdict), then
+     * replay it tagged EDR of unknown rate. Each replayed packet becomes BR
+     * or EDR 2M/3M by its TYPE; none stays unclassified. */
+    const golden_case_t *c = find_case(0x47u, 12);
+    TEST_ASSERT(c != NULL);
+    if (!c)
+        return;
+    bredr_registry_init(&r, NULL);
+    for (int k = 0; k < c->n; k++)
+        submit_golden(&r, &c->pkts[k], c->pkts[k].clkn, NAN);
+    uint32_t span = c->pkts[c->n - 1].clkn - c->pkts[0].clkn;
+    uint32_t shift = (span / 128u + 1u) * 128u;
+    for (int k = 0; k < c->n; k++)
+    {
+        const golden_packet_t *p = &c->pkts[k];
+        make_event(&ev, TEST_LAP, p->clkn + shift, 1, p->header_raw);
+        unsigned int nb = (p->air_payload_bits + 7u) / 8u;
+        memcpy(ev.frame.air_payload, p->air_payload,
+               nb < sizeof(ev.frame.air_payload) ? nb : sizeof(ev.frame.air_payload));
+        ev.frame.air_payload_bits = p->air_payload_bits;
+        ev.frame.phy = RECEIVER_PHY_EDR; /* rate unknown: TYPE settles it */
+        TEST_ASSERT(bredr_registry_submit(&r, &ev, NULL, NULL) == 0);
+    }
+    TEST_ASSERT(bredr_registry_get_connections(&r, conns, 4u) == 1u);
+    const unsigned long *pp = conns[0].phy_packets;
+    CHECK_U64("acquire pass unclassified", pp[BREDR_LINK_PHY_UNKNOWN], (uint64_t)c->n);
+    CHECK_U64("replay classified",
+              pp[BREDR_LINK_PHY_BR] + pp[BREDR_LINK_PHY_EDR_2M] + pp[BREDR_LINK_PHY_EDR_3M],
+              (uint64_t)c->n);
+    CHECK_U64("replay rate settled", pp[BREDR_LINK_PHY_EDR], 0u);
+    printf("golden replay as EDR: BR %lu, 2M %lu, 3M %lu\n", pp[BREDR_LINK_PHY_BR],
+           pp[BREDR_LINK_PHY_EDR_2M], pp[BREDR_LINK_PHY_EDR_3M]);
+    bredr_registry_free(&r);
+}
+
 static void test_registry_inquiry_connection(void)
 {
     bredr_registry_t r;
@@ -262,6 +339,7 @@ int main(void)
     test_registry_guards_and_gate();
     test_registry_acquire_and_idle_reset();
     test_registry_inquiry_connection();
+    test_registry_phy_counts();
 
     return test_finish("test_bredr_registry");
 }

@@ -117,6 +117,40 @@ static inline const char *bredr_packet_type_name(uint8_t type)
     return bredr_type_info(type)->name;
 }
 
+/**
+ * @brief PHY a TYPE code is sent with on an EDR (LMP ptt=1) link.
+ *
+ * Core Vol 2 Part B 6.5: NULL, POLL, FHS, DM1, HV1 and AUX1 (0x0-0x3, 0x5,
+ * 0x9) are always GFSK (RECEIVER_PHY_BR); every other code names an EDR
+ * packet whose number gives the rate (0x4 2-DH1, 0x6 2-EV3, 0x7 3-EV3,
+ * 0x8 3-DH1, 0xA 2-DH3, 0xB 3-DH3, 0xC 2-EV5, 0xD 3-EV5, 0xE 2-DH5,
+ * 0xF 3-DH5). On a basic-rate (ptt=0) link the same codes are DH1, HV2...
+ */
+receiver_phy_t bredr_edr_type_phy(uint8_t type);
+
+/**
+ * @brief TYPE name under @p phy: the EDR name ("2-DH5") when @p phy is an
+ *        EDR PHY and the code has one, else the basic-rate name ("DH5").
+ */
+const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy);
+
+/**
+ * @brief Reconcile the signal's PHY verdict with a decoded header TYPE.
+ *
+ * The signal tells GFSK from DPSK robustly, its rate less so; the
+ * HEC-protected TYPE then fixes the EDR rate (an EDR verdict of any rate,
+ * including RECEIVER_PHY_EDR, becomes EDR_2M or EDR_3M). A TYPE that is
+ * always GFSK overrides an EDR verdict. BR and UNKNOWN verdicts are kept.
+ */
+receiver_phy_t bredr_phy_for_type(receiver_phy_t signal_phy, uint8_t type);
+
+/** EDR of any (or unknown) rate. */
+static inline bool bredr_phy_is_edr(receiver_phy_t phy)
+{
+    return phy == RECEIVER_PHY_EDR_2M || phy == RECEIVER_PHY_EDR_3M ||
+           phy == RECEIVER_PHY_EDR;
+}
+
 /* ---------------------------------------------------------------------------
  * Decoded packet
  * ---------------------------------------------------------------------------*/
@@ -141,6 +175,8 @@ typedef enum
     BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH,
     BREDR_DECODE_LIMIT_INVALID_ACL_HEADER,
     BREDR_DECODE_LIMIT_ESCO_CRC_UNRESOLVED,
+    /** EDR packet: the payload is DPSK, not demodulated. */
+    BREDR_DECODE_LIMIT_EDR_PAYLOAD,
 } bredr_decode_limit_t;
 
 typedef struct

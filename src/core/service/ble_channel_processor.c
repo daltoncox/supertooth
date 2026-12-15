@@ -62,7 +62,7 @@ static void ble_channel_emit(ble_channel_processor_t *proc,
         &proc->rx, channel_rx_radio_index(&proc->rx, base_radio, end_sample),
         ble_channel_number_for_rf(proc->rf_channel_index),
         rssi_window_dbr(samples, start, end));
-    collector_submit(proc->rx.out, &event);
+    channel_rx_submit(&proc->rx, &event, event.meta.radio_start_sample_index);
 }
 
 void ble_channel_processor_process_stream(ble_channel_processor_t *proc,

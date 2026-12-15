@@ -142,6 +142,7 @@ private:
         QString afhMap;                 // 79 chars: '#' used, '.' unused, '?' unknown
         int afhUsed = 0;
         int afhUnused = 0;
+        QString phyMix;                 // header packets per PHY ("--": none)
 
         int discoverable = 0;           // answered an HCI inquiry
         QString activeStatus;           // active info state ("" when off)

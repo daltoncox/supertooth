@@ -690,6 +690,10 @@ static void fill_connection_snapshot(const bredr_registry_t *r,
     s->central_clk_1_6 = bredr_link_central_clk_1_6(p, p->last_slot);
     s->tracking_state = p->tracking_state;
     s->discovered = c->discovered;
+    _Static_assert(sizeof(s->phy_packets) == sizeof(p->phy_packets),
+                   "snapshot PHY counters mirror the link's");
+    memcpy(s->phy_packets, p->phy_packets, sizeof(s->phy_packets));
+    s->edr_seen = p->edr_seen;
 
     /* Full-clock solving off: nothing is being solved (the link still
      * collects windows, but no solver takes them). */

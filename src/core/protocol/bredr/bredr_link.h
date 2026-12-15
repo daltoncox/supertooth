@@ -51,6 +51,14 @@ extern "C" {
 #define BREDR_CLKN_HZ 3200u
 
 /** A clock followed across solve windows. */
+/** bredr_link_t.phy_packets indices. */
+#define BREDR_LINK_PHY_BR      0u
+#define BREDR_LINK_PHY_EDR_2M  1u
+#define BREDR_LINK_PHY_EDR_3M  2u
+#define BREDR_LINK_PHY_EDR     3u /**< EDR, rate not settled (no TYPE yet) */
+#define BREDR_LINK_PHY_UNKNOWN 4u /**< signal ambiguous, TYPE not readable */
+#define BREDR_LINK_PHY_COUNT   5u
+
 typedef struct
 {
     uint32_t base; /**< CLK27-1 = base + p */
@@ -126,6 +134,12 @@ typedef struct
 
     unsigned long total_packets;
     unsigned long central_pkts;
+    /** Header packets by PHY (index BREDR_LINK_PHY_*): the signal's verdict,
+     * refined by the header TYPE once the clock is tracked. */
+    unsigned long phy_packets[BREDR_LINK_PHY_COUNT];
+    /** An EDR packet was seen: the ACL link runs with LMP ptt=1, so an
+     * EDR-capable TYPE whose signal was ambiguous is EDR too. */
+    int edr_seen;
     /** Roles heard on unambiguous slots (bit LT_ADDR for peripherals,
      * BREDR_LINK_MEMBER_CENTRAL for the central); resolves the aliased
      * CLK1-6 slots (see bredr_clk6_alias()). */

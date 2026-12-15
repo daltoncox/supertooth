@@ -431,6 +431,7 @@ void ReceiverController::pollDevices()
         m.insert(QStringLiteral("afhMap"), QString::fromUtf8(e->afh_map));
         m.insert(QStringLiteral("afhUsed"), (int)e->afh_used);
         m.insert(QStringLiteral("afhUnused"), (int)e->afh_unused);
+        m.insert(QStringLiteral("phyMix"), QString::fromUtf8(e->phy_mix));
         if (e->active_state != 0)
         {
             m.insert(QStringLiteral("activeStatus"), QString::fromUtf8(e->active_status));

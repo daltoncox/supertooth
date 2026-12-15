@@ -113,6 +113,7 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.afhMap = m.value(QStringLiteral("afhMap")).toString();
     r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
     r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
+    r.phyMix = m.value(QStringLiteral("phyMix")).toString();
     r.discoverable = m.value(QStringLiteral("discoverable")).toBool() ? 1 : 0;
     r.activeStatus = m.value(QStringLiteral("activeStatus")).toString();
     r.lmpVersion = m.value(QStringLiteral("lmpVersion")).toString();
@@ -509,6 +510,8 @@ QVariantList DeviceListModel::detailFor(int index) const
             r.bredrClock.isEmpty() ? QStringLiteral("--") : r.bredrClock);
         if (r.bredrUapFromHop)
             add(QStringLiteral("UAP source"), QStringLiteral("hop sequence"));
+        add(QStringLiteral("PHYs"),
+            r.phyMix.isEmpty() ? QStringLiteral("--") : r.phyMix);
         if (r.bredrClockValid)
         {
             add(QStringLiteral("AFH channels"),

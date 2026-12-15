@@ -11,6 +11,7 @@
 
 #include "bredr_bitstream_decoder.h"
 #include "channel_rx.h"
+#include "edr_detect.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -62,6 +63,17 @@ typedef struct {
      * straddling a block boundary can still be located. */
     uint64_t prev_block_end_radio;
     bool     has_prev_block;
+
+    /* EDR detection: the samples from the header end are captured (across
+     * blocks while they stay contiguous) and classified once the capture
+     * is full; the result tags the frame when it completes. The decoder
+     * always collects a maximum-length body, so the classification is long
+     * done by then. edr_ref_power is the access code's mean |x|^2. */
+    float complex  edr_buf[EDR_DETECT_CAPTURE_SAMPLES];
+    unsigned int   edr_fill;      /**< samples in edr_buf */
+    bool           edr_capturing; /**< more samples wanted */
+    float          edr_ref_power;
+    receiver_phy_t pending_phy;
 } bredr_channel_processor_t;
 
 /** proc->rx.reader must be configured by the channelizer service first.

@@ -797,7 +797,7 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     if (decoded)
     {
         snprintf(row.type, sizeof(row.type), "%s",
-                 bredr_packet_type_name(pkt.header.type));
+                 bredr_packet_type_name_phy(pkt.header.type, pkt.phy));
         bredr_format_direction(&pkt.header, connection->central_clk_1_6,
                                row.src, sizeof(row.src),
                                row.dst, sizeof(row.dst));
@@ -841,7 +841,8 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
         snprintf(row.type, sizeof(row.type), "FHS");
 
     /* Frame Info sections (same order as LE; see detail_section()). */
-    add_capture_details(&row, m, frame->phy, false);
+    /* The decoded header refines the signal's verdict (EDR rate from TYPE). */
+    add_capture_details(&row, m, decoded ? pkt.phy : frame->phy, false);
 
     detail_section(&row, "Access Code");
     add_detail(&row, "LAP", "0x%06" PRIX32 "%s", lap,
@@ -860,7 +861,7 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
         if (decoded)
         {
             add_detail(&row, "Type", "%u (%s)", pkt.header.type,
-                       bredr_packet_type_name(pkt.header.type));
+                       bredr_packet_type_name_phy(pkt.header.type, pkt.phy));
             add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
             add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
             add_detail(&row, "ARQN", "%u", pkt.header.arqn & 1u);
@@ -908,6 +909,10 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
                 add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
             else
                 add_detail(&row, "Decode", "raw packet only");
+        }
+        else if (decoded && pkt.limit == BREDR_DECODE_LIMIT_EDR_PAYLOAD)
+        {
+            add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
         }
     }
 
@@ -962,6 +967,9 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
         else
             add_detail(&row, "AFH Channels", "--");
         add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
+        char mix[BACKEND_PHY_TEXT_LEN];
+        bredr_format_phy_mix(connection, mix, sizeof(mix));
+        add_detail(&row, "Connection PHYs", "%s", mix);
     }
 
     bs->on_row(&row, bs->user);
@@ -1408,6 +1416,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
         bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
         e->afh_used = bp[i].afh_used;
         e->afh_unused = bp[i].afh_unused;
+        bredr_format_phy_mix(&bp[i], e->phy_mix, sizeof(e->phy_mix));
     }
     for (size_t i = 0; i < nl && n < cap; i++)
     {

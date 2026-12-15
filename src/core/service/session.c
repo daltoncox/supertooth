@@ -39,6 +39,14 @@ static void session_signal_readers(session_t *session)
         channelizer_service_signal(session->chan_svc);
 }
 
+/* Exhaustive replay solves hop windows inline, so results land at the same
+ * packet on every run; live sessions keep the background thread. */
+static bredr_hop_solver_t session_hop_solver_on(const session_t *session)
+{
+    return session->config.file_exhaustive ? BREDR_HOP_SOLVER_INLINE
+                                            : BREDR_HOP_SOLVER_THREAD;
+}
+
 int session_init(session_t *session, const session_config_t *cfg)
 {
     if (!session || !cfg) return -1;
@@ -57,6 +65,9 @@ int session_init(session_t *session, const session_config_t *cfg)
 
     ble_registry_init(&session->ble_registry, NULL);
     bredr_registry_init(&session->bredr_registry, NULL);
+    if (session->config.file_exhaustive)
+        bredr_registry_set_hop_solver(&session->bredr_registry,
+                                      session_hop_solver_on(session));
 
     /* Collector queues: drained by dedicated per-protocol threads spawned in
      * session_run(). Bounded at SESSION_COLLECTOR_DEPTH events;
@@ -97,7 +108,8 @@ void session_set_bredr_full_clock_solving(session_t *session, bool on)
 {
     if (!session) return;
     bredr_registry_set_hop_solver(&session->bredr_registry,
-                                  on ? BREDR_HOP_SOLVER_THREAD : BREDR_HOP_SOLVER_OFF);
+                                  on ? session_hop_solver_on(session)
+                                     : BREDR_HOP_SOLVER_OFF);
 }
 
 static uint32_t session_active_query(void *ctx, uint32_t lap, uint8_t uap,
@@ -654,6 +666,7 @@ static int session_create_channels(session_t *session)
                 sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
+            proc->rx.source = (uint32_t)session->bredr_channel_count;
             session->bredr_channel_count++;
         }
         if (session->bredr_channel_count == 0u)
@@ -692,6 +705,7 @@ static int session_create_channels(session_t *session)
                 sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
+            proc->rx.source = (uint32_t)session->ble_channel_count;
             session->ble_channel_count++;
         }
         if (session->ble_channel_count == 0u)
@@ -699,6 +713,17 @@ static int session_create_channels(session_t *session)
     }
 
     if (session->ble_channel_count == 0u && session->bredr_channel_count == 0u)
+        return -1;
+
+    /* Exhaustive replay must decode identically on every run, so the
+     * collectors hand events to the registries in block order rather than
+     * in whatever order the channel threads finish them (live mode keeps
+     * the unordered, lower-latency path). */
+    if (session->config.file_exhaustive &&
+        (collector_set_ordered(&session->bredr_collector,
+                               session->bredr_channel_count) != 0 ||
+         collector_set_ordered(&session->ble_collector,
+                               session->ble_channel_count) != 0))
         return -1;
     if (debug)
     {
@@ -757,8 +782,10 @@ static void *session_channel_group_worker(void *arg)
                 if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
+                p->rx.epoch = base;
                 bredr_channel_processor_process_stream(p, samples, count, base);
                 sample_reader_release_held(&p->rx.reader);
+                collector_source_done(p->rx.out, p->rx.source, base);
             }
             else
             {
@@ -766,8 +793,10 @@ static void *session_channel_group_worker(void *arg)
                 if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
+                p->rx.epoch = base;
                 ble_channel_processor_process_stream(p, samples, count, base);
                 sample_reader_release_held(&p->rx.reader);
+                collector_source_done(p->rx.out, p->rx.source, base);
             }
         }
     }

@@ -214,6 +214,10 @@ typedef struct {
     /** An HCI inquiry found a device with this LAP (its UAP is then seeded
      *  from the address, not recovered from traffic). */
     int      discovered;
+    /** Header packets by PHY: BR, EDR 2M, EDR 3M, EDR of unknown rate,
+     *  unclassified (BREDR_LINK_PHY_* order). */
+    unsigned long phy_packets[5];
+    int      edr_seen;              /**< any EDR packet: the link uses EDR */
 } bredr_connection_snapshot_t;
 
 /* ---------------------------------------------------------------------------

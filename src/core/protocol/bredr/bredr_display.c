@@ -21,7 +21,19 @@ int bredr_decode_with_connection(const bredr_frame_t *frame,
 {
     if (conn && conn->uap_valid && conn->clk_known && meta &&
         meta->radio_sample_rate_hz != 0u)
-        return bredr_decode_frame(frame, conn->uap, conn->central_clk_1_6, out);
+    {
+        int rc = bredr_decode_frame(frame, conn->uap, conn->central_clk_1_6, out);
+        /* The link uses EDR: an EDR-capable TYPE whose signal was ambiguous
+         * is EDR too (decode again so the payload is not read as GFSK). */
+        if (rc == 0 && out->phy == RECEIVER_PHY_UNKNOWN && conn->edr_seen &&
+            bredr_phy_is_edr(bredr_edr_type_phy(out->header.type)))
+        {
+            bredr_frame_t edr = *frame;
+            edr.phy = bredr_edr_type_phy(out->header.type);
+            rc = bredr_decode_frame(&edr, conn->uap, conn->central_clk_1_6, out);
+        }
+        return rc;
+    }
 
     memset(out, 0, sizeof(*out));
     if (frame && frame->has_header)
@@ -184,10 +196,12 @@ static void print_header(const bredr_packet_t *packet)
     const bredr_decoded_header_t *h = &packet->header;
     printf("\n[Decoded Header Info]\n");
     printf("HEC          : 0x%02X [PASS]\n", h->hec);
-    if (h->type == BREDR_PT_HV3 && packet->family == BREDR_PAYLOAD_FAMILY_ESCO)
+    if (h->type == BREDR_PT_HV3 && packet->family == BREDR_PAYLOAD_FAMILY_ESCO &&
+        !bredr_phy_is_edr(packet->phy))
         printf("TYPE         : %u [HV3/EV3]\n", h->type);
     else
-        printf("TYPE         : %u [%s]\n", h->type, bredr_packet_type_name(h->type));
+        printf("TYPE         : %u [%s]\n", h->type,
+               bredr_packet_type_name_phy(h->type, packet->phy));
     printf("LT_ADDR      : %u\n", h->lt_addr & 0x07u);
     printf("FLOW         : %u\n", h->flow & 1u);
     printf("ARQN         : %u\n", h->arqn & 1u);
@@ -221,13 +235,43 @@ void bredr_format_clock(const bredr_connection_snapshot_t *conn, char *out,
         snprintf(out, cap, "--");
 }
 
+void bredr_format_phy_mix(const bredr_connection_snapshot_t *conn, char *out,
+                          size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    out[0] = '\0';
+    static const char *const names[5] = {"BR", "EDR 2M", "EDR 3M", "EDR", "?"};
+    _Static_assert(sizeof(names) / sizeof(names[0]) ==
+                       sizeof(conn->phy_packets) / sizeof(conn->phy_packets[0]),
+                   "one name per PHY counter");
+    size_t len = 0u;
+    for (unsigned int i = 0u; conn && i < 5u; i++)
+    {
+        if (!conn->phy_packets[i] || len >= cap)
+            continue;
+        int w = snprintf(out + len, cap - len, "%s%s %lu", len ? ", " : "",
+                         names[i], conn->phy_packets[i]);
+        if (w > 0)
+            len += (size_t)w;
+    }
+    if (!len)
+        snprintf(out, cap, "--");
+}
+
 void bredr_print_packet_details(const bredr_frame_t *frame,
                                 const bredr_connection_snapshot_t *conn,
                                 const rx_metadata_t *meta)
 {
+    bredr_packet_t packet;
+    int decoded = frame->has_header &&
+                  bredr_decode_with_connection(frame, conn, meta, &packet) == 0;
+
     printf("\n[%s Packet Info]\n",
            frame->has_header ? "BR/EDR Data" : "BR/EDR Inquiry");
-    printf("PHY          : %s\n", receiver_phy_name(frame->phy));
+    /* The decoded header refines the signal's verdict (EDR rate from TYPE). */
+    printf("PHY          : %s\n",
+           receiver_phy_name(decoded ? packet.phy : frame->phy));
     printf("LAP          : 0x%06" PRIX32 "\n", frame->lap & BREDR_LAP_MASK);
     if (!frame->has_header)
     {
@@ -235,9 +279,6 @@ void bredr_print_packet_details(const bredr_frame_t *frame,
         return;
     }
     printf("HEADER       : 0x%014" PRIX64 "\n", (uint64_t)(frame->header_raw & BREDR_HEADER_FEC_MASK));
-
-    bredr_packet_t packet;
-    int decoded = bredr_decode_with_connection(frame, conn, meta, &packet) == 0;
     if (decoded)
         print_header(&packet);
 
@@ -260,6 +301,9 @@ void bredr_print_packet_details(const bredr_frame_t *frame,
     {
         printf("\n[Connection Info]\n");
         printf("Packets      : %lu\n", conn->total_packets);
+        char mix[96];
+        bredr_format_phy_mix(conn, mix, sizeof(mix));
+        printf("PHYs         : %s\n", mix);
         if (conn->uap_valid)
             printf("UAP          : 0x%02X\n", conn->uap);
         else

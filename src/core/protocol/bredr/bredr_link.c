@@ -168,6 +168,41 @@ static unsigned int member_at(const bredr_frame_t *frame, uint8_t clk6)
     return 1u << (hdr.lt_addr & 0x07u);
 }
 
+/* Count a header packet by PHY. With the clock locked (@p locked) the
+ * header TYPE refines the signal's verdict: it fixes the EDR rate, overrides
+ * EDR for always-GFSK types, and, on a link already seen using EDR, resolves
+ * an ambiguous signal for an EDR-capable TYPE. */
+static void count_phy(bredr_link_t *link, const bredr_frame_t *frame,
+                      int locked, uint32_t slot)
+{
+    receiver_phy_t phy = frame->phy;
+    if (locked && link->uap_valid && link->clk_known)
+    {
+        bredr_decoded_header_t hdr;
+        uint8_t clk6 = bredr_link_central_clk_1_6(link, slot);
+        if (bredr_header_decode(frame, clk6, BREDR_HEADER_FEC_TOLERANT, &hdr) >= 0 &&
+            bredr_header_uap(&hdr) == link->uap)
+        {
+            phy = bredr_phy_for_type(phy, hdr.type);
+            if (phy == RECEIVER_PHY_UNKNOWN && link->edr_seen)
+                phy = bredr_edr_type_phy(hdr.type);
+        }
+    }
+
+    unsigned int idx;
+    switch (phy)
+    {
+    case RECEIVER_PHY_BR:     idx = BREDR_LINK_PHY_BR; break;
+    case RECEIVER_PHY_EDR_2M: idx = BREDR_LINK_PHY_EDR_2M; break;
+    case RECEIVER_PHY_EDR_3M: idx = BREDR_LINK_PHY_EDR_3M; break;
+    case RECEIVER_PHY_EDR:    idx = BREDR_LINK_PHY_EDR; break;
+    default:                  idx = BREDR_LINK_PHY_UNKNOWN; break;
+    }
+    link->phy_packets[idx]++;
+    if (bredr_phy_is_edr(phy))
+        link->edr_seen = 1;
+}
+
 int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
 {
     if (!link || !event)
@@ -196,6 +231,8 @@ int bredr_link_add_packet(bredr_link_t *link, const bredr_event_t *event)
 
     int lock_ok = frame->has_header ? bredr_recovery_process(link, event) : 0;
     bredr_link_hop_observe(link, event, slot, lock_ok);
+    if (frame->has_header)
+        count_phy(link, frame, lock_ok, slot);
 
     /* Per-role RSSI only for packets validated on an already-active track
      * (the packet that first establishes the clock is not attributed). */

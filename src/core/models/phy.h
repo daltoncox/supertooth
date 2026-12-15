@@ -24,8 +24,10 @@ extern "C" {
  *
  * BR/EDR:
  *  - BR      : 1 Mbps GFSK (Basic Rate)
- *  - EDR 2M  : 2 Mbps π/2-DQPSK (Enhanced Data Rate)
+ *  - EDR 2M  : 2 Mbps π/4-DQPSK (Enhanced Data Rate)
  *  - EDR 3M  : 3 Mbps 8DPSK   (Enhanced Data Rate)
+ *  - EDR     : an EDR (DPSK) payload whose rate the signal alone did not
+ *              settle; the header TYPE gives it once decodable
  *
  * LE:
  *  - LE 1M        : 1 Mbps GFSK
@@ -39,7 +41,7 @@ typedef enum
 
     /* BR/EDR */
     RECEIVER_PHY_BR,        /* 1 Mbps GFSK */
-    RECEIVER_PHY_EDR_2M,    /* 2 Mbps π/2-DQPSK */
+    RECEIVER_PHY_EDR_2M,    /* 2 Mbps π/4-DQPSK */
     RECEIVER_PHY_EDR_3M,    /* 3 Mbps 8DPSK */
 
     /* LE */
@@ -47,6 +49,9 @@ typedef enum
     RECEIVER_PHY_LE_2M,         /* 2 Mbps LFFSK */
     RECEIVER_PHY_LE_CODED_S2,   /* 500 kbps (S=2) */
     RECEIVER_PHY_LE_CODED_S8,   /* 125 kbps (S=8) */
+
+    /* BR/EDR, appended to keep the values above stable */
+    RECEIVER_PHY_EDR,           /* EDR, 2M or 3M not yet known */
 } receiver_phy_t;
 
 /**
@@ -61,6 +66,7 @@ static inline const char *receiver_phy_name(receiver_phy_t phy)
     case RECEIVER_PHY_BR:           return "BR";
     case RECEIVER_PHY_EDR_2M:       return "EDR 2M";
     case RECEIVER_PHY_EDR_3M:       return "EDR 3M";
+    case RECEIVER_PHY_EDR:          return "EDR";
     case RECEIVER_PHY_LE_1M:        return "LE 1M";
     case RECEIVER_PHY_LE_2M:        return "LE 2M";
     case RECEIVER_PHY_LE_CODED_S2:  return "LE Coded S=2";
