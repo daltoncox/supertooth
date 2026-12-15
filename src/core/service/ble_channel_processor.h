@@ -3,7 +3,9 @@
  * @brief One LE RF channel: GFSK demod -> bitstream decoder -> collector.
  *
  * A processor runs one "lane" per symbol rate it decodes:
- *  - the LE 1M lane (2 samples/symbol at 2 Msps), and
+ *  - the 1 Msym/s lane (2 samples/symbol at 2 Msps): the LE 1M framer
+ *    and/or the LE Coded receiver, which reads the same demodulator's soft
+ *    symbols (Coded is 1 Msym/s GFSK too), and
  *  - the LE 2M lane (2 samples/symbol at 4 Msps), only when the reader
  *    delivers 4 Msps (BLE-only 2 MHz grid with channelizer ble_full_rate).
  * At 4 Msps the 1M lane reads every other sample, exactly the samples the
@@ -18,6 +20,7 @@
 #include <stdint.h>
 
 #include "ble_bitstream_decoder.h"
+#include "ble_coded_decoder.h"
 #include "channel_rx.h"
 
 #ifdef __cplusplus
@@ -30,6 +33,7 @@ extern "C" {
 /** One symbol-rate lane: its own demodulator and framer. */
 typedef struct {
     bool enabled;
+    bool framer;                /**< run the bit framer (off: Coded only) */
     gfsk_demod_t demod;
     ble_bitstream_decoder_t decoder;
     ble_status_t prev_state;
@@ -47,6 +51,13 @@ typedef struct {
 
     ble_lane_t lane_1m;
     ble_lane_t lane_2m;
+
+    /** LE Coded receiver on lane_1m's soft symbols. */
+    bool coded_enabled;
+    ble_coded_decoder_t coded;
+    ble_status_t coded_prev;
+    uint64_t coded_start_decim;
+    bool coded_has_start;
 
     /** Reader runs at 4 Msps: the 1M lane gathers every other sample. */
     bool full_rate;

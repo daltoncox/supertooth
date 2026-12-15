@@ -41,6 +41,8 @@ typedef struct {
     float complex prev;   /**< last sample of the previous call */
     float         dprev;  /**< last phase step of the previous call */
     uint32_t      delay;  /**< bit delay line, newest bit in bit 0 */
+    /** Soft delay line (gfsk_demod_execute_soft), same latency as bits. */
+    float         sdelay[GFSK_DEMOD_DELAY_BITS];
 } gfsk_demod_t;
 
 void gfsk_demod_init(gfsk_demod_t *q);
@@ -50,6 +52,13 @@ void gfsk_demod_init(gfsk_demod_t *q);
  *  so a stream may be fed in pieces. */
 void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
                         unsigned int nsym, uint8_t *bits);
+
+/** As gfsk_demod_execute(), also writing each symbol's soft value (the
+ *  integrated phase advance in radians, positive = 1; bits[s] is its sign)
+ *  to @p soft, through the same delay. Bits are identical to
+ *  gfsk_demod_execute()'s; do not mix the two calls on one state. */
+void gfsk_demod_execute_soft(gfsk_demod_t *q, const float complex *x,
+                             unsigned int nsym, uint8_t *bits, float *soft);
 
 #ifdef __cplusplus
 }

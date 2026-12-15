@@ -104,6 +104,17 @@ static void ble_src_dst(const ble_adv_pdu_t *adv,
         fmt_addr_plain(src, src_n, &adv->payload.adv_scan_ind.adv_addr);
         snprintf(dst, dst_n, "Broadcast");
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+        if (adv->payload.ext.flags & BLE_EXT_HDR_ADVA)
+            fmt_addr_plain(src, src_n, &adv->payload.ext.adv_addr);
+        else
+            snprintf(src, src_n, "--");
+        if (adv->payload.ext.flags & BLE_EXT_HDR_TARGETA)
+            fmt_addr_plain(dst, dst_n, &adv->payload.ext.target_addr);
+        else
+            snprintf(dst, dst_n, t == BLE_PDU_ADV_EXT_IND ? "Broadcast" : "--");
+        break;
     default:
         snprintf(src, src_n, "--");
         snprintf(dst, dst_n, "--");

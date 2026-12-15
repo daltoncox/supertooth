@@ -319,6 +319,15 @@ static void set_src_dst(backend_row_t *row, const ble_adv_pdu_t *adv)
         src = &adv->payload.connect_ind.init_addr;
         dst = &adv->payload.connect_ind.adv_addr;
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+        if (adv->payload.ext.flags & BLE_EXT_HDR_ADVA)
+            src = &adv->payload.ext.adv_addr;
+        if (adv->payload.ext.flags & BLE_EXT_HDR_TARGETA)
+            dst = &adv->payload.ext.target_addr;
+        else if (adv->pdu_type == BLE_PDU_ADV_EXT_IND)
+            dst_text = "Broadcast";
+        break;
     default:
         break;
     }
@@ -562,6 +571,38 @@ static void build_detail(backend_row_t *row, const ble_packet_t *pkt,
         add_detail(row, "AdvA", "%s", buf);
         data_len = adv->payload.adv_scan_ind.adv_data_len;
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+    {
+        const ble_adv_ext_t *e = &adv->payload.ext;
+        static const char *modes[] = {"Non-connectable", "Connectable",
+                                      "Scannable", "Reserved"};
+        static const char *phys[] = {"LE 1M", "LE 2M", "LE Coded", "Reserved"};
+        if (e->flags & BLE_EXT_HDR_ADVA)
+        {
+            fmt_addr_field(buf, sizeof(buf), &e->adv_addr);
+            add_detail(row, "AdvA", "%s", buf);
+        }
+        else
+            add_detail(row, "AdvA", "(in aux packet)");
+        if (e->flags & BLE_EXT_HDR_TARGETA)
+        {
+            fmt_addr_field(buf, sizeof(buf), &e->target_addr);
+            add_detail(row, "TargetA", "%s", buf);
+        }
+        detail_section(row, "Extended Header");
+        add_detail(row, "AdvMode", "%s", modes[e->adv_mode & 3u]);
+        if (e->flags & BLE_EXT_HDR_ADI)
+            add_detail(row, "ADI", "SID %u, DID 0x%03X", e->adi_sid, e->adi_did);
+        if (e->flags & BLE_EXT_HDR_AUXPTR)
+            add_detail(row, "AuxPtr", "ch %u, %s, +%u us", e->aux_channel,
+                       e->aux_phy < 3u ? phys[e->aux_phy] : phys[3],
+                       e->aux_offset_us);
+        if (e->flags & BLE_EXT_HDR_TXPOWER)
+            add_detail(row, "TxPower", "%d dBm", e->tx_power);
+        data_len = e->adv_data_len;
+        break;
+    }
     default:
         add_detail(row, "AdvA", "--");
         break;

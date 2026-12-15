@@ -95,7 +95,15 @@ typedef enum
     BLE_PDU_SCAN_RSP = 0x04u,
     BLE_PDU_CONNECT_IND = 0x05u,
     BLE_PDU_ADV_SCAN_IND = 0x06u,
+    /** Extended advertising (Common Extended Advertising Payload):
+     *  ADV_EXT_IND on the primary channels; AUX_ADV_IND, AUX_SCAN_RSP,
+     *  AUX_SYNC_IND and AUX_CHAIN_IND on the secondary (data) channels,
+     *  all with the advertising AA. AUX_SCAN_REQ and AUX_CONNECT_REQ reuse
+     *  the SCAN_REQ and CONNECT_IND types and layouts. */
+    BLE_PDU_ADV_EXT_IND = 0x07u,
+    BLE_PDU_AUX_CONNECT_RSP = 0x08u,   /**< extended format too */
 } ble_pdu_type_t;
+
 
 typedef struct
 {
@@ -136,6 +144,36 @@ typedef struct
     uint8_t payload_len;
 } ble_adv_unknown_t;
 
+/** Extended header flags (Core Vol 6 Part B 2.3.4.1). */
+enum {
+    BLE_EXT_HDR_ADVA = 0x01u,
+    BLE_EXT_HDR_TARGETA = 0x02u,
+    BLE_EXT_HDR_CTEINFO = 0x04u,
+    BLE_EXT_HDR_ADI = 0x08u,
+    BLE_EXT_HDR_AUXPTR = 0x10u,
+    BLE_EXT_HDR_SYNCINFO = 0x20u,
+    BLE_EXT_HDR_TXPOWER = 0x40u,
+};
+
+/** Common Extended Advertising Payload. Fields absent from the extended
+ *  header have their flag clear in @c flags (a zero-length extended header
+ *  has no flags byte: flags = 0). */
+typedef struct
+{
+    uint8_t adv_mode;          /**< 0 non-conn non-scan, 1 connectable, 2 scannable */
+    uint8_t flags;             /**< BLE_EXT_HDR_* present */
+    ble_address_t adv_addr;    /**< AdvA (flag ADVA) */
+    ble_address_t target_addr; /**< TargetA (flag TARGETA) */
+    uint16_t adi_did;          /**< ADI: advertising data ID (flag ADI) */
+    uint8_t adi_sid;           /**< ADI: advertising set ID */
+    uint8_t aux_channel;       /**< AuxPtr: secondary channel index (flag AUXPTR) */
+    uint8_t aux_phy;           /**< AuxPtr: 0 = 1M, 1 = 2M, 2 = Coded */
+    uint32_t aux_offset_us;    /**< AuxPtr: offset to the aux packet */
+    int8_t tx_power;           /**< dBm (flag TXPOWER) */
+    uint8_t adv_data[BLE_PDU_MAX_BYTES - 3u];
+    uint8_t adv_data_len;
+} ble_adv_ext_t;
+
 /** Decoded advertising-channel PDU: header fields + typed payload. */
 typedef struct
 {
@@ -152,6 +190,7 @@ typedef struct
         ble_adv_data_t scan_rsp;
         ble_adv_connect_ind_t connect_ind;
         ble_adv_data_t adv_scan_ind;
+        ble_adv_ext_t ext;     /* ADV_EXT_IND, AUX_CONNECT_RSP */
         ble_adv_unknown_t unknown;
     } payload;
 } ble_adv_pdu_t;
@@ -173,7 +212,8 @@ const char *ble_addr_subtype_name(const ble_address_t *addr);
 
 /**
  * The advertiser's address (AdvA) for any advertising PDU type, NULL for
- * reserved types. Unlike the sender, this is the advertiser even when it is
+ * reserved types and extended PDUs without AdvA (ADV_EXT_IND usually leaves
+ * it to its AUX_ADV_IND). Unlike the sender, this is the advertiser even when it is
  * the target (AdvA of SCAN_REQ and CONNECT_IND), so every PDU about one
  * advertiser maps to the same device.
  */

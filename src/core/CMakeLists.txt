@@ -173,6 +173,7 @@ add_library(supertooth_core STATIC
     protocol/ble/ble_display.c protocol/ble/ble_display.h
     protocol/ble/ble_codec.c protocol/ble/ble_codec.h
     protocol/ble/ble_bitstream_decoder.c protocol/ble/ble_bitstream_decoder.h
+    protocol/ble/ble_coded_decoder.c protocol/ble/ble_coded_decoder.h
     protocol/ble/ble_registry.c protocol/ble/ble_registry.h
     protocol/common/bt_assigned_numbers.c protocol/common/bt_assigned_numbers.h
     protocol/common/bt_bits.h
