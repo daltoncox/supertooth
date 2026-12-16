@@ -13,6 +13,13 @@ Rectangle {
     // File replay is hidden from the GUI.
     property int inputType: 0
     property string deviceID: ""
+    // Set when a start was refused (no device selected) or the selected
+    // device failed to open: the Identifier box turns red, with the reason
+    // as its tooltip, until the selection changes.
+    property bool deviceError: false
+    property string deviceErrorMessage: ""
+    onDeviceIDChanged: deviceError = false
+    onInputTypeChanged: deviceError = false
     // Drop LE frames whose CRC fails. Applies to LE and hybrid sessions.
     // Default on, matching the CLI's --enforce-crc default.
     property bool enforceCrc: true
@@ -284,6 +291,30 @@ Rectangle {
         }
     }
 
+    // First compiled-in radio type with a device plugged in, or -1. Leaves
+    // the model holding the last type probed; callers refresh after.
+    function firstInputTypeWithDevice() {
+        for (var i = 0; i < root.inputTypeValues.length; i++) {
+            radioDeviceModel.refresh(root.inputTypeValues[i], true)
+            if (radioDeviceModel.rowCount() > 0)
+                return root.inputTypeValues[i]
+        }
+        return -1
+    }
+
+    // Refresh button: re-enumerate the selected type; if nothing of that
+    // type is plugged in, switch to the first type that has a device.
+    function refreshOrSwitchDevices() {
+        refreshDevices()
+        if (root.deviceID !== "")
+            return
+        var found = firstInputTypeWithDevice()
+        if (found >= 0)
+            selectInputType(found)
+        else
+            refreshDevices()
+    }
+
     function selectInputType(value) {
         var idx = root.inputTypeValues.indexOf(value)
         if (idx >= 0)
@@ -324,9 +355,14 @@ Rectangle {
         }
         root.inputTypeLabels = labels
         root.inputTypeValues = values
-        if (values.length > 0) {
-            root.inputType = values[0]
-            inputTypeSelector.currentIndex = 0
+        // Open on whatever is plugged in: the first radio type that has a
+        // device (its first device gets selected by refreshDevices()).
+        var initial = firstInputTypeWithDevice()
+        if (initial < 0 && values.length > 0)
+            initial = values[0]
+        if (initial >= 0) {
+            root.inputType = initial
+            inputTypeSelector.currentIndex = values.indexOf(initial)
         }
         updateDeviceCounts()
         resetWindowToDefaults()
@@ -424,6 +460,8 @@ Rectangle {
 
                 model: radioDeviceModel
                 textRole: "display"
+                error: root.deviceError
+                errorText: root.deviceErrorMessage
 
                 onActivated: function (index) {
                     root.deviceID = deviceIdSelector.currentText
@@ -515,7 +553,7 @@ Rectangle {
                 }
 
                 onClicked: {
-                    root.refreshDevices()
+                    root.refreshOrSwitchDevices()
                 }
             }
         }

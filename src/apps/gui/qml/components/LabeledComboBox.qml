@@ -14,6 +14,9 @@ Item {
     property alias valueRole: combo.valueRole
     property alias currentIndex: combo.currentIndex
     property alias currentText: combo.currentText
+    // Error state: red outline + label, with errorText as a hover tooltip.
+    property bool error: false
+    property string errorText: ""
     // Note: no `enabled` alias — disabling this Item cascades to the
     // ComboBox via normal QQuickItem enabled-state inheritance.
 
@@ -36,6 +39,22 @@ Item {
         onActivated: function (index) {
             root.activated(index)
         }
+
+        ToolTip.visible: root.error && root.errorText !== "" && hovered
+        ToolTip.text: root.errorText
+
+        // Red outline over the (Material, outlined) background.
+        Rectangle {
+            visible: root.error
+            x: combo.background ? combo.background.x : 0
+            y: combo.background ? combo.background.y : 0
+            width: combo.background ? combo.background.width : combo.width
+            height: combo.background ? combo.background.height : combo.height
+            radius: 4
+            color: "transparent"
+            border.color: "#f14c4c"
+            border.width: 2
+        }
     }
 
     Label {
@@ -45,7 +64,7 @@ Item {
         y: combo.y - implicitHeight / 2 + 1
         z: 1
         font.pixelSize: 10
-        color: "#9d9d9d"
+        color: root.error ? "#f14c4c" : "#9d9d9d"
         leftPadding: 4
         rightPadding: 4
         background: Rectangle {

@@ -34,6 +34,9 @@ ApplicationWindow {
         function onErrorOccurred(message) {
             console.error("Supertooth:", message)
         }
+        function onDeviceFailed(message) {
+            showDeviceError(message)
+        }
         function onActiveInfoStatus(ok, namesOnly, message) {
             if (ok)
                 console.log("Supertooth: probing:", message)
@@ -49,6 +52,14 @@ ApplicationWindow {
             if (receiverController.running)
                 deviceListModel.clear()
         }
+    }
+
+    // Back to the config page with the device selection flagged red.
+    function showDeviceError(message) {
+        configView.deviceErrorMessage = message
+        configView.deviceError = true
+        sidebar.selectedIndex = 2
+        stack.currentIndex = 2
     }
 
     Binding {
@@ -71,6 +82,11 @@ ApplicationWindow {
                 if (receiverController.running) {
                     receiverController.stop()
                 } else {
+                    if (configView.deviceID === "") {
+                        showDeviceError(qsTr("No device selected."))
+                        return
+                    }
+                    configView.deviceError = false
                     var config = configView.runConfig()
                     console.log("Supertooth: starting session", JSON.stringify(config))
                     frameListModel.clear()

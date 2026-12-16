@@ -178,6 +178,7 @@ bool ReceiverController::start(const QVariantMap &config)
     {
         qCWarning(lcSession) << "start() aborted: no devices found";
         emit errorOccurred(tr("No devices found."));
+        emit deviceFailed(tr("No devices found."));
         return false;
     }
 
@@ -279,7 +280,12 @@ void ReceiverController::onFinish(int result)
     if (result != 0)
     {
         qCWarning(lcSession) << "receiver failed with code" << result;
-        emit errorOccurred(tr("Receiver failed (code %1).").arg(result));
+        /* A run only fails before capture starts (any stop once capturing
+         * returns 0); with the window already validated by the GUI, that is
+         * the radio failing to open/configure/start. */
+        const QString msg = tr("Device failed to open (code %1).").arg(result);
+        emit errorOccurred(msg);
+        emit deviceFailed(msg);
     }
     else
     {

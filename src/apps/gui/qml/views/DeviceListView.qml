@@ -62,8 +62,7 @@ Item {
             return
         }
         pieEmptyLabel.visible = false
-        pieTotalLabel.text = total + " packets" +
-            (deviceModel.isCentralRow(idx) ? " sent by the central" : "")
+        pieTotalLabel.text = String(total)
         var same = items.length === root.pieNames.length
         for (i = 0; same && i < items.length; i++)
             same = items[i].name === root.pieNames[i]
@@ -576,10 +575,22 @@ ListModel {
                 id: chartPane
                 color: "#1e1e1e"
                 SplitView.preferredHeight: parent.height * 0.55
-                SplitView.minimumHeight: 80
+                // The pane itself may shrink to nothing; its content keeps a
+                // usable size and is clipped (slides out under the handle /
+                // off the right edge) instead of squashing the charts.
+                SplitView.minimumHeight: 0
+                clip: true
+
+                // Smallest size the RSSI chart and the pie + its 250 px
+                // legend stay readable at.
+                readonly property int contentMinWidth: 520
+                readonly property int contentMinHeight: 320
 
                 ColumnLayout {
-                    anchors.fill: parent
+                    x: 0
+                    y: 0
+                    width: Math.max(parent.width, chartPane.contentMinWidth)
+                    height: Math.max(parent.height, chartPane.contentMinHeight)
                     spacing: 0
 
                     Rectangle {
@@ -869,8 +880,10 @@ ListModel {
                             x: pieView.x + (pieView.width - width) / 2
                             y: pieView.y + (pieView.height - height) / 2
                             color: "#cccccc"
+                            font.pixelSize: 18
                             horizontalAlignment: Text.AlignHCenter
-                            wrapMode: Text.WordWrap
+                            fontSizeMode: Text.HorizontalFit
+                            minimumPixelSize: 9
                             text: ""
                         }
 

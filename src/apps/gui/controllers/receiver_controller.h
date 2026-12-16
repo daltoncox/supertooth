@@ -85,6 +85,10 @@ signals:
     void devicesUpdated(const QVariantList &entities);
     void runningChanged();
     void errorOccurred(const QString &message);
+    /** The radio could not be used: no device to start on, or the session
+     *  failed before capturing (open/configure/start). Emitted alongside
+     *  errorOccurred(). */
+    void deviceFailed(const QString &message);
     /** Outcome of opening the probe adapter: ok = false when a requested
      *  probe is unavailable (namesOnly = the others still run). */
     void activeInfoStatus(bool ok, bool namesOnly, const QString &message);
