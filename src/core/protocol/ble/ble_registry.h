@@ -52,6 +52,8 @@ extern "C" {
 #define BLE_PENDING_CANDIDATES 2u
 /** CRCInit vote candidates kept per unconfirmed connection (FIFO). */
 #define BLE_REGISTRY_MAX_CANDIDATES 8u
+/** AA bit-error variants remembered per link (see ble_connection_t). */
+#define BLE_CONN_ALIASES 4u
 /** Frames an AA must accumulate before it earns an (unconfirmed) connection
  * slot; two frames agreeing on the CRCInit promote and confirm at once. */
 #define BLE_REGISTRY_PROMOTE_THRESHOLD 3u
@@ -108,6 +110,15 @@ typedef struct {
     uint32_t sample_rate_hz;    /**< capture rate (for confirm latency) */
     unsigned long phy_packets[4]; /**< CRC-valid packets, BLE_CONN_PHY_* */
     int last_phy;               /**< receiver_phy_t, -1 before the first */
+
+    /** AA bit-error copies folded into this link (same CRCInit, AA within
+     *  2 bits; the CRC does not cover the AA). The link shows the AA most
+     *  accepted packets carried: aa_hits for link.access_address, alias_hits
+     *  for each alias; a CONNECT_IND naming an alias makes it the AA. */
+    unsigned long aa_hits;
+    uint32_t alias_aa[BLE_CONN_ALIASES];
+    unsigned long alias_hits[BLE_CONN_ALIASES];
+    unsigned int alias_count;
 } ble_connection_t;
 
 /** One first-sight table entry (count == 0: empty). */

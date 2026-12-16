@@ -163,6 +163,112 @@ static ble_connection_t *conn_find_ghost_parent(const ble_registry_t *r,
     return NULL;
 }
 
+/* Another confirmed link with @p c's CRCInit and an AA within two bits:
+ * one of the two is the other's AA bit-error copy. NULL when none. */
+static ble_connection_t *conn_find_sibling(const ble_registry_t *r,
+                                           const ble_connection_t *c)
+{
+    for (size_t i = 0; i < r->conns_count; i++)
+    {
+        const ble_crc_recovery_t *l = &r->conns[i].link;
+        if (&r->conns[i] != c && l->state == BLE_CONNECTION_CONFIRMED &&
+            l->crc_init == c->link.crc_init &&
+            __builtin_popcount(l->access_address ^ c->link.access_address) <= 2)
+            return &r->conns[i];
+    }
+    return NULL;
+}
+
+/* Credit @p hits accepted packets to AA @p aa of link @p c: its own AA or
+ * an alias. An alias that has carried clearly more packets than the
+ * current AA (over twice as many, plus 2, so a burst of copies cannot flip
+ * a young link) becomes the AA: the true AA wins whichever confirmed
+ * first. */
+static void conn_note_aa(ble_connection_t *c, uint32_t aa, unsigned long hits)
+{
+    if (aa == c->link.access_address)
+    {
+        c->aa_hits += hits;
+        return;
+    }
+    unsigned int i = 0u;
+    while (i < c->alias_count && c->alias_aa[i] != aa)
+        i++;
+    if (i == c->alias_count)
+    {
+        if (c->alias_count < BLE_CONN_ALIASES)
+            c->alias_count++;
+        else
+        {
+            /* Full: replace the alias with the fewest hits. */
+            i = 0u;
+            for (unsigned int k = 1u; k < BLE_CONN_ALIASES; k++)
+                if (c->alias_hits[k] < c->alias_hits[i])
+                    i = k;
+        }
+        c->alias_aa[i] = aa;
+        c->alias_hits[i] = 0u;
+    }
+    c->alias_hits[i] += hits;
+    if (c->alias_hits[i] > 2u * c->aa_hits + 2u)
+    {
+        const uint32_t old_aa = c->link.access_address;
+        const unsigned long old_hits = c->aa_hits;
+        c->link.access_address = aa;
+        c->aa_hits = c->alias_hits[i];
+        c->alias_aa[i] = old_aa;
+        c->alias_hits[i] = old_hits;
+    }
+}
+
+/* Make alias @p aa link @p c's AA (a CONNECT_IND named it). */
+static void conn_promote_alias(ble_connection_t *c, uint32_t aa)
+{
+    for (unsigned int i = 0u; i < c->alias_count; i++)
+        if (c->alias_aa[i] == aa)
+        {
+            c->alias_aa[i] = c->link.access_address;
+            const unsigned long h = c->alias_hits[i];
+            c->alias_hits[i] = c->aa_hits;
+            c->aa_hits = h;
+            c->link.access_address = aa;
+            return;
+        }
+}
+
+/* Fold link @p from (an AA bit-error copy) into @p into: its packets,
+ * per-PHY counts and AAs move over, then @p from is removed. Removal
+ * moves the table's last entry, so pointers die: returns @p into's new
+ * address. */
+static ble_connection_t *conn_fold(ble_registry_t *r, ble_connection_t *into,
+                                   ble_connection_t *from)
+{
+    const ble_connection_t f = *from;
+    const uint32_t into_aa = into->link.access_address;
+    const size_t idx = (size_t)(from - r->conns);
+    if (idx + 1u < r->conns_count)
+        r->conns[idx] = r->conns[r->conns_count - 1u];
+    r->conns_count--;
+    ble_connection_t *c = conn_find(r, into_aa);
+    if (!c)
+        return NULL;
+
+    c->link.packets_seen += f.link.packets_seen;
+    c->link.packets_accepted += f.link.packets_accepted;
+    for (unsigned int k = 0u; k < 4u; k++)
+        c->phy_packets[k] += f.phy_packets[k];
+    if (f.first_seen_ms && f.first_seen_ms < c->first_seen_ms)
+        c->first_seen_ms = f.first_seen_ms;
+    if (!c->device_id_central)
+        c->device_id_central = f.device_id_central;
+    if (!c->device_id_peripheral)
+        c->device_id_peripheral = f.device_id_peripheral;
+    conn_note_aa(c, f.link.access_address, f.aa_hits);
+    for (unsigned int i = 0u; i < f.alias_count; i++)
+        conn_note_aa(c, f.alias_aa[i], f.alias_hits[i]);
+    return c;
+}
+
 /* Remember a vote candidate (deduplicated per source; FIFO when full). */
 static void link_add_candidate(ble_crc_recovery_t *link, ble_crc_candidate_t cand)
 {
@@ -452,7 +558,24 @@ static void device_ingest_locked(ble_registry_t *r, const ble_advertiser_event_t
     /* CONNECT_IND: link both peers to the connection and seed its CRCInit.
      * The conns table is separate from devices, so c survives the device
      * rows created below; device pointers do not, hence the id. */
-    ble_connection_t *c = conn_acquire_forced(r, ev->conn_access_address);
+    /* A link already confirmed under an AA bit-error copy of this AA (same
+     * CRCInit, AA within 2 bits) is this connection: the CONNECT_IND's AA
+     * is CRC-checked, so it becomes the link's AA. */
+    ble_connection_t *c = conn_find_ghost_parent(r, ev->conn_access_address,
+                                                 ev->conn_crc_init);
+    if (c && c->link.access_address != ev->conn_access_address)
+    {
+        ble_connection_t *own = conn_find(r, ev->conn_access_address);
+        if (own)
+            c = conn_fold(r, c, own);
+        if (c)
+        {
+            conn_note_aa(c, ev->conn_access_address, 0u);
+            conn_promote_alias(c, ev->conn_access_address);
+        }
+    }
+    else
+        c = conn_acquire_forced(r, ev->conn_access_address);
     ble_device_entry_t *init = device_ensure(r, ev->conn_initiator_addr);
     uint64_t init_id = init ? init->device_id : 0u;
     ble_device_entry_t *adv = device_ensure(r, ev->conn_advertiser_addr);
@@ -621,14 +744,25 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
     };
 
     LOCK(r);
-    if (!conn_find(r, event->frame.access_address))
+    /* AA bit errors survive the CRC (it covers only the PDU): a frame
+     * whose AA has no confirmed link but is within 2 bits of a confirmed
+     * link with the CRCInit this frame implies is that link's packet. A
+     * stray entry the copy already had is folded in. */
+    const uint32_t rx_aa = event->frame.access_address;
+    ble_connection_t *own = conn_find(r, rx_aa);
+    if (!own || own->link.state != BLE_CONNECTION_CONFIRMED)
     {
-        ble_connection_t *parent = conn_find_ghost_parent(
-            r, event->frame.access_address, cand.crc_init);
+        ble_connection_t *parent = conn_find_ghost_parent(r, rx_aa,
+                                                          cand.crc_init);
         if (parent)
         {
-            event->frame.access_address = parent->link.access_address;
-            r->stats.ghost_aa_merged++;
+            if (own)
+                parent = conn_fold(r, parent, own);
+            if (parent)
+            {
+                event->frame.access_address = parent->link.access_address;
+                r->stats.ghost_aa_merged++;
+            }
         }
     }
     ble_connection_t *c = conn_acquire_data(r, event->frame.access_address,
@@ -639,10 +773,25 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
             c->sample_rate_hz = event->meta.radio_sample_rate_hz;
         if (!c->first_sample)
             c->first_sample = sample;
+        const bool was_confirmed = c->link.state == BLE_CONNECTION_CONFIRMED;
         accepted = gate_data_pdu(r, c, pdu, pdu_bytes, rx_crc, cand, sample,
                                  event->meta.radio_sample_rate_hz, &crc_init);
-        if (accepted)
+        if (accepted && !was_confirmed)
         {
+            /* Just confirmed: if another confirmed link has this CRCInit
+             * and an AA within 2 bits, the two are one connection (one
+             * confirmed under a bit-error copy of the AA first). */
+            ble_connection_t *sib = conn_find_sibling(r, c);
+            if (sib)
+            {
+                c = conn_fold(r, sib, c);
+                r->stats.ghost_aa_merged++;
+            }
+        }
+        if (accepted && c)
+        {
+            conn_note_aa(c, rx_aa, 1u);
+            event->frame.access_address = c->link.access_address;
             int slot = -1;
             switch (event->frame.phy)
             {
@@ -658,12 +807,15 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
                 c->last_phy = (int)event->frame.phy;
             }
         }
-        c->last_seen_ms = now_ms();
-        packet_rate_add(&c->rate, c->last_seen_ms / 1000u);
-        if (!isnan(event->meta.rssi_dbr))
-            rssi_tracker_add_frame(&c->rssi, &event->meta);
-        if (touched_out)
-            fill_connection_snapshot(r, c, touched_out);
+        if (c)
+        {
+            c->last_seen_ms = now_ms();
+            packet_rate_add(&c->rate, c->last_seen_ms / 1000u);
+            if (!isnan(event->meta.rssi_dbr))
+                rssi_tracker_add_frame(&c->rssi, &event->meta);
+            if (touched_out)
+                fill_connection_snapshot(r, c, touched_out);
+        }
     }
     UNLOCK(r);
 

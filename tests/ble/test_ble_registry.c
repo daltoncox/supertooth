@@ -544,8 +544,135 @@ static void test_phy_counts(void)
     ble_registry_free(&r);
 }
 
+/* Data PDU with distinct content (k) on @p aa under @p init. */
+static int submit_pdu(ble_registry_t *r, uint32_t aa, uint32_t init,
+                      unsigned int k)
+{
+    ble_event_t ev;
+    const uint8_t payload[3] = {(uint8_t)k, (uint8_t)(k >> 8), 0x5Au};
+    make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), init);
+    return ble_registry_submit(r, &ev, NULL);
+}
+
+static size_t confirmed_count(const ble_registry_t *r)
+{
+    static ble_connection_snapshot_t conns[64];
+    size_t n = ble_registry_get_connections(r, conns, 64u);
+    size_t c = 0u;
+    for (size_t i = 0; i < n; i++)
+        c += conns[i].crc_init_confirmed ? 1u : 0u;
+    return c;
+}
+
+/* An AA bit-error copy that confirms itself before the true link (two of
+ * its packets agree on the link's CRCInit: the CRC does not cover the AA)
+ * is folded in once the true AA shows up, and the true AA, which carries
+ * most packets, ends up as the link's AA. */
+static void test_ghost_confirms_first(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t ghost = AA_X ^ 0x00040000u;
+    TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 1u) == 0);
+    TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 2u) == 1);   /* ghost confirmed */
+    for (unsigned int k = 10u; k < 16u; k++)
+        TEST_ASSERT(submit_pdu(&r, AA_X, INIT_X, k) == 1);
+    ble_connection_snapshot_t s;
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    TEST_ASSERT(find_conn(&r, AA_X, &s));
+    TEST_ASSERT(!find_conn(&r, ghost, &s));
+    /* 1 accepted ghost packet (its first only voted) + 6 true ones. */
+    TEST_ASSERT(find_conn(&r, AA_X, &s) && s.phy_packets[BLE_CONN_PHY_1M] == 7u);
+
+    /* Later ghosts land on the true AA too. */
+    ble_event_t ev;
+    const uint8_t payload[1] = {0x77u};
+    make_data_event(&ev, ghost, 0x02u, payload, 1u, INIT_X);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    TEST_ASSERT(ev.frame.access_address == AA_X);
+    ble_registry_free(&r);
+}
+
+/* A ghost AA that already has an unconfirmed entry (seen before the true
+ * link confirmed) is still merged, and its stray entry goes away. */
+static void test_ghost_with_unconfirmed_entry(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t ghost = AA_X ^ 0x00000300u;
+    /* Ghost sightings under corrupted CRCs (no agreement): promoted to an
+     * unconfirmed entry at the sighting threshold. */
+    for (unsigned int k = 0u; k < 4u; k++)
+    {
+        ble_event_t ev;
+        const uint8_t payload[2] = {(uint8_t)k, 0x33u};
+        make_data_event(&ev, ghost, 0x02u, payload, 2u, INIT_X);
+        corrupt_crc(&ev, k);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    }
+    ble_registry_set_enforce_crc(&r, 0);
+    ble_connection_snapshot_t s;
+    TEST_ASSERT(find_conn(&r, ghost, &s) && !s.crc_init_confirmed);
+    confirm_aa(&r, AA_X, INIT_X);
+    TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 40u) == 1);
+    TEST_ASSERT(!find_conn(&r, ghost, &s));
+    TEST_ASSERT(find_conn(&r, AA_X, &s) && s.crc_init_confirmed);
+    ble_registry_free(&r);
+}
+
+/* A CONNECT_IND names the true AA (its LLData is CRC-checked): if a ghost
+ * had become the link's AA, the CONNECT_IND restores the true one instead
+ * of opening a second link. */
+static void test_connect_ind_names_true_aa(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t ghost = AA_X ^ 0x01000000u;
+    TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 1u) == 0);
+    TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 2u) == 1);
+    uint8_t payload[2u * BLE_ADDR_LEN + BLE_CONNECT_IND_DATA_MAX_BYTES];
+    memset(payload, 0, sizeof(payload));
+    payload[0] = 0x11u; payload[6] = 0x21u; payload[11] = 0xC6u;
+    uint8_t *ll = payload + 12;
+    ll[0] = (uint8_t)AA_X; ll[1] = (uint8_t)(AA_X >> 8);
+    ll[2] = (uint8_t)(AA_X >> 16); ll[3] = (uint8_t)(AA_X >> 24);
+    ll[4] = (uint8_t)INIT_X; ll[5] = (uint8_t)(INIT_X >> 8);
+    ll[6] = (uint8_t)(INIT_X >> 16);
+    ble_event_t ev;
+    make_adv_event(&ev, (uint8_t)(BLE_PDU_CONNECT_IND | BLE_ADV_HDR_RXADD),
+                   payload, sizeof(payload), 37u);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    ble_connection_snapshot_t s;
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    TEST_ASSERT(find_conn(&r, AA_X, &s) && s.crc_init_confirmed);
+    TEST_ASSERT(s.device_id_central != 0u);
+    ble_registry_free(&r);
+}
+
+/* One central's links often share AA bits (e.g. the same upper half);
+ * different CRCInits mean different connections: never merged, even one
+ * bit apart. */
+static void test_sibling_links_kept(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t aa2 = AA_X ^ 0x00000030u, aa3 = AA_X ^ 0x00000001u;
+    for (unsigned int k = 0u; k < 4u; k++)
+    {
+        submit_pdu(&r, AA_X, INIT_X, k);
+        submit_pdu(&r, aa2, 0x13579Bu, k);
+        submit_pdu(&r, aa3, 0x2468ACu, k);
+    }
+    TEST_ASSERT(confirmed_count(&r) == 3u);
+    ble_registry_free(&r);
+}
+
 int main(void)
 {
+    test_ghost_confirms_first();
+    test_ghost_with_unconfirmed_entry();
+    test_connect_ind_names_true_aa();
+    test_sibling_links_kept();
     test_phy_counts();
     test_guards();
     test_adv_ingest_and_device();
