@@ -596,6 +596,8 @@ static void print_debug_summary(session_t *session, bool want_ble,
         ble_registry_stats_t st;
         session_ble_discovery_stats(session, &st);
         printf("  BLE connection discovery:\n");
+        printf("    junk gated          : %lu   (noise-like preamble/AA, unknown AA)\n",
+               st.junk_gated);
         printf("    new AAs seen        : %lu   (first-sight table inserts; mostly junk)\n",
                st.pending_inserts);
         printf("    AAs forgotten       : %lu   (evicted before a second sighting)\n",

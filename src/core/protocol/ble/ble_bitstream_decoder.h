@@ -169,6 +169,16 @@ typedef struct
     /** Still-whitened PDU + CRC as received. */
     uint8_t raw_pdu[BLE_PDU_MAX_BYTES + BLE_CRC_BYTES];
     uint16_t raw_pdu_bytes;
+    /** Decoder bit index (count of bits pushed) just past the access
+     *  address; the channel processor maps it back to its symbols. */
+    uint64_t aa_end_bit;
+    /** Demodulator quality over the preamble + AA symbols, filled by the
+     *  channel processor (LE 1M/2M framer lanes); invalid while
+     *  quality_valid is 0. Noise has large, erratic phase steps; real
+     *  GFSK has steady ones (BLE ~0.9 rad/symbol here). */
+    uint8_t quality_valid;
+    float dev;         /**< mean |soft| in rad */
+    float dev_cv;      /**< std(|soft|) / mean(|soft|) */
 } ble_frame_t;
 
 /* ---------------------------------------------------------------------------
@@ -217,6 +227,9 @@ typedef struct
     bool is_data_candidate;
     bool header_decoded;
     unsigned int pdu_target_bits;   /* PDU+CRC bits once the header is known */
+
+    uint64_t bits_in;          /* bits pushed since init */
+    uint64_t aa_end_bit;       /* bits_in just past the classified AA */
 
     /* Frames emitted by the decoder but not yet retrieved by the consumer.
      * A single push_bit may complete several candidates (a real packet

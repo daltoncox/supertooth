@@ -1154,6 +1154,16 @@ int session_destroy(session_t *session)
 
 /* --- BLE device/connection correlation: owned by the BLE registry --- */
 
+/* SUPERTOOTH_LE_FEATURES=1: log every LE frame's signal-quality features
+ * to stderr (junk-gate tuning). */
+static int le_features_debug(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("SUPERTOOTH_LE_FEATURES") != NULL;
+    return on;
+}
+
 static void session_process_ble_event(session_t *session, ble_event_t *event)
 {
     if (!session || !event) return;
@@ -1164,9 +1174,23 @@ static void session_process_ble_event(session_t *session, ble_event_t *event)
      * is surfaced to presentation layers (advertising, or a CRC-valid data
      * frame); pure correlation frames are consumed silently. */
     session->ble_frames_emitted++;
+    const uint32_t rx_aa = event->frame.access_address;
     int surface = ble_registry_submit(&session->ble_registry, event, NULL);
     if (surface)
         session->ble_frames_confirmed++;
+    if (le_features_debug())
+    {
+        /* One line per frame for gate tuning: kind, AA as received, channel,
+         * PHY, PDU+CRC bytes, preamble+AA quality (valid, dev, dev_cv),
+         * and whether the registry accepted it (CRC-valid). */
+        const ble_frame_t *f = &event->frame;
+        fprintf(stderr,
+                "LEQ %c %08X %2u %d %3u %d %.3f %.3f %d\n",
+                f->kind == BLE_FRAME_DATA ? 'D' : 'A', (unsigned)rx_aa,
+                (unsigned)event->meta.channel_index, (int)f->phy,
+                (unsigned)f->raw_pdu_bytes, (int)f->quality_valid,
+                (double)f->dev, (double)f->dev_cv, surface);
+    }
     if (surface && session->ble_cb)
         session->ble_cb(event, session->ble_user);
 }

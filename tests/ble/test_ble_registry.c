@@ -667,6 +667,59 @@ static void test_sibling_links_kept(void)
     ble_registry_free(&r);
 }
 
+/* Junk gate: a frame with noise-like preamble + AA quality never enters
+ * the first-sight table for an unknown AA, but a confirmed link still
+ * accepts it on its CRC, and frames without quality are never gated. */
+static void test_junk_gate(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    ble_event_t ev;
+    ble_registry_stats_t st;
+    ble_connection_snapshot_t snap;
+    const uint8_t payload[2] = {0x12u, 0x34u};
+
+    /* Two agreeing packets that would confirm, both junk-like: dropped. */
+    for (int k = 0; k < 2; k++)
+    {
+        make_data_event(&ev, AA_X, k ? 0x02u : 0x01u, k ? payload : NULL,
+                        k ? sizeof(payload) : 0u, INIT_X);
+        ev.frame.quality_valid = 1u;
+        ev.frame.dev = BLE_JUNK_DEV_MAX + 0.5f;
+        ev.frame.dev_cv = BLE_JUNK_DEV_CV_MAX + 0.2f;
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    }
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.junk_gated == 2u && st.pending_inserts == 0u);
+    TEST_ASSERT(!find_conn(&r, AA_X, &snap));
+
+    /* Only one of the two over its limit: real (e.g. wide-deviation)
+     * GFSK, kept. Unmeasured quality is kept too. */
+    make_data_event(&ev, AA_X, 0x01u, NULL, 0u, INIT_X);
+    ev.frame.quality_valid = 1u;
+    ev.frame.dev = BLE_JUNK_DEV_MAX + 0.7f;
+    ev.frame.dev_cv = 0.15f;
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    make_data_event(&ev, AA_X, 0x02u, payload, sizeof(payload), INIT_X);
+    ev.frame.quality_valid = 0u;
+    ev.frame.dev = 9.0f;
+    ev.frame.dev_cv = 9.0f;
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.junk_gated == 2u && st.confirmed_vote == 1u);
+
+    /* On the confirmed link the CRC alone decides. */
+    make_data_event(&ev, AA_X, 0x0Eu, payload, sizeof(payload), INIT_X);
+    ev.frame.quality_valid = 1u;
+    ev.frame.dev = BLE_JUNK_DEV_MAX + 0.5f;
+    ev.frame.dev_cv = BLE_JUNK_DEV_CV_MAX + 0.2f;
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.junk_gated == 2u);
+
+    ble_registry_free(&r);
+}
+
 int main(void)
 {
     test_ghost_confirms_first();
@@ -684,6 +737,7 @@ int main(void)
     test_slow_link_under_junk();
     test_connect_ind_linkage();
     test_pending_cap_and_lru_eviction();
+    test_junk_gate();
 
     return test_finish("test_ble_registry");
 }

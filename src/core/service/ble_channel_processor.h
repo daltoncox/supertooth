@@ -35,6 +35,10 @@ extern "C" {
 /* Max LE RF channels per session: the full 40-channel band. */
 #define BLE_SESSION_MAX_CHANNELS BLE_RF_CHANNEL_COUNT
 
+/** Symbols of per-symbol quality history a lane keeps: covers the longest
+ *  frame (preamble + AA + 260 PDU/CRC bytes) back to its preamble. */
+#define BLE_LANE_QRING 4096u
+
 /** One symbol-rate lane: its own demodulator and framer. */
 typedef struct {
     bool enabled;
@@ -50,6 +54,10 @@ typedef struct {
      *  first matched (RSSI window start). */
     uint64_t pkt_start_decim;
     bool     has_pkt_start;
+
+    /** |soft| of each decoder bit, indexed by the decoder's bit count
+     *  modulo BLE_LANE_QRING (frame quality over preamble + AA). */
+    float q_soft[BLE_LANE_QRING];
 } ble_lane_t;
 
 typedef struct {

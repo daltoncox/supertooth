@@ -241,6 +241,7 @@ static void ble_classify(ble_bitstream_decoder_t *dec)
     }
 
     dec->state = BLE_DEC_COLLECT_PDU;
+    dec->aa_end_bit = dec->bits_in - (dec->cand_bits - AA_END_BITS(dec));
 }
 
 /* ---------------------------------------------------------------------------
@@ -268,6 +269,7 @@ static void ble_emit_frame(ble_bitstream_decoder_t *dec)
     f->access_address = dec->access_address;
     f->crc_init = dec->is_data_candidate ? 0u : BLE_CRC_INIT_ADV;
     f->raw_pdu_bytes = (uint16_t)frame_bytes;
+    f->aa_end_bit = dec->aa_end_bit;
 }
 
 /* ---------------------------------------------------------------------------
@@ -379,6 +381,7 @@ ble_status_t ble_bitstream_decoder_push_bit(ble_bitstream_decoder_t *dec, uint8_
         return BLE_ERROR;
 
     uint8_t b = bit ? 1u : 0u;
+    dec->bits_in++;
 
     /* Fast path for the (overwhelmingly common) idle search: fewer than 8
      * bits are buffered, all in cand[0]. Same result as the generic

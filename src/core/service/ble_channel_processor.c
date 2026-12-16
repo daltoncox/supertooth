@@ -1,5 +1,6 @@
 #include "ble_channel_processor.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -17,6 +18,31 @@ static void lane_init(ble_lane_t *lane, uint8_t channel_number,
     lane->prev_state = BLE_SEARCHING;
     lane->decimation = decimation;
     lane->dec_div = 1u;
+}
+
+/* Fill @p f's quality fields from @p lane's ring: the preamble + AA
+ * symbols, which end at decoder bit f->aa_end_bit. Left invalid when they
+ * have already left the ring. */
+static void lane_fill_quality(const ble_lane_t *lane, ble_frame_t *f)
+{
+    const uint64_t w = (uint64_t)lane->decoder.pre_bits + BLE_AA_BITS;
+    const uint64_t now = lane->decoder.bits_in;
+    if (f->aa_end_bit < w || f->aa_end_bit > now ||
+        now - (f->aa_end_bit - w) > BLE_LANE_QRING)
+        return;
+
+    float s1 = 0.0f, s2 = 0.0f;
+    for (uint64_t b = f->aa_end_bit - w; b < f->aa_end_bit; b++)
+    {
+        const float a = lane->q_soft[b % BLE_LANE_QRING];
+        s1 += a;
+        s2 += a * a;
+    }
+    const float mean = s1 / (float)w;
+    const float var = s2 / (float)w - mean * mean;
+    f->dev = mean;
+    f->dev_cv = mean > 0.0f ? sqrtf(var > 0.0f ? var : 0.0f) / mean : 0.0f;
+    f->quality_valid = 1u;
 }
 
 /* Lane-sample index of RF sample @p radio, and RF sample of lane sample
@@ -157,6 +183,7 @@ static void lane_emit(ble_channel_processor_t *proc, ble_lane_t *lane,
     ble_event_t event;
     if (ble_bitstream_decoder_get_frame(&lane->decoder, &event.frame) != 0)
         return;
+    lane_fill_quality(lane, &event.frame);
     lane_submit(proc, lane, &event, lane->has_pkt_start, lane->pkt_start_decim,
                 samples, count, base_radio, end_sample);
 }
@@ -190,10 +217,15 @@ static void lane_process(ble_channel_processor_t *proc, ble_lane_t *lane,
         if (n > GFSK_DEMOD_CHUNK_SYMBOLS)
             n = GFSK_DEMOD_CHUNK_SYMBOLS;
         const float complex *x = &samples[s0 * GFSK_DEMOD_SAMPLES_PER_SYMBOL];
-        if (coded)
-            gfsk_demod_execute_soft(&lane->demod, x, n, bits, soft);
-        else
-            gfsk_demod_execute(&lane->demod, x, n, bits);
+        gfsk_demod_execute_soft(&lane->demod, x, n, bits, soft);
+
+        if (lane->framer)
+        {
+            /* |soft| ring, indexed by the decoder bit each symbol becomes. */
+            const uint64_t b0 = lane->decoder.bits_in;
+            for (unsigned int j = 0u; j < n; j++)
+                lane->q_soft[(b0 + j) % BLE_LANE_QRING] = fabsf(soft[j]);
+        }
 
         for (unsigned int j = 0u; j < n; j++)
         {

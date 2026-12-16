@@ -558,6 +558,9 @@ static void test_rescan_swallowed_packet(void)
         TEST_ASSERT(f->kind == BLE_FRAME_DATA);
         TEST_ASSERT(f->access_address == AA_DATA);
         TEST_ASSERT(f->raw_pdu_bytes == (2u + 8u + 3u));
+        /* Found by rescanning buffered bits, yet stamped with the bit
+         * count just past its own AA: preamble at 64, AA ends at 104. */
+        TEST_ASSERT(f->aa_end_bit == 64u + 8u + 32u);
     }
 }
 
@@ -934,6 +937,7 @@ static void test_le2m_framing(void)
     {
         TEST_ASSERT(f->phy == RECEIVER_PHY_LE_2M);
         TEST_ASSERT(f->raw_pdu_bytes == 2u + sizeof(payload) + 3u);
+        TEST_ASSERT(f->aa_end_bit == 37u + 16u + 32u);
         ble_packet_t pkt;
         ble_frame_t fr = *f;
         fr.crc_init = INIT_DATA;

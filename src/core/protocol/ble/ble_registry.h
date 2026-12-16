@@ -57,6 +57,15 @@ extern "C" {
 /** Frames an AA must accumulate before it earns an (unconfirmed) connection
  * slot; two frames agreeing on the CRCInit promote and confirm at once. */
 #define BLE_REGISTRY_PROMOTE_THRESHOLD 3u
+/** Junk gate on preamble + AA demodulator quality (ble_frame_t.dev /
+ * dev_cv): a data frame whose AA has no confirmed or seeded link is dropped
+ * when both exceed these. Noise gives large, erratic phase steps; real
+ * GFSK, even with an unusually wide deviation, gives steady ones. Tuned on
+ * three capture replays (le + hybrid): accepted frames are unchanged, ~0.02 %
+ * of CRC-valid frames fall inside it, and it removes 86-97 % of junk frames
+ * (first-sight inserts -95 %). SUPERTOOTH_LE_FEATURES=1 logs the features. */
+#define BLE_JUNK_DEV_MAX 1.2f
+#define BLE_JUNK_DEV_CV_MAX 0.4f
 /** Candidate source for a CONNECT_IND seed: matches any data packet. */
 #define BLE_CAND_SRC_SEED UINT64_MAX
 
@@ -140,6 +149,8 @@ typedef struct {
     unsigned long confirmed_seed;      /**< confirmed against a CONNECT_IND */
     unsigned long ghost_aa_merged;     /**< AA bit-error frames folded into
                                             their confirmed link */
+    unsigned long junk_gated;          /**< unknown-AA frames dropped by the
+                                            BLE_JUNK_* quality gate */
     double confirm_latency_sum_s;      /**< first sighting -> confirm */
     double confirm_latency_max_s;
     unsigned long confirm_latency_n;

@@ -717,6 +717,13 @@ static int submit_advertising(ble_registry_t *r, const ble_event_t *event)
     return 1;
 }
 
+/* True when @p f's preamble + AA demodulated like noise (BLE_JUNK_*). */
+static bool frame_looks_junk(const ble_frame_t *f)
+{
+    return f->quality_valid && f->dev > BLE_JUNK_DEV_MAX &&
+           f->dev_cv > BLE_JUNK_DEV_CV_MAX;
+}
+
 static int submit_data(ble_registry_t *r, ble_event_t *event,
                        ble_connection_snapshot_t *touched_out)
 {
@@ -763,6 +770,20 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
                 event->frame.access_address = parent->link.access_address;
                 r->stats.ghost_aa_merged++;
             }
+        }
+    }
+    /* Junk gate: a frame with noise-like preamble + AA demodulation and no
+     * confirmed or seeded link to check its CRC against never enters the
+     * first-sight table (CRC alone decides on known links). */
+    if (frame_looks_junk(&event->frame))
+    {
+        const ble_connection_t *known = conn_find(r, event->frame.access_address);
+        if (!known || (known->link.state != BLE_CONNECTION_CONFIRMED &&
+                       !known->link.has_seed))
+        {
+            r->stats.junk_gated++;
+            UNLOCK(r);
+            return 0;
         }
     }
     ble_connection_t *c = conn_acquire_data(r, event->frame.access_address,
