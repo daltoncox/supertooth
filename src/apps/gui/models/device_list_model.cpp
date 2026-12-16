@@ -561,6 +561,8 @@ QVariantList DeviceListModel::detailFor(int index) const
         else
             add(QStringLiteral("CRC Init candidates"),
                 QVariant::fromValue(r.crcInitCandidates));
+        add(QStringLiteral("PHYs"),
+            r.phyMix.isEmpty() ? QStringLiteral("--") : r.phyMix);
     }
 
     return out;

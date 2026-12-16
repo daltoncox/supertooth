@@ -44,6 +44,7 @@ struct backend_session
     int                 enforce_crc;   /* drop BLE frames whose CRC fails */
     uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
     int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
+    unsigned int        le_phys;       /* LE_PHY_MASK_*, 0 = all */
     unsigned int        probes;             /* SESSION_PROBE_* */
     unsigned int        discover_interval_s;
     int                 hci_dev;
@@ -1098,6 +1099,17 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
         session->full_clock_solving = on ? 1 : 0;
 }
 
+_Static_assert(BACKEND_LE_PHY_1M == LE_PHY_MASK_1M &&
+                   BACKEND_LE_PHY_2M == LE_PHY_MASK_2M &&
+                   BACKEND_LE_PHY_CODED == LE_PHY_MASK_CODED,
+               "backend LE PHY mask mirrors LE_PHY_MASK_*");
+
+void backend_session_set_le_phys(backend_session_t *session, unsigned int mask)
+{
+    if (session)
+        session->le_phys = mask & LE_PHY_MASK_ALL;
+}
+
 void backend_session_set_active_info(backend_session_t *session, int probe_names,
                                      int probe_extended, int probe_discoverable,
                                      int page_discoverable,
@@ -1277,7 +1289,8 @@ int backend_session_run_ble(backend_session_t *session,
     if (bottom_le_rf + le_channel_count > BLE_RF_CHANNEL_COUNT)
         le_channel_count = BLE_RF_CHANNEL_COUNT - bottom_le_rf;
 
-    session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
+    session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc,
+                                     .phys = session->le_phys };
     session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
     return backend_session_tune_and_run(session, SESSION_REF_BLE, bottom_le_rf,
                                         le_channel_count);
@@ -1329,7 +1342,8 @@ int backend_session_run_hybrid(backend_session_t *session,
     backend_enable_active_info(session);
     if (enable_ble)
     {
-        session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
+        session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc,
+                                     .phys = session->le_phys };
         session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
     }
     return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
@@ -1525,6 +1539,7 @@ size_t backend_session_poll_entities(backend_session_t *session,
         e->crc_init = lp[i].crc_init;
         e->crc_init_confirmed = lp[i].crc_init_confirmed;
         e->crc_init_candidates = lp[i].candidate_count;
+        ble_format_phy_mix(lp[i].phy_packets, e->phy_mix, sizeof(e->phy_mix));
         e->lt_slot = DEVICE_LIST_LT_NONE;
     }
 

@@ -515,6 +515,11 @@ static void fill_connection_snapshot(const ble_registry_t *r,
     s->state = (int)e->state;
     s->device_id_central = c->device_id_central;
     s->device_id_peripheral = c->device_id_peripheral;
+    memcpy(s->phy_packets, c->phy_packets, sizeof(s->phy_packets));
+    s->last_phy = c->phy_packets[0] + c->phy_packets[1] + c->phy_packets[2] +
+                          c->phy_packets[3]
+                      ? c->last_phy
+                      : -1;
 }
 
 /* ---------------------------------------------------------------------------
@@ -636,6 +641,23 @@ static int submit_data(ble_registry_t *r, ble_event_t *event,
             c->first_sample = sample;
         accepted = gate_data_pdu(r, c, pdu, pdu_bytes, rx_crc, cand, sample,
                                  event->meta.radio_sample_rate_hz, &crc_init);
+        if (accepted)
+        {
+            int slot = -1;
+            switch (event->frame.phy)
+            {
+            case RECEIVER_PHY_LE_1M:       slot = BLE_CONN_PHY_1M; break;
+            case RECEIVER_PHY_LE_2M:       slot = BLE_CONN_PHY_2M; break;
+            case RECEIVER_PHY_LE_CODED_S8: slot = BLE_CONN_PHY_S8; break;
+            case RECEIVER_PHY_LE_CODED_S2: slot = BLE_CONN_PHY_S2; break;
+            default: break;
+            }
+            if (slot >= 0)
+            {
+                c->phy_packets[slot]++;
+                c->last_phy = (int)event->frame.phy;
+            }
+        }
         c->last_seen_ms = now_ms();
         packet_rate_add(&c->rate, c->last_seen_ms / 1000u);
         if (!isnan(event->meta.rssi_dbr))

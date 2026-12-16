@@ -297,7 +297,15 @@ typedef struct {
 
     uint64_t device_id_central;    /**< CONNECT_IND initiator's device row */
     uint64_t device_id_peripheral; /**< CONNECT_IND advertiser's device row */
+
+    /** CRC-valid packets per PHY: LE 1M, LE 2M, Coded S=8, Coded S=2
+     *  (BLE_CONN_PHY_*). A link that switched PHY shows both. */
+    unsigned long phy_packets[4];
+    int last_phy;                  /**< receiver_phy_t of the last valid
+                                        packet, -1 before the first */
 } ble_connection_snapshot_t;
+
+enum { BLE_CONN_PHY_1M = 0, BLE_CONN_PHY_2M, BLE_CONN_PHY_S8, BLE_CONN_PHY_S2 };
 
 #ifdef __cplusplus
 }

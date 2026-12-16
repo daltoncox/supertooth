@@ -71,6 +71,7 @@ struct RunConfig
     bool enforceCrc;
     unsigned int acErrors;
     bool fullClockSolving;
+    unsigned int lePhys;
     bool probeNames;
     bool probeExtended;
     bool probeDiscoverable;
@@ -93,6 +94,7 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.enforceCrc = c.value("enforceCrc", true).toBool();
     r.acErrors = (unsigned int)qMax(0, c.value("acErrors", 0).toInt());
     r.fullClockSolving = c.value("fullClockSolving", true).toBool();
+    r.lePhys = (unsigned int)c.value("lePhys", 0).toInt();
     r.probeNames = c.value("probeNames", false).toBool();
     r.probeExtended = c.value("probeExtended", false).toBool();
     r.probeDiscoverable = c.value("probeDiscoverable", false).toBool();
@@ -181,6 +183,7 @@ bool ReceiverController::start(const QVariantMap &config)
 
     backend_session_set_ac_errors(m_session, cfg.acErrors);
     backend_session_set_full_clock_solving(m_session, cfg.fullClockSolving ? 1 : 0);
+    backend_session_set_le_phys(m_session, cfg.lePhys);
     backend_session_set_active_info(m_session, cfg.probeNames ? 1 : 0,
                                     cfg.probeExtended ? 1 : 0,
                                     cfg.probeDiscoverable ? 1 : 0,

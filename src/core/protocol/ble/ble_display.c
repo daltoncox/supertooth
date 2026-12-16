@@ -43,6 +43,27 @@ const char *ble_pdu_type_desc(uint8_t pdu_type)
     }
 }
 
+void ble_format_phy_mix(const unsigned long phy_packets[4], char *out,
+                        size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    static const char *const names[4] = {"1M", "2M", "Coded S=8", "Coded S=2"};
+    size_t len = 0u;
+    out[0] = '\0';
+    for (unsigned int i = 0u; phy_packets && i < 4u; i++)
+    {
+        if (!phy_packets[i] || len >= cap)
+            continue;
+        int w = snprintf(out + len, cap - len, "%s%s %lu", len ? ", " : "",
+                         names[i], phy_packets[i]);
+        if (w > 0)
+            len += (size_t)w;
+    }
+    if (!len)
+        snprintf(out, cap, "--");
+}
+
 const char *ble_llid_name(uint8_t llid)
 {
     switch (llid & BLE_DATA_HDR_LLID_MASK)

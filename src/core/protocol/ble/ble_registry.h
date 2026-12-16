@@ -106,6 +106,8 @@ typedef struct {
     packet_rate_t rate;         /**< by wall-clock second */
     uint64_t first_sample;      /**< capture sample of first sighting */
     uint32_t sample_rate_hz;    /**< capture rate (for confirm latency) */
+    unsigned long phy_packets[4]; /**< CRC-valid packets, BLE_CONN_PHY_* */
+    int last_phy;               /**< receiver_phy_t, -1 before the first */
 } ble_connection_t;
 
 /** One first-sight table entry (count == 0: empty). */

@@ -22,6 +22,18 @@ Rectangle {
     // Recover each piconet's full clock and AFH map from its hop sequence.
     // Default on, matching the CLI's --full-clock-solving default.
     property bool fullClockSolving: true
+    // LE PHYs to receive (all on by default, matching --le-phy). LE 2M
+    // needs the LE mode's 4 Msps channels; hybrid sessions skip it.
+    property bool le1m: true
+    property bool le2m: true
+    property bool leCoded: true
+    // Mask sent to the session: 2M dropped outside LE mode, and 1M if that
+    // leaves nothing (2M only, then switched to hybrid).
+    readonly property int lePhys: {
+        var m = (le1m ? 1 : 0) | (le2m && sessionTypeIndex === 1 ? 2 : 0) |
+                (leCoded ? 4 : 0)
+        return m !== 0 ? m : 1
+    }
     // Active Info Collection: once a piconet central's UAP is known, ask it
     // over a local Bluetooth adapter for its name (no privileges needed)
     // and/or its LMP version, manufacturer and features (needs privileges:
@@ -184,6 +196,7 @@ Rectangle {
             enforceCrc: enforceCrc,
             acErrors: acErrors,
             fullClockSolving: fullClockSolving,
+            lePhys: lePhys,
             probeNames: probeNames && hciAdapters.length > 0,
             probeExtended: probeExtended && hciAdapters.length > 0,
             probeDiscoverable: probeDiscoverable && hciAdapters.length > 0,
@@ -800,6 +813,49 @@ Rectangle {
                         text: checked ? qsTr("On") : qsTr("Off")
 
                         onToggled: root.enforceCrc = checked
+                    }
+
+                    Label {
+                        text: qsTr("PHYs")
+                        color: "#cccccc"
+                    }
+
+                    RowLayout {
+                        spacing: 4
+                        enabled: !root.running && root.sessionTypeIndex !== 2
+
+                        // At least one PHY stays on: unchecking the last
+                        // one is refused.
+                        CheckBox {
+                            text: qsTr("1M")
+                            checked: root.le1m
+                            onToggled: {
+                                if (!checked && !root.le2m && !root.leCoded)
+                                    checked = true
+                                root.le1m = checked
+                            }
+                        }
+                        CheckBox {
+                            text: qsTr("2M")
+                            checked: root.le2m
+                            enabled: root.sessionTypeIndex === 1
+                            ToolTip.visible: hovered && !enabled
+                            ToolTip.text: qsTr("LE 2M needs the LE mode")
+                            onToggled: {
+                                if (!checked && !root.le1m && !root.leCoded)
+                                    checked = true
+                                root.le2m = checked
+                            }
+                        }
+                        CheckBox {
+                            text: qsTr("Coded")
+                            checked: root.leCoded
+                            onToggled: {
+                                if (!checked && !root.le1m && !root.le2m)
+                                    checked = true
+                                root.leCoded = checked
+                            }
+                        }
                     }
 
                     // Takes the leftover height so the controls stay packed

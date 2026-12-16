@@ -54,6 +54,7 @@ public:
      *  - enforceCrc   drop LE frames whose CRC fails (true)
      *  - acErrors     max BR/EDR access-code bit errors (0 = strict)
      *  - fullClockSolving  BR/EDR full clock + AFH map from hops (true)
+     *  - lePhys            LE PHY mask, BACKEND_LE_PHY_* (0 = all)
      *  - probeNames   ask piconet centrals for their name over a local
      *                 adapter (false; no privileges needed)
      *  - probeExtended  also read LMP version / manufacturer / features

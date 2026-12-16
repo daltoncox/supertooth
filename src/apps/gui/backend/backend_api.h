@@ -290,6 +290,11 @@ void backend_set_debug(int on);
  *  the next run; on by default. */
 void backend_session_set_full_clock_solving(backend_session_t *session, int on);
 
+/** LE PHYs to receive in the next run: a mask of BACKEND_LE_PHY_* (0 =
+ *  all). LE 2M needs the BLE-only mode; hybrid sessions ignore it. */
+enum { BACKEND_LE_PHY_1M = 1, BACKEND_LE_PHY_2M = 2, BACKEND_LE_PHY_CODED = 4 };
+void backend_session_set_le_phys(backend_session_t *session, unsigned int mask);
+
 /** Inquiry intervals offered for @p discover_interval_s (seconds). */
 #define BACKEND_DISCOVER_INTERVALS {10, 30, 60, 120, 300}
 #define BACKEND_DISCOVER_INTERVAL_DEFAULT_S 30

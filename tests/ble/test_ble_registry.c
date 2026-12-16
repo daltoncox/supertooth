@@ -14,6 +14,7 @@
 #include "ble_codec.h"
 #include "bt_bits.h"
 #include "ble_registry.h"
+#include "ble_display.h"
 #include "device_models.h"
 #include "test_assert.h"
 
@@ -507,8 +508,45 @@ static void test_pending_cap_and_lru_eviction(void)
     }
 }
 
+/* Per-PHY counts follow a link through a PHY switch (1M -> 2M); frames
+ * that fail the CRC gate are not counted. */
+static void test_phy_counts(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t aa = 0x5065AB12u, init = 0x123456u;
+    ble_connection_snapshot_t s;
+    confirm_aa(&r, aa, init);   /* 1 accepted at 1M (the confirming one) */
+    TEST_ASSERT(find_conn(&r, aa, &s));
+    TEST_ASSERT(s.phy_packets[BLE_CONN_PHY_1M] == 1u);
+    TEST_ASSERT(s.last_phy == (int)RECEIVER_PHY_LE_1M);
+
+    ble_event_t ev;
+    const uint8_t payload[3] = {1u, 2u, 3u};
+    for (unsigned int i = 0u; i < 3u; i++)
+    {
+        make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), init);
+        ev.frame.phy = RECEIVER_PHY_LE_2M;
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+    }
+    make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), init);
+    ev.frame.phy = RECEIVER_PHY_LE_2M;
+    corrupt_crc(&ev, 1u);
+    TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+
+    TEST_ASSERT(find_conn(&r, aa, &s));
+    TEST_ASSERT(s.phy_packets[BLE_CONN_PHY_1M] == 1u);
+    TEST_ASSERT(s.phy_packets[BLE_CONN_PHY_2M] == 3u);
+    TEST_ASSERT(s.last_phy == (int)RECEIVER_PHY_LE_2M);
+    char mix[64];
+    ble_format_phy_mix(s.phy_packets, mix, sizeof(mix));
+    TEST_ASSERT(strcmp(mix, "1M 1, 2M 3") == 0);
+    ble_registry_free(&r);
+}
+
 int main(void)
 {
+    test_phy_counts();
     test_guards();
     test_adv_ingest_and_device();
     test_enforce_crc();
