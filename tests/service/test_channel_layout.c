@@ -502,7 +502,8 @@ static void test_wideband_windows(void)
         session_destroy(&s);
     }
 
-    /* Hybrid: 1 MHz grid at 2 Msps, so no LE 2M even when requested. */
+    /* Hybrid: 1 MHz grid at 2 Msps; LE 2M runs on three bins rebuilt at
+     * 4 Msps (the 1M lane keeps the 2 Msps bin). */
     {
         session_t s;
         memset(&s, 0, sizeof(s));
@@ -513,9 +514,14 @@ static void test_wideband_windows(void)
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
         CHECK_U64("hybrid has BLE", ble_n > 0u, 1u);
         for (size_t i = 0u; i < ble_n; i++)
-            CHECK_U64("hybrid no 2M lane", s.ble_channels[i].lane_2m.enabled, 0u);
-        CHECK_U64("hybrid phys", session_ble_phys(&s),
-                  LE_PHY_MASK_1M | LE_PHY_MASK_CODED);
+        {
+            CHECK_U64("hybrid 2M lane", s.ble_channels[i].lane_2m.enabled, 1u);
+            CHECK_U64("hybrid 2M synthesized", s.ble_channels[i].synth_2m, 1u);
+            CHECK_U64("hybrid 1M lane decimation",
+                      s.ble_channels[i].lane_1m.decimation,
+                      s.ble_channels[i].rx.decimation);
+        }
+        CHECK_U64("hybrid phys", session_ble_phys(&s), LE_PHY_MASK_ALL);
         session_destroy(&s);
     }
 

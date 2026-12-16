@@ -12,7 +12,8 @@
  *  - BLE-only, all PHYs: 2 MHz grid at 4 Msps (stride 1); every PHY must
  *    decode, each frame intact, once, on the right channel, with its PHY;
  *  - BLE-only, --le-phy 1m: no 2M or Coded frames at all;
- *  - hybrid: 1 MHz grid, so 1M and Coded decode and 2M does not.
+ *  - hybrid: 1 MHz grid; 1M and Coded read their bin, 2M a 4 Msps stream
+ *    rebuilt from three adjacent bins (dsp/bin_synth.h).
  */
 #include <complex.h>
 #include <math.h>
@@ -290,7 +291,7 @@ int main(void)
           got[K_1M], got_1m_all);
 
     run_scenario(path, "hybrid all PHYs", 0, LE_PHY_MASK_ALL, got);
-    CHECK(got[K_2M] == 0u, "hybrid: 2M decoded (%u)", got[K_2M]);
+    CHECK(got[K_2M] * 4u >= n, "hybrid 2M: %u/%u (want >= 25%%)", got[K_2M], n);
     CHECK(got[K_S8] * 10u >= n * 9u, "hybrid S=8: %u/%u", got[K_S8], n);
     CHECK(got[K_1M] * 4u >= n, "hybrid 1M: %u/%u", got[K_1M], n);
     CHECK(got[K_S2] * 2u >= n, "hybrid S=2: %u/%u", got[K_S2], n);

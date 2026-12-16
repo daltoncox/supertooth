@@ -6,11 +6,15 @@
  *  - the 1 Msym/s lane (2 samples/symbol at 2 Msps): the LE 1M framer
  *    and/or the LE Coded receiver, which reads the same demodulator's soft
  *    symbols (Coded is 1 Msym/s GFSK too), and
- *  - the LE 2M lane (2 samples/symbol at 4 Msps), only when the reader
- *    delivers 4 Msps (BLE-only 2 MHz grid with channelizer ble_full_rate).
+ *  - the LE 2M lane (2 samples/symbol at 4 Msps). On a 4 Msps reader
+ *    (BLE-only 2 MHz grid with channelizer ble_full_rate) it reads the
+ *    stream directly; on a 2 Msps reader of 1 MHz bins (hybrid) it reads a
+ *    4 Msps stream rebuilt from this bin and its two neighbours of the same
+ *    block (dsp/bin_synth.h).
  * At 4 Msps the 1M lane reads every other sample, exactly the samples the
  * reader would have gathered at 2 Msps, so 1M output is bit-identical with
- * or without the 2M lane.
+ * or without the 2M lane; on 1 MHz bins the 1M and Coded lanes keep reading
+ * the bin itself.
  */
 #ifndef BLE_CHANNEL_PROCESSOR_H
 #define BLE_CHANNEL_PROCESSOR_H
@@ -21,6 +25,7 @@
 
 #include "ble_bitstream_decoder.h"
 #include "ble_coded_decoder.h"
+#include "bin_synth.h"
 #include "channel_rx.h"
 
 #ifdef __cplusplus
@@ -37,7 +42,9 @@ typedef struct {
     gfsk_demod_t demod;
     ble_bitstream_decoder_t decoder;
     ble_status_t prev_state;
-    unsigned int decimation;    /**< RF samples per lane sample */
+    unsigned int decimation;    /**< RF samples per lane sample, times dec_div */
+    unsigned int dec_div;       /**< 2 when the lane rate is not a whole
+                                     divisor of the RF rate (synthesized 2M) */
 
     /** Lane-sample index where the current packet's preamble search
      *  first matched (RSSI window start). */
@@ -63,10 +70,17 @@ typedef struct {
     bool full_rate;
     float complex *gather;
     size_t gather_cap;
+
+    /** 2 Msps reader of 1 MHz bins: the 2M lane runs on bins k-1..k+1
+     *  rebuilt at 4 Msps into wide[]. */
+    bool synth_2m;
+    bin_synth_t synth;
+    float complex *wide;
 } ble_channel_processor_t;
 
 /** Wire the lanes for @p phys (LE_PHY_MASK_*; 0 means LE 1M only) on top
- *  of the already configured reader. LE 2M runs only on a 4 Msps reader. */
+ *  of the already configured reader. LE 2M needs a 4 Msps reader or a
+ *  stride-1 view of a block with neighbour bins (1 MHz grid). */
 int ble_channel_processor_init(ble_channel_processor_t *proc,
                                uint16_t rf_channel_index,
                                collector_t *out, bool debug,

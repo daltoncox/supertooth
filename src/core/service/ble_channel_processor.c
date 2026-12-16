@@ -16,6 +16,20 @@ static void lane_init(ble_lane_t *lane, uint8_t channel_number,
     ble_bitstream_decoder_init_phy(&lane->decoder, channel_number, phy);
     lane->prev_state = BLE_SEARCHING;
     lane->decimation = decimation;
+    lane->dec_div = 1u;
+}
+
+/* Lane-sample index of RF sample @p radio, and RF sample of lane sample
+ * @p sample of a block starting at RF sample @p base. */
+static inline uint64_t lane_index(const ble_lane_t *lane, uint64_t radio)
+{
+    return radio * lane->dec_div / lane->decimation;
+}
+
+static inline uint64_t lane_radio(const ble_lane_t *lane, uint64_t base,
+                                  unsigned int sample)
+{
+    return base + (uint64_t)sample * lane->decimation / lane->dec_div;
 }
 
 int ble_channel_processor_init(ble_channel_processor_t *proc,
@@ -54,8 +68,28 @@ int ble_channel_processor_init(ble_channel_processor_t *proc,
         proc->coded_prev = BLE_SEARCHING;
         proc->coded_has_start = false;
     }
+    proc->synth_2m = false;
+    proc->wide = NULL;
     if ((phys & LE_PHY_MASK_2M) && proc->full_rate)
         lane_init(&proc->lane_2m, chan, RECEIVER_PHY_LE_2M, proc->rx.decimation);
+    else if ((phys & LE_PHY_MASK_2M) && proc->rx.reader.view_stride == 1u &&
+             proc->rx.reader.view_M >= 3u)
+    {
+        /* 1 MHz bins at 2 Msps: rebuild 4 Msps from three bins. */
+        const unsigned int cap =
+            SAMPLE_BLOCK_SAMPLE_CAPACITY / proc->rx.reader.view_M + 16u;
+        if (bin_synth_init(&proc->synth, cap) != 0)
+            return -1;
+        proc->wide = malloc(2u * cap * sizeof(*proc->wide));
+        if (!proc->wide)
+        {
+            bin_synth_free(&proc->synth);
+            return -1;
+        }
+        lane_init(&proc->lane_2m, chan, RECEIVER_PHY_LE_2M, proc->rx.decimation);
+        proc->lane_2m.dec_div = 2u;
+        proc->synth_2m = true;
+    }
 
     if (proc->full_rate && proc->lane_1m.enabled)
     {
@@ -73,6 +107,11 @@ void ble_channel_processor_destroy(ble_channel_processor_t *proc)
     if (!proc) return;
     sample_reader_destroy(&proc->rx.reader);
     free(proc->gather);
+    if (proc->synth_2m)
+    {
+        bin_synth_free(&proc->synth);
+        free(proc->wide);
+    }
     if (proc->coded_enabled)
         ble_coded_decoder_free(&proc->coded);
     memset(proc, 0, sizeof(*proc));
@@ -93,7 +132,7 @@ static void lane_submit(ble_channel_processor_t *proc, const ble_lane_t *lane,
     unsigned int end = 0u;
     if (has_start)
     {
-        uint64_t block_start_decim = base_radio / lane->decimation;
+        uint64_t block_start_decim = lane_index(lane, base_radio);
         if (start_decim > block_start_decim)
             start = (unsigned int)(start_decim - block_start_decim);
         end = end_sample + GFSK_DEMOD_SAMPLES_PER_SYMBOL;
@@ -103,7 +142,7 @@ static void lane_submit(ble_channel_processor_t *proc, const ble_lane_t *lane,
             start += RSSI_DEMOD_DELAY_SAMPLES;
     }
 
-    uint64_t radio_index = base_radio + (uint64_t)end_sample * lane->decimation;
+    uint64_t radio_index = lane_radio(lane, base_radio, end_sample);
     event->meta = channel_rx_metadata(
         &proc->rx, radio_index,
         ble_channel_number_for_rf(proc->rf_channel_index),
@@ -138,7 +177,7 @@ static void lane_process(ble_channel_processor_t *proc, ble_lane_t *lane,
                          const float complex *samples, unsigned int count,
                          uint64_t base_radio)
 {
-    const uint64_t block_start_decim = base_radio / lane->decimation;
+    const uint64_t block_start_decim = lane_index(lane, base_radio);
     const unsigned int num_bits = count / GFSK_DEMOD_SAMPLES_PER_SYMBOL;
     /* Demodulate a chunk at a time (bit scratch on the stack), then walk
      * its bits through the decoder. */
@@ -212,6 +251,22 @@ void ble_channel_processor_process_stream(ble_channel_processor_t *proc,
         else
             lane_process(proc, &proc->lane_1m, samples, count, base_radio);
     }
-    if (proc->lane_2m.enabled)
+    if (proc->lane_2m.enabled && !proc->synth_2m)
         lane_process(proc, &proc->lane_2m, samples, count, base_radio);
+    else if (proc->lane_2m.enabled)
+    {
+        const float complex *lo = sample_reader_view_row(&proc->rx.reader, -1);
+        const float complex *hi = sample_reader_view_row(&proc->rx.reader, 1);
+        if (!lo || !hi || count > proc->synth.cap)
+            return;
+        const uint64_t frame = base_radio / proc->rx.decimation;
+        if (bin_synth_execute(&proc->synth, lo, samples, hi, count, frame,
+                              proc->wide) != 0)
+            return;
+        /* wide[n] is the band at 4 Msps sample n - BIN_SYNTH_DELAY. */
+        const uint64_t delay =
+            (uint64_t)BIN_SYNTH_DELAY * proc->rx.decimation / 2u;
+        lane_process(proc, &proc->lane_2m, proc->wide, 2u * count,
+                     base_radio > delay ? base_radio - delay : 0u);
+    }
 }

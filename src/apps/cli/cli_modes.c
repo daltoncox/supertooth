@@ -99,14 +99,11 @@ typedef struct
 
 static cli_opts_t g_opts;
 
-/* "LE PHYs     : 1M, 2M, Coded"; LE 2M only runs in le mode (BLE-only
- * 2 MHz grid), so hybrid says so when it was asked for. */
+/* "LE PHYs     : 1M, 2M, Coded" */
 static void print_le_phys(const cli_mode_t *mode)
 {
+    (void)mode;
     unsigned int phys = g_opts.le_phys;
-    bool drop_2m = (phys & LE_PHY_MASK_2M) && mode_decodes_bredr(mode);
-    if (drop_2m)
-        phys &= ~LE_PHY_MASK_2M;
     printf("LE PHYs     :");
     const char *sep = " ";
     if (phys & LE_PHY_MASK_1M) { printf("%s1M", sep); sep = ", "; }
@@ -114,7 +111,7 @@ static void print_le_phys(const cli_mode_t *mode)
     if (phys & LE_PHY_MASK_CODED) { printf("%sCoded", sep); sep = ", "; }
     if (sep[0] == ' ')
         printf(" none");
-    printf("%s\n", drop_2m ? "  (2M needs le mode)" : "");
+    printf("\n");
 }
 /* Packets accepted for display (same filters in every view; the devices
  * view counts them without printing). Collector threads of both protocols

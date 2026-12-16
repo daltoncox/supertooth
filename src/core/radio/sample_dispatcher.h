@@ -183,4 +183,13 @@ int sample_reader_next(sample_reader_t *reader,
  */
 void sample_reader_release_held(sample_reader_t *reader);
 
+/**
+ * Row of bin (view_bin + @p offset) mod view_M in the block the last
+ * sample_reader_next() returned, for stride-1 channel views (a neighbour
+ * channel of the same block, zero copy). Its length is the count next()
+ * returned. NULL without a held block or for other views.
+ */
+const float complex *sample_reader_view_row(const sample_reader_t *reader,
+                                            int offset);
+
 #endif

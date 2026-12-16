@@ -156,6 +156,7 @@ target_include_directories(supertooth_hci PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/hci
 add_library(supertooth_core STATIC
     dsp/rssi_measurements.c
     dsp/rssi_measurements.h
+    dsp/bin_synth.c
     dsp/channelizer_bank.c
     dsp/channelizer_bank.h
     dsp/channelizer_slice.c

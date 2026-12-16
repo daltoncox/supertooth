@@ -22,18 +22,11 @@ Rectangle {
     // Recover each piconet's full clock and AFH map from its hop sequence.
     // Default on, matching the CLI's --full-clock-solving default.
     property bool fullClockSolving: true
-    // LE PHYs to receive (all on by default, matching --le-phy). LE 2M
-    // needs the LE mode's 4 Msps channels; hybrid sessions skip it.
+    // LE PHYs to receive (all on by default, matching --le-phy).
     property bool le1m: true
     property bool le2m: true
     property bool leCoded: true
-    // Mask sent to the session: 2M dropped outside LE mode, and 1M if that
-    // leaves nothing (2M only, then switched to hybrid).
-    readonly property int lePhys: {
-        var m = (le1m ? 1 : 0) | (le2m && sessionTypeIndex === 1 ? 2 : 0) |
-                (leCoded ? 4 : 0)
-        return m !== 0 ? m : 1
-    }
+    readonly property int lePhys: (le1m ? 1 : 0) | (le2m ? 2 : 0) | (leCoded ? 4 : 0)
     // Active Info Collection: once a piconet central's UAP is known, ask it
     // over a local Bluetooth adapter for its name (no privileges needed)
     // and/or its LMP version, manufacturer and features (needs privileges:
@@ -838,9 +831,6 @@ Rectangle {
                         CheckBox {
                             text: qsTr("2M")
                             checked: root.le2m
-                            enabled: root.sessionTypeIndex === 1
-                            ToolTip.visible: hovered && !enabled
-                            ToolTip.text: qsTr("LE 2M needs the LE mode")
                             onToggled: {
                                 if (!checked && !root.le1m && !root.leCoded)
                                     checked = true

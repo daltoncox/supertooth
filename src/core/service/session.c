@@ -1288,8 +1288,6 @@ unsigned int session_ble_phys(const session_t *session)
     if (!session || !session->ble_enabled)
         return 0u;
     unsigned int phys = session->ble_phys;
-    if (session->bredr_enabled)
-        phys &= ~LE_PHY_MASK_2M;
     if (session->ble_channel_count > 0u && session->ble_channels &&
         !session->ble_channels[0].lane_2m.enabled)
         phys &= ~LE_PHY_MASK_2M;

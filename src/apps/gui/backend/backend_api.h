@@ -291,7 +291,7 @@ void backend_set_debug(int on);
 void backend_session_set_full_clock_solving(backend_session_t *session, int on);
 
 /** LE PHYs to receive in the next run: a mask of BACKEND_LE_PHY_* (0 =
- *  all). LE 2M needs the BLE-only mode; hybrid sessions ignore it. */
+ *  all). */
 enum { BACKEND_LE_PHY_1M = 1, BACKEND_LE_PHY_2M = 2, BACKEND_LE_PHY_CODED = 4 };
 void backend_session_set_le_phys(backend_session_t *session, unsigned int mask);
 

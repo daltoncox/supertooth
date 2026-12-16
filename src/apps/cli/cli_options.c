@@ -307,8 +307,7 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
         fprintf(stderr, "\nLE Options:\n");
         usage_line("--enforce-crc on|off", "Drop LE frames whose CRC fails (default: on)");
         usage_line("--le-phy LIST",
-                   "LE PHYs to decode: comma list of 1m, 2m, coded, or all (default: all;");
-        usage_line("", "2m needs the le mode, it is not decoded in hybrid)");
+                   "LE PHYs to decode: comma list of 1m, 2m, coded, or all (default: all)");
     }
     fprintf(stderr, "\nOther Options:\n");
     usage_line("-V, --version", "Print version and exit");
