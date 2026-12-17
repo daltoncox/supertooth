@@ -51,6 +51,8 @@ struct backend_session
     char                hci_addr[18];  /* preferred: follows index changes */
     backend_status_fn   status_cb;
     void               *status_user;
+    backend_started_fn  started_cb;
+    void               *started_user;
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -1191,6 +1193,15 @@ static int backend_hci_dev_for_addr(const char *s)
     return hci_find_adapter(&a);
 }
 
+void backend_session_set_started_cb(backend_session_t *session,
+                                    backend_started_fn fn, void *user)
+{
+    if (!session)
+        return;
+    session->started_cb = fn;
+    session->started_user = user;
+}
+
 void backend_session_set_status_cb(backend_session_t *session,
                                    backend_status_fn fn, void *user)
 {
@@ -1280,7 +1291,11 @@ static int backend_session_begin(backend_session_t *bs, int input_type,
         .debug = g_gui_debug,
     };
     backend_resolve_gain(input_type, gain, &cfg.gain);
-    return session_init(bs->session, &cfg) == 0 ? 0 : -1;
+    if (session_init(bs->session, &cfg) != 0)
+        return -1;
+    /* session_init() clears the session: set the started hook after it. */
+    session_set_started_cb(bs->session, bs->started_cb, bs->started_user);
+    return 0;
 }
 
 /* Tune and run until stopped. */

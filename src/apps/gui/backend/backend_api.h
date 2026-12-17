@@ -324,6 +324,13 @@ typedef void (*backend_status_fn)(int ok, const char *message, void *user);
 void backend_session_set_status_cb(backend_session_t *session,
                                    backend_status_fn fn, void *user);
 
+/** Called once per run on the session worker thread when the radio is
+ *  streaming (after a possibly slow open/takeover); not called if the run
+ *  fails before that. */
+typedef void (*backend_started_fn)(void *user);
+void backend_session_set_started_cb(backend_session_t *session,
+                                    backend_started_fn fn, void *user);
+
 /** BR/EDR access-code bit errors accepted by the next run (0 = exact). */
 void backend_session_set_ac_errors(backend_session_t *session,
                                    unsigned int max_ac_errors);

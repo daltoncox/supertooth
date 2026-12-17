@@ -34,12 +34,20 @@ class ReceiverController : public QObject
     Q_OBJECT
     QML_ELEMENT
     Q_PROPERTY(bool running READ running NOTIFY runningChanged)
+    // Transitions, for the Start/Stop button's spinner: starting = from
+    // start() until the radio streams (a BirriaSDR takeover or a bladeRF
+    // open takes seconds); stopping = from stop() until the radio is torn
+    // down. running() stays true through both.
+    Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
+    Q_PROPERTY(bool stopping READ stopping NOTIFY stoppingChanged)
 
 public:
     explicit ReceiverController(QObject *parent = nullptr);
     ~ReceiverController() override;
 
     bool running() const { return m_running; }
+    bool starting() const { return m_starting; }
+    bool stopping() const { return m_stopping; }
 
     /**
      * Start a capture session. @p config keys (missing keys take the
@@ -85,6 +93,8 @@ signals:
     void frameDecoded(const QVariantMap &row);
     void devicesUpdated(const QVariantList &entities);
     void runningChanged();
+    void startingChanged();
+    void stoppingChanged();
     void errorOccurred(const QString &message);
     /** The radio could not be used: no device to start on, or the session
      *  failed before capturing (open/configure/start). Emitted alongside
@@ -97,18 +107,23 @@ signals:
 private:
     static void rowTrampoline(const backend_row_t *row, void *user);
     static void statusTrampoline(int ok, const char *message, void *user);
+    static void startedTrampoline(void *user);
     // Runs on the worker thread; builds a QVariantMap and emits frameDecoded().
     void handleRow(const backend_row_t *row);
     // Runs on the main thread once the worker has finished; joins the worker
     // and releases the session, then flips running() to false.
     void onFinish(int result);
     void setRunning(bool running);
+    void setStarting(bool starting);
+    void setStopping(bool stopping);
     // 1 Hz poll: snapshot the core trackers and emit devicesUpdated().
     void pollDevices();
 
     backend_session_t *m_session = nullptr;
     std::unique_ptr<std::thread> m_thread;
     bool m_running = false;
+    bool m_starting = false;
+    bool m_stopping = false;
     QTimer m_poll;
 };
 

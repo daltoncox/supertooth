@@ -57,6 +57,22 @@ void ReceiverController::setRunning(bool running)
     emit runningChanged();
 }
 
+void ReceiverController::setStarting(bool starting)
+{
+    if (m_starting == starting)
+        return;
+    m_starting = starting;
+    emit startingChanged();
+}
+
+void ReceiverController::setStopping(bool stopping)
+{
+    if (m_stopping == stopping)
+        return;
+    m_stopping = stopping;
+    emit stoppingChanged();
+}
+
 namespace {
 
 /** Parsed start() configuration (see ReceiverController::start). */
@@ -212,6 +228,7 @@ bool ReceiverController::start(const QVariantMap &config)
                                     cfg.discoverInterval,
                                     cfg.hciDev, cfg.hciAddr.toUtf8().constData());
     backend_session_set_status_cb(m_session, &statusTrampoline, this);
+    backend_session_set_started_cb(m_session, &startedTrampoline, this);
 
     /* A prior run's worker is always joined and released by onFinish() before
      * running() flips back to false, so nothing should be pending here. Guard
@@ -258,6 +275,7 @@ bool ReceiverController::start(const QVariantMap &config)
         }, Qt::QueuedConnection);
     });
 
+    setStarting(true);
     setRunning(true);
     m_poll.start();
     return true;
@@ -268,6 +286,11 @@ void ReceiverController::stop()
     qCInfo(lcSession) << "stop() requested; running=" << m_running;
     if (m_session)
         backend_session_request_stop(m_session);
+    if (m_running)
+    {
+        setStarting(false);
+        setStopping(true);
+    }
     /* The worker observes the stop request within its 50 ms poll, tears the
      * radio down inside session_run(), then posts onFinish(); running() stays
      * true until that queued onFinish() runs on the main thread. */
@@ -296,6 +319,8 @@ void ReceiverController::onFinish(int result)
     if (old_session)
         backend_session_destroy(old_session);
 
+    setStarting(false);
+    setStopping(false);
     setRunning(false);
     if (result != 0)
     {
@@ -315,6 +340,20 @@ void ReceiverController::onFinish(int result)
     {
         qCInfo(lcSession) << "receiver session stopped cleanly";
     }
+}
+
+/* static */ void ReceiverController::startedTrampoline(void *user)
+{
+    auto *self = static_cast<ReceiverController *>(user);
+    if (!self)
+        return;
+    /* Worker thread: hop to the main thread. Queued like onFinish(), so it
+     * runs before it, and a stop requested meanwhile has already cleared
+     * starting (setStarting(false) is then a no-op). */
+    QMetaObject::invokeMethod(self, [self]() {
+        if (!self->m_stopping)
+            self->setStarting(false);
+    }, Qt::QueuedConnection);
 }
 
 /* static */ void ReceiverController::statusTrampoline(int ok, const char *message,

@@ -158,6 +158,15 @@ void session_set_bredr_remote_info_cb(session_t *session,
     session->remote_info_user = user;
 }
 
+void session_set_started_cb(session_t *session, session_started_fn cb,
+                            void *user)
+{
+    if (!session)
+        return;
+    session->started_cb = cb;
+    session->started_user = user;
+}
+
 void session_set_bredr_discovered_cb(session_t *session,
                                      session_bredr_discovered_fn cb, void *user)
 {
@@ -1013,6 +1022,8 @@ int session_run(session_t *session)
         session_destroy(session);
         return result;
     }
+    if (session->started_cb)
+        session->started_cb(session->started_user);
 
     session_wait_for_end(session);
     /* Only file replay finishes by itself; a live radio that does has

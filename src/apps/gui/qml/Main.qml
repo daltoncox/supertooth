@@ -67,6 +67,16 @@ ApplicationWindow {
         property: "playing"
         value: receiverController.running
     }
+    Binding {
+        target: sidebar
+        property: "busy"
+        value: receiverController.starting || receiverController.stopping
+    }
+    Binding {
+        target: sidebar
+        property: "stopping"
+        value: receiverController.stopping
+    }
 
     RowLayout {
         anchors.fill: parent

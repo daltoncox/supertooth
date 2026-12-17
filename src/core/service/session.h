@@ -41,6 +41,8 @@ typedef void (*session_bredr_remote_info_fn)(uint32_t lap, uint8_t uap,
                                              void *user);
 /** A discoverable device found by inquiry for the first time. */
 typedef void (*session_bredr_discovered_fn)(const bredr_discovered_t *d, void *user);
+/** The radio is open, configured and streaming (session_run()'s thread). */
+typedef void (*session_started_fn)(void *user);
 
 typedef struct {
     radio_device_type_t device_type;
@@ -217,6 +219,8 @@ typedef struct session {
     void                *remote_info_user;
     session_bredr_discovered_fn discovered_cb;
     void                *discovered_user;
+    session_started_fn   started_cb;
+    void                *started_user;
     /* This machine's adapters (session_enable_bredr()): their piconets are
      * labelled and UAP-seeded by the registry, and never probed. */
     uint32_t             local_laps[BREDR_REGISTRY_MAX_LOCAL];
@@ -299,6 +303,13 @@ void session_set_bredr_remote_info_cb(session_t *session,
  *  session_run(). */
 void session_set_bredr_discovered_cb(session_t *session,
                                      session_bredr_discovered_fn cb, void *user);
+
+/** Be told once the radio is streaming: session_run() calls @p cb on its own
+ *  thread after the radio opened, configured and started (a takeover or a
+ *  slow device open can take seconds), not when the run fails before that.
+ *  Call after session_init(), before session_run(). */
+void session_set_started_cb(session_t *session, session_started_fn cb,
+                            void *user);
 
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
