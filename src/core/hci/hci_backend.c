@@ -4,6 +4,7 @@
  */
 
 #include "hci_backend.h"
+#include "priv_helper.h"
 
 #include <errno.h>
 #include <stdatomic.h>
@@ -17,13 +18,11 @@
 #include <linux/capability.h>
 #include <poll.h>
 #include <signal.h>
-#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
-extern char **environ;
 #endif
 
 struct hci_backend {
@@ -84,9 +83,7 @@ int hci_have_net_raw(void)
 
 static double mono_ms(void)
 {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+    return priv_helper_mono_ms();
 }
 
 static int backend_cancelled(void *user)
@@ -100,149 +97,32 @@ static int backend_cancelled(void *user)
 static int read_full(hci_backend_t *b, int fd, void *buf, size_t n,
                      int timeout_ms, int grace_ms)
 {
-    uint8_t *p = (uint8_t *)buf;
-    double start = mono_ms(), cancel_at = 0.0;
-    while (n > 0u)
-    {
-        double now = mono_ms();
-        if (timeout_ms >= 0 && now - start > timeout_ms)
-            return -1;
-        if (b && atomic_load(&b->cancel))
-        {
-            if (cancel_at == 0.0)
-                cancel_at = now;
-            else if (now - cancel_at > grace_ms)
-                return -1;
-        }
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int r = poll(&pfd, 1, 200);
-        if (r < 0 && errno != EINTR)
-            return -1;
-        if (r <= 0)
-            continue;
-        ssize_t got = read(fd, p, n);
-        if (got == 0)
-            return -1;
-        if (got < 0)
-        {
-            if (errno == EINTR || errno == EAGAIN)
-                continue;
-            return -1;
-        }
-        p += got;
-        n -= (size_t)got;
-    }
-    return 0;
+    return priv_helper_read_full(fd, buf, n, timeout_ms,
+                                 b ? backend_cancelled : NULL, b, grace_ms);
 }
 
 static int send_full(int fd, const void *buf, size_t n)
 {
-    const uint8_t *p = (const uint8_t *)buf;
-    while (n > 0u)
-    {
-        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
-        if (w < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        p += w;
-        n -= (size_t)w;
-    }
-    return 0;
-}
-
-static int is_executable(const char *path)
-{
-    return path && access(path, X_OK) == 0;
+    return priv_helper_send_full(fd, buf, n);
 }
 
 /* Locate the helper: $SUPERTOOTH_HCI_HELPER, next to this executable, the
  * build tree, then libexec dirs. */
 static int find_helper(char *out, size_t len)
 {
-    const char *env = getenv("SUPERTOOTH_HCI_HELPER");
-    if (env && env[0] == '/' && is_executable(env))
-    {
-        snprintf(out, len, "%s", env);
-        return 0;
-    }
-    char exe[PATH_MAX];
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
-    if (n > 0)
-    {
-        exe[n] = '\0';
-        char *slash = strrchr(exe, '/');
-        if (slash)
-        {
-            *slash = '\0';
-            static const char *const rel[] = {
-                "/" HCI_HELPER_NAME,
-                "/../hci_helper/" HCI_HELPER_NAME,     /* build tree */
-                "/../libexec/" HCI_HELPER_NAME,        /* /opt/supertooth */
-                "/../libexec/supertooth/" HCI_HELPER_NAME,
-                "/../lib/supertooth/" HCI_HELPER_NAME,
-            };
-            for (size_t i = 0; i < sizeof(rel) / sizeof(rel[0]); i++)
-            {
-                char cand[PATH_MAX + 64];
-                char real[PATH_MAX];
-                snprintf(cand, sizeof(cand), "%s%s", exe, rel[i]);
-                if (realpath(cand, real) && is_executable(real))
-                {
-                    snprintf(out, len, "%s", real);
-                    return 0;
-                }
-            }
-        }
-    }
-    static const char *const sys[] = {
-        "/usr/libexec/supertooth/" HCI_HELPER_NAME,
-        "/usr/lib/supertooth/" HCI_HELPER_NAME,
-        "/usr/local/libexec/supertooth/" HCI_HELPER_NAME,
-    };
-    for (size_t i = 0; i < sizeof(sys) / sizeof(sys[0]); i++)
-        if (is_executable(sys[i]))
-        {
-            snprintf(out, len, "%s", sys[i]);
-            return 0;
-        }
-    return -1;
+    return priv_helper_find(HCI_HELPER_NAME, "SUPERTOOTH_HCI_HELPER",
+                            "hci_helper", out, len);
 }
 
 static int find_in_path(const char *name, char *out, size_t len)
 {
-    static const char *const dirs[] = {"/usr/bin", "/bin", "/usr/local/bin"};
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
-    {
-        snprintf(out, len, "%s/%s", dirs[i], name);
-        if (is_executable(out))
-            return 0;
-    }
-    return -1;
+    return priv_helper_find_in_path(name, out, len);
 }
 
 static void reap(hci_backend_t *b, int wait_ms)
 {
-    if (b->pid <= 0)
-        return;
-    double until = mono_ms() + wait_ms;
-    for (;;)
-    {
-        pid_t r = waitpid((pid_t)b->pid, NULL, WNOHANG);
-        if (r == (pid_t)b->pid || (r < 0 && errno != EINTR))
-            break;
-        if (mono_ms() > until)
-        {
-            /* Only works when the helper runs as us (file caps). */
-            kill((pid_t)b->pid, SIGTERM);
-            waitpid((pid_t)b->pid, NULL, WNOHANG);
-            break;
-        }
-        struct timespec ts = {0, 20 * 1000 * 1000};
-        nanosleep(&ts, NULL);
-    }
+    pid_t pid = (pid_t)b->pid;
+    priv_helper_reap(&pid, wait_ms);
     b->pid = 0;
 }
 
@@ -252,37 +132,21 @@ static void reap(hci_backend_t *b, int wait_ms)
 static int spawn_helper(hci_backend_t *b, char *const argv[], int hello_timeout_ms,
                         char *why, size_t why_len)
 {
-    int sv[2];
-    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
-        return errno;
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, sv[1], 0);
-    posix_spawn_file_actions_adddup2(&fa, sv[1], 1);
-    pid_t pid;
-    int rc = posix_spawn(&pid, argv[0], &fa, NULL, argv, environ);
-    posix_spawn_file_actions_destroy(&fa);
-    close(sv[1]);
-    if (rc != 0)
-    {
-        close(sv[0]);
-        return rc;
-    }
-    b->pid = pid;
-    b->sock = sv[0];
-
     hci_helper_hello_t hello;
-    memset(&hello, 0, sizeof(hello));
-    if (read_full(NULL, b->sock, &hello, sizeof(hello), hello_timeout_ms, 0) != 0 ||
-        hello.magic != HCI_HELPER_MAGIC)
+    pid_t pid = 0;
+    int sock = -1;
+    int rc = priv_helper_spawn(argv, &hello, sizeof(hello), HCI_HELPER_MAGIC,
+                               hello_timeout_ms, &pid, &sock);
+    if (rc > 0)
+        return rc;
+    if (rc < 0)
     {
         if (why && why_len)
             snprintf(why, why_len, "helper did not start (denied or failed)");
-        close(b->sock);
-        b->sock = -1;
-        reap(b, 2000);
         return EIO;
     }
+    b->pid = pid;
+    b->sock = sock;
     if (hello.status != 0)
     {
         hello.msg[sizeof(hello.msg) - 1u] = '\0';

@@ -71,6 +71,7 @@ public:
      *                 changes when the kernel resets it or it is replugged
      *  - hackrfLna, hackrfVga, hackrfAmp   HackRF gains (24, 18, false)
      *  - bladerfGain  bladeRF overall RX gain dB (30)
+     *  - birriaLna / birriaLpf / birriaDig  BirriaSDR raw gain codes (core defaults)
      * Gains are clamped to each device's grid by the backend.
      * @return true if the session was started (or already running).
      */

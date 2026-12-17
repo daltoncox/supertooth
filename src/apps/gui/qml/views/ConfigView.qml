@@ -9,7 +9,8 @@ Rectangle {
 
     // 0 = Hybrid (default), 1 = LE, 2 = BR/EDR. Mirrors BACKEND_SESSION_*.
     property int sessionTypeIndex: 0
-    // BACKEND_INPUT_* of the selected radio (0 = HackRF, 2 = bladeRF).
+    // BACKEND_INPUT_* of the selected radio (0 = HackRF, 2 = bladeRF,
+    // 3 = BirriaSDR).
     // File replay is hidden from the GUI.
     property int inputType: 0
     property string deviceID: ""
@@ -80,12 +81,17 @@ Rectangle {
     }
     // RX gains. HackRF: LNA 0,8,...,40 (default 24), VGA even 0-62
     // (default 18), AMP off by default. bladeRF: overall gain 0-60 dB
-    // (default 30). Only the fields for the selected inputType are used.
+    // (default 30). BirriaSDR: raw LNA 0-5 / LPF 0-8 / DIG 0-12 codes, not
+    // dB (defaults mirror RADIO_BIRRIA_*_DEFAULT in radio_common.h).
+    // Only the fields for the selected inputType are used.
     // Reset to defaults on radio-type switch (see selectInputType).
     property int hackrfLna: 24
     property int hackrfVga: 18
     property bool hackrfAmp: false
     property int bladerfGain: 30
+    property int birriaLna: 3
+    property int birriaLpf: 6
+    property int birriaDig: 0
     // Dropdown option lists for the gain boxes. LNA/AMP are small enough
     // to inline in their models below; VGA (even 0-62) and bladeRF (0-60)
     // are built once on startup.
@@ -208,7 +214,10 @@ Rectangle {
             hackrfLna: hackrfLna,
             hackrfVga: hackrfVga,
             hackrfAmp: hackrfAmp,
-            bladerfGain: bladerfGain
+            bladerfGain: bladerfGain,
+            birriaLna: birriaLna,
+            birriaLpf: birriaLpf,
+            birriaDig: birriaDig
         }
     }
 
@@ -335,6 +344,9 @@ Rectangle {
         root.hackrfVga = 18
         root.hackrfAmp = false
         root.bladerfGain = 30
+        root.birriaLna = 3
+        root.birriaLpf = 6
+        root.birriaDig = 0
     }
 
     Component.onCompleted: {
@@ -529,6 +541,51 @@ Rectangle {
 
                     onActivated: function (index) {
                         root.bladerfGain = bladerfGainBox.model[index]
+                    }
+                }
+            }
+
+            // BirriaSDR: raw gain codes. Starting a session takes the
+            // dongle's Wi-Fi/Bluetooth away until Stop (admin password via
+            // polkit; the first takeover can take ~10 s).
+            RowLayout {
+                spacing: 4
+                visible: root.inputType === 3
+
+                LabeledComboBox {
+                    id: birriaLnaBox
+                    enabled: !root.running
+                    Layout.preferredWidth: 72
+                    label: qsTr("LNA")
+                    model: [0, 1, 2, 3, 4, 5]
+                    currentIndex: model.indexOf(root.birriaLna)
+
+                    onActivated: function (index) {
+                        root.birriaLna = birriaLnaBox.model[index]
+                    }
+                }
+                LabeledComboBox {
+                    id: birriaLpfBox
+                    enabled: !root.running
+                    Layout.preferredWidth: 72
+                    label: qsTr("LPF")
+                    model: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+                    currentIndex: model.indexOf(root.birriaLpf)
+
+                    onActivated: function (index) {
+                        root.birriaLpf = birriaLpfBox.model[index]
+                    }
+                }
+                LabeledComboBox {
+                    id: birriaDigBox
+                    enabled: !root.running
+                    Layout.preferredWidth: 72
+                    label: qsTr("DIG")
+                    model: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+                    currentIndex: model.indexOf(root.birriaDig)
+
+                    onActivated: function (index) {
+                        root.birriaDig = birriaDigBox.model[index]
                     }
                 }
             }

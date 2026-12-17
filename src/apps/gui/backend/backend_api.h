@@ -26,6 +26,7 @@ extern "C" {
 #define BACKEND_INPUT_HACKRF 0
 #define BACKEND_INPUT_FILE   1
 #define BACKEND_INPUT_BLADERF 2
+#define BACKEND_INPUT_BIRRIA  3
 
 /* Maximum entries ever returned by backend_live_input_types(). */
 #define BACKEND_MAX_LIVE_INPUTS 4
@@ -337,7 +338,13 @@ typedef struct
     int hackrf_vga;      /* HackRF VGA: even 0-62 (default 18) */
     int hackrf_amp;      /* HackRF AMP: 0=off, 1=on (default 0) */
     int bladerf_gain_db; /* bladeRF overall RX gain 0-60 dB (default 30) */
+    int birria_lna;      /* BirriaSDR raw LNA code 0-5 */
+    int birria_lpf;      /* BirriaSDR raw filter-stage gain code 0-8 */
+    int birria_dig;      /* BirriaSDR raw digital gain code 0-12 */
 } backend_gain_t;
+
+/** Default BirriaSDR gain codes (the core's), for the QML dropdowns. */
+void backend_birria_default_gain(int *lna, int *lpf, int *dig);
 
 /**
  * Start a blocking BLE receive session on the given LE channel window:
@@ -448,6 +455,19 @@ int backend_live_input_types(int *out_types, int max);
  * @return 0 on success, non-zero for unknown input types.
  */
 int backend_input_type_label(int input_type, char *out, size_t out_len);
+
+/**
+ * Whether adapter hci@p hci_dev is the selected receiver's own Bluetooth
+ * controller (a BirriaSDR dongle), which a session takes over. The GUI
+ * refuses to start Active Info Collection on it. Check before Start.
+ */
+int backend_input_owns_hci(int input_type, const char *device_id, int hci_dev);
+
+/**
+ * Why the last radio open/configure/start failed, when the backend said
+ * (e.g. a refused takeover), else "". Copied into @p out.
+ */
+void backend_last_radio_error(char *out, size_t out_len);
 
 /**
  * Enumerate device identifiers for a BACKEND_INPUT_* value. Thin wrapper

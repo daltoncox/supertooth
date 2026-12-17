@@ -1,0 +1,7 @@
+# BirriaSDR receivers (MT7921AU Wi-Fi dongles used as an SDR by supertooth):
+# let the plugdev group open them through libusb without root.
+# Access only: this does NOT keep the Wi-Fi/Bluetooth drivers off the dongle.
+# supertooth unbinds them for a session and rebinds them afterwards through
+# supertooth-radio-helper.
+SUBSYSTEM=="usb", ATTR{idVendor}=="3574", ATTR{idProduct}=="6211", MODE="0660", GROUP="plugdev"
+SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="7961", MODE="0660", GROUP="plugdev"

@@ -12,7 +12,7 @@ Supertooth is a C-based software-defined radio (SDR) project for observing Bluet
 
 - Passive, wideband multi-channel monitoring for BR/EDR + LE
 - Packet decoding for active Bluetooth connections as an outside party
-- Pure host-side processing for using a HackRF or bladeRF off-the-shelf
+- Pure host-side processing for using a HackRF, bladeRF or BirriaSDR (an MT7921AU USB Wi-Fi dongle) off-the-shelf
 
 It includes two runtime binaries:
 
@@ -54,6 +54,7 @@ The CLI ships inside the bundle alongside the GUI:
 |---|---|---|---|
 | `libhackrf` | ENABLE_HACKRF | ON | yes |
 | `libbladerf` | ENABLE_BLADERF | OFF | yes |
+| `libbirriasdr` | ENABLE_BIRRIASDR | OFF | yes |
 | `Qt 6.8+` | BUILD_GUI | OFF | yes |
 | - | BUILD_TESTS | OFF | no |
 | - | SUPERTOOTH_PORTABLE (no AVX512/AMX, keeps AVX2) | OFF | yes |
@@ -76,6 +77,24 @@ macOS (Homebrew):
 ```bash
 brew install cmake pkg-config hackrf
 ```
+
+### BirriaSDR (MT7921AU Wi-Fi dongle)
+
+[BirriaSDR](https://github.com/luigifcruz/BirriaSDR) turns an MT7921AU USB Wi-Fi/Bluetooth dongle (USB IDs `0e8d:7961` or `3574:6211`) into a 14-bit receiver. At 80 Msps it covers all 79 BR/EDR channels. It has no distro package, so build it into `/opt/birriasdr` first. The script pins a commit with the USB aggregation fix that 80 Msps needs to run without gaps:
+
+```bash
+sudo bash packaging/build-birriasdr-linux.sh      # or build-birriasdr-macos.sh
+cmake -DENABLE_BIRRIASDR=ON ..
+```
+
+The dongle stays a normal Wi-Fi/Bluetooth card until a session uses it (`-d birria[:<usb-port>]`, or "BirriaSDR (MT7921)" in the GUI). On Linux, `supertooth-radio-helper` then unbinds its `mt7921u` and `btusb` drivers through pkexec, which asks for an admin password, cached for a few minutes. When the session ends, or if it crashes, the helper binds them again. If the card ever stays unbound, `sudo /opt/supertooth/libexec/supertooth-radio-helper --release <usb-port>` restores it. USB access without root needs the udev rule (the `.deb` installs it):
+
+```bash
+sudo install -m 644 packaging/60-supertooth-birria.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules   # then replug; you must be in the plugdev group
+```
+
+Devices are named by USB port (`birria:8-1`), because these dongles all report the same serial number. The only sample rates are 10, 20, 40 and 80 Msps, so sessions accept only windows of exactly those widths (BR/EDR: 10, 20, 40 or all 79 channels; LE: 5, 10, 20 or 40). Gain is set with raw codes (`-g LNA,LPF,DIG`; an invalid value prints the ranges). Active Info Collection (`--hci`) cannot use the dongle's own Bluetooth adapter.
 
 ### GUI Dependency (needs Qt 6.8+)
 
@@ -107,7 +126,7 @@ Output binaries are in `build/src/apps/cli/supertooth` (CLI) and `build/src/apps
 
 ## Run
 
-All binaries require a HackRF or bladeRF by default:
+All binaries require a HackRF, bladeRF or BirriaSDR dongle by default. A plain run picks a dedicated SDR before a BirriaSDR dongle; choose one with `-d` (list them with `supertooth devices`):
 
 ```bash
 ./build/src/apps/cli/supertooth le

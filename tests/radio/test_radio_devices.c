@@ -126,13 +126,17 @@ static void test_enumerate_devices(void)
             TEST_ASSERT(entries[i].id[0] != '\0');
     }
 
-    /* Sorted by "type:id": every adjacent pair must be ordered. */
+    /* Sorted by "type:id", except that BirriaSDR dongles (the host's own
+     * Wi-Fi card until taken over) come last so they are never the default:
+     * every adjacent pair must be ordered. */
     for (size_t i = 1u; i < count; i++)
     {
         char prev[512], cur[512];
+        int rp = entries[i - 1u].type == RADIO_DEVICE_BIRRIA;
+        int rc = entries[i].type == RADIO_DEVICE_BIRRIA;
         entry_key(&entries[i - 1u], prev, sizeof(prev));
         entry_key(&entries[i], cur, sizeof(cur));
-        TEST_ASSERT(strcmp(prev, cur) <= 0);
+        TEST_ASSERT(rp < rc || (rp == rc && strcmp(prev, cur) <= 0));
     }
 
     /* Repeated enumeration must agree (stable order). */

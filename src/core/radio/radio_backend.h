@@ -2,7 +2,7 @@
  * @file radio_backend.h
  * @brief Internal per-device backend interface behind radio_common.
  *
- * Each compiled-in backend (hackrf.c, bladerf.c, file.c) exports one ops
+ * Each compiled-in backend (hackrf.c, bladerf.c, birriasdr.c, file.c) exports one ops
  * table; radio_common.c dispatches through it. Backends return their native
  * status codes (0 = success); radio_common maps them to RADIO_* codes.
  */
@@ -35,6 +35,10 @@ typedef struct
     bool (*is_finished)(void *impl);
     void (*set_replay_mode)(void *impl, int exhaustive);
     int  (*list_devices)(char ***out_identifiers, size_t *out_count);
+    /** NULL = any rate up to max_rate_hz. */
+    bool (*rate_supported)(uint32_t rate_hz);
+    /** NULL = the radio cannot report device-side gaps. */
+    uint64_t (*gap_count)(void *impl);
 } radio_backend_ops_t;
 
 /** Convert @p n samples of a backend's native buffer, starting at sample
@@ -88,6 +92,17 @@ extern const radio_backend_ops_t hackrf_backend_ops;
 #if HAVE_BLADERF
 extern const radio_backend_ops_t bladerf_backend_ops;
 #endif
+#if HAVE_BIRRIASDR
+extern const radio_backend_ops_t birriasdr_backend_ops;
+#endif
 extern const radio_backend_ops_t file_backend_ops;
+
+/** Record (and print to stderr) why an open/configure/start failed; see
+ *  radio_last_error(). printf-style. */
+void radio_set_last_error(const char *fmt, ...)
+#if defined(__GNUC__)
+    __attribute__((format(printf, 1, 2)))
+#endif
+    ;
 
 #endif /* RADIO_BACKEND_H */

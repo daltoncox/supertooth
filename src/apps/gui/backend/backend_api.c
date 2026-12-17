@@ -68,6 +68,10 @@ static radio_device_type_t backend_device_for_input(int input_type)
     if (input_type == BACKEND_INPUT_BLADERF)
         return RADIO_DEVICE_BLADERF;
 #endif
+#if HAVE_BIRRIASDR
+    if (input_type == BACKEND_INPUT_BIRRIA)
+        return RADIO_DEVICE_BIRRIA;
+#endif
 #if HAVE_HACKRF
     if (input_type == BACKEND_INPUT_HACKRF)
         return RADIO_DEVICE_HACKRF;
@@ -75,6 +79,8 @@ static radio_device_type_t backend_device_for_input(int input_type)
     return RADIO_DEVICE_HACKRF;
 #elif HAVE_BLADERF
     return RADIO_DEVICE_BLADERF;
+#elif HAVE_BIRRIASDR
+    return RADIO_DEVICE_BIRRIA;
 #else
     return RADIO_DEVICE_FILE;
 #endif
@@ -92,6 +98,11 @@ void backend_set_debug(int on)
  * snapped down to an 8 dB step in 0..40, VGA is snapped down to an even
  * value in 0..62, AMP is normalized to 0/1, bladeRF gain is clamped to
  * 0..60 dB. Only the fields for the selected input type are read. */
+static int clamp_int(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static void backend_resolve_gain(int input_type, const backend_gain_t *gui,
                                  radio_gain_spec_t *out)
 {
@@ -127,6 +138,38 @@ static void backend_resolve_gain(int input_type, const backend_gain_t *gui,
             g = RADIO_BLADERF_GAIN_MAX;
         out->bladerf_gain_db = g;
     }
+    else if (dev == RADIO_DEVICE_BIRRIA)
+    {
+        out->birria_lna = clamp_int(gui->birria_lna, RADIO_BIRRIA_LNA_MIN,
+                                    RADIO_BIRRIA_LNA_MAX);
+        out->birria_lpf = clamp_int(gui->birria_lpf, RADIO_BIRRIA_LPF_MIN,
+                                    RADIO_BIRRIA_LPF_MAX);
+        out->birria_dig = clamp_int(gui->birria_dig, RADIO_BIRRIA_DIG_MIN,
+                                    RADIO_BIRRIA_DIG_MAX);
+    }
+}
+
+void backend_birria_default_gain(int *lna, int *lpf, int *dig)
+{
+    if (lna)
+        *lna = RADIO_BIRRIA_LNA_DEFAULT;
+    if (lpf)
+        *lpf = RADIO_BIRRIA_LPF_DEFAULT;
+    if (dig)
+        *dig = RADIO_BIRRIA_DIG_DEFAULT;
+}
+
+int backend_input_owns_hci(int input_type, const char *device_id, int hci_dev)
+{
+    if (input_type == BACKEND_INPUT_FILE)
+        return 0;
+    return session_device_owns_hci(backend_device_for_input(input_type),
+                                   device_id, hci_dev) ? 1 : 0;
+}
+
+void backend_last_radio_error(char *out, size_t out_len)
+{
+    radio_last_error(out, out_len);
 }
 
 /* Inverse of backend_device_for_input(): BACKEND_INPUT_* for a live radio
@@ -142,6 +185,10 @@ static int backend_input_for_device(radio_device_type_t type)
 #if HAVE_BLADERF
     case RADIO_DEVICE_BLADERF:
         return BACKEND_INPUT_BLADERF;
+#endif
+#if HAVE_BIRRIASDR
+    case RADIO_DEVICE_BIRRIA:
+        return BACKEND_INPUT_BIRRIA;
 #endif
     default:
         return -1;
@@ -180,6 +227,9 @@ int backend_input_type_label(int input_type, char *out, size_t out_len)
         break;
     case BACKEND_INPUT_BLADERF:
         label = "bladeRF";
+        break;
+    case BACKEND_INPUT_BIRRIA:
+        label = "BirriaSDR (MT7921)";
         break;
     case BACKEND_INPUT_FILE:
         label = "File";

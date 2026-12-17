@@ -300,6 +300,11 @@ static void print_layout_error(session_layout_status_t rc,
                 g_opts.channels);
         print_valid_counts(dtype, ref);
         break;
+    case SESSION_LAYOUT_RATE_UNSUPPORTED:
+        fprintf(stderr, "Invalid --channels %u: %s has no sample rate for that width.\n",
+                g_opts.channels, session_device_type_name(dtype));
+        print_valid_counts(dtype, ref);
+        break;
     case SESSION_LAYOUT_BAD_RANGE:
     default:
         fprintf(stderr, "Invalid --channels %u (bottom %u): outside the %s band.\n",
@@ -429,6 +434,15 @@ static cli_parse_result_t cli_prepare(const cli_mode_t *mode, int argc,
     if (app_resolve_gain_spec(prog, plan->device.type, g_opts.gain_raw,
                               &plan->gain) != 0)
         return CLI_PARSE_EXIT_FAIL;
+    if ((g_opts.probe_names || g_opts.probe_extended || g_opts.probe_discoverable) &&
+        session_device_owns_hci(plan->device.type, plan->device.id, g_opts.hci_dev))
+    {
+        fprintf(stderr,
+                "hci%d is the %s receiver's own Bluetooth controller, which the "
+                "session takes over; pick another adapter with --hci (list: --hci).\n",
+                g_opts.hci_dev, session_device_type_name(plan->device.type));
+        return CLI_PARSE_EXIT_FAIL;
+    }
     return CLI_PARSE_OK;
 }
 
@@ -571,6 +585,9 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     printf("Device      : %s:%s\n",
            session_device_type_name(plan->device.type), plan->device.id);
     app_print_gain_summary(plan->device.type, &plan->gain);
+    if (plan->device.type == RADIO_DEVICE_BIRRIA)
+        printf("Takeover    : the dongle's Wi-Fi/Bluetooth pause until exit "
+               "(may ask for an admin password)\n");
     if (plan->is_file)
         print_replay_banner(plan);
     printf("Debug       : %s\n", enabled_disabled(g_opts.debug));

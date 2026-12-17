@@ -1,4 +1,7 @@
 #include "session.h"
+#if HAVE_BIRRIASDR
+#include "birria_sysfs.h"
+#endif
 #include "flag_util.h"
 #include "time_util.h"
 
@@ -433,6 +436,10 @@ static session_layout_status_t session_layout_check(
      * (HackRF stays at 20 Msps). */
     if (sample_rate_hz > session_device_max_rate_hz(device_type))
         return SESSION_LAYOUT_RATE_EXCEEDED;
+    /* Radios with a fixed rate set (BirriaSDR: 10/20/40/80 Msps) only take
+     * windows whose span is exactly one of them. */
+    if (!radio_rate_supported(device_type, sample_rate_hz))
+        return SESSION_LAYOUT_RATE_UNSUPPORTED;
     return SESSION_LAYOUT_OK;
 }
 
@@ -526,6 +533,20 @@ size_t session_supported_counts(radio_device_type_t device_type,
     return n;
 }
 
+bool session_device_owns_hci(radio_device_type_t device_type,
+                             const char *device_id, int hci_dev)
+{
+#if HAVE_BIRRIASDR && defined(__linux__)
+    if (device_type == RADIO_DEVICE_BIRRIA && device_id)
+        return birria_port_owns_hci(NULL, device_id, hci_dev);
+#else
+    (void)device_type;
+    (void)device_id;
+    (void)hci_dev;
+#endif
+    return false;
+}
+
 unsigned int session_snap_bredr_count(unsigned int count)
 {
     return channelizer_service_snap_bredr_count(count);
@@ -537,7 +558,14 @@ unsigned int session_default_bredr_count(radio_device_type_t device_type)
 
     if (max_rate_hz < 1000000u)
         return 2u;
-    return channelizer_service_snap_bredr_count(max_rate_hz / 1000000u);
+    unsigned int count = channelizer_service_snap_bredr_count(max_rate_hz / 1000000u);
+    /* Radios with a fixed rate set (BirriaSDR) need a width that lands on
+     * one of their rates: step down to the next valid one. */
+    while (count > 2u &&
+           session_validate_layout(device_type, 0, 1, SESSION_REF_BREDR,
+                                   0u, count) != SESSION_LAYOUT_OK)
+        count = channelizer_service_snap_bredr_count(count - 1u);
+    return count;
 }
 
 /* Default LE window for a device: as many 2 MHz RF channels as the radio
@@ -987,6 +1015,11 @@ int session_run(session_t *session)
     }
 
     session_wait_for_end(session);
+    /* Only file replay finishes by itself; a live radio that does has
+     * failed (its backend recorded why: radio_last_error()). */
+    const int radio_failed = !flag_is_set(&session->shutdown_requested) &&
+                             radio_device_type_is_live(session->config.device_type) &&
+                             radio_is_finished(session->device);
 
     /* Exhaustive file replay only (never realtime/live): the radio is done
      * but blocks/events may still be in flight. Drain every stage before the
@@ -997,7 +1030,7 @@ int session_run(session_t *session)
         radio_is_finished(session->device))
         session_drain_exhaustive(session);
     session_destroy(session);
-    return 0;
+    return radio_failed ? RADIO_ERROR : 0;
 }
 
 void session_request_stop(session_t *session)
@@ -1094,6 +1127,8 @@ int session_destroy(session_t *session)
     if (session->device)
     {
         radio_stop_rx(session->device);
+        session->dropped_breakdown.radio_gaps =
+            (unsigned long)radio_get_gap_count(session->device);
         radio_close(session->device);
         session->device = NULL;
     }

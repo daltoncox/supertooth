@@ -93,7 +93,10 @@ typedef bredr_channel_config_t session_bredr_config_t;
  *      worker was busy and the queue behind them was full (add workers or
  *      cores). Counted per slice (one RF block yields one slice).
  *  worker_count is the number of PFB workers at snapshot time (0 when the
- *  service never ran). */
+ *  service never ran). radio_gaps counts discontinuities inside the radio
+ *  itself (BirriaSDR capture-ring overruns: samples lost before USB, of
+ *  unknown length; the sample clock is advanced by wall time across each),
+ *  read once the radio has stopped; 0 for radios that cannot report them. */
 typedef struct {
     unsigned long rf_pool_exhausted;
     unsigned long rf_consumer_full;
@@ -101,6 +104,7 @@ typedef struct {
     unsigned long out_pool_exhausted;
     unsigned long out_consumer_full;
     unsigned int worker_count;
+    unsigned long radio_gaps;
 } session_drop_breakdown_t;
 
 typedef struct session {
@@ -314,6 +318,7 @@ typedef enum {
     SESSION_LAYOUT_BAD_RANGE,     /* count 0, band overflow, bad ref */
     SESSION_LAYOUT_RATE_EXCEEDED, /* device cannot sustain the sample rate */
     SESSION_LAYOUT_NO_LANE_SPLIT, /* no even <=20 MHz lane split */
+    SESSION_LAYOUT_RATE_UNSUPPORTED, /* device has no such rate (BirriaSDR: 10/20/40/80 Msps) */
 } session_layout_status_t;
 
 session_layout_status_t session_validate_layout(
@@ -348,6 +353,15 @@ size_t session_supported_counts(radio_device_type_t device_type,
  * the default BR/EDR or BLE count for a device, and a device's max sample
  * rate (for user-facing diagnostics). */
 unsigned int session_snap_bredr_count(unsigned int count);
+
+/**
+ * Whether Bluetooth adapter hci@p hci_dev belongs to the receiver itself
+ * (a BirriaSDR dongle is also an MT7921 Bluetooth controller, and a session
+ * takes both functions away). Apps refuse to probe over such an adapter.
+ * Check before the session starts: the adapter disappears at takeover.
+ */
+bool session_device_owns_hci(radio_device_type_t device_type,
+                             const char *device_id, int hci_dev);
 /* The default window is the widest the device sustains. */
 unsigned int session_default_bredr_count(radio_device_type_t device_type);
 unsigned int session_default_ble_count(radio_device_type_t device_type);
@@ -367,6 +381,10 @@ const char *session_device_type_name(radio_device_type_t device_type);
  */
 int session_get_default_device(radio_device_type_t *out_type,
                                char *out_id, size_t out_id_len);
+/* Run until session_request_stop() or the end of a file replay. Returns 0
+ * then; a RADIO_* error when the radio fails to open/configure/start, or
+ * RADIO_ERROR when a live radio's stream ends by itself mid-run (the reason
+ * is in radio_last_error()). */
 int  session_run(session_t *session);
 void session_request_stop(session_t *session);
 int  session_destroy(session_t *session);

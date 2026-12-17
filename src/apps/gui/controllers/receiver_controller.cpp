@@ -107,6 +107,11 @@ RunConfig parseRunConfig(const QVariantMap &c)
     r.gain.hackrf_vga = c.value("hackrfVga", 18).toInt();
     r.gain.hackrf_amp = c.value("hackrfAmp", false).toBool() ? 1 : 0;
     r.gain.bladerf_gain_db = c.value("bladerfGain", 30).toInt();
+    int lna = 0, lpf = 0, dig = 0;
+    backend_birria_default_gain(&lna, &lpf, &dig);
+    r.gain.birria_lna = c.value("birriaLna", lna).toInt();
+    r.gain.birria_lpf = c.value("birriaLpf", lpf).toInt();
+    r.gain.birria_dig = c.value("birriaDig", dig).toInt();
     return r;
 }
 
@@ -145,6 +150,8 @@ bool ReceiverController::start(const QVariantMap &config)
         << " vga=" << cfg.gain.hackrf_vga
         << " amp=" << cfg.gain.hackrf_amp
         << " bladerfGain=" << cfg.gain.bladerf_gain_db
+        << " birriaGain=" << cfg.gain.birria_lna << ',' << cfg.gain.birria_lpf
+        << ',' << cfg.gain.birria_dig
         << " running=" << m_running;
 
     if (m_running)
@@ -179,6 +186,19 @@ bool ReceiverController::start(const QVariantMap &config)
         qCWarning(lcSession) << "start() aborted: no devices found";
         emit errorOccurred(tr("No devices found."));
         emit deviceFailed(tr("No devices found."));
+        return false;
+    }
+
+    if ((cfg.probeNames || cfg.probeExtended || cfg.probeDiscoverable) &&
+        backend_input_owns_hci(cfg.inputType, cfg.deviceId.toUtf8().constData(),
+                               cfg.hciDev))
+    {
+        const QString msg =
+            tr("hci%1 is this receiver's own Bluetooth controller, which the "
+               "session takes over. Pick another adapter for Active Info "
+               "Collection.").arg(cfg.hciDev);
+        qCWarning(lcSession) << "start() aborted:" << msg;
+        emit errorOccurred(msg);
         return false;
     }
 
@@ -280,10 +300,14 @@ void ReceiverController::onFinish(int result)
     if (result != 0)
     {
         qCWarning(lcSession) << "receiver failed with code" << result;
-        /* A run only fails before capture starts (any stop once capturing
-         * returns 0); with the window already validated by the GUI, that is
-         * the radio failing to open/configure/start. */
-        const QString msg = tr("Device failed to open (code %1).").arg(result);
+        /* A run fails when the radio cannot open/configure/start (the window
+         * is already validated by the GUI), or when a live radio's stream
+         * ends by itself mid-run; a requested stop returns 0. */
+        char why[256];
+        backend_last_radio_error(why, sizeof(why));
+        const QString msg = why[0]
+            ? tr("Receiver failed: %1").arg(QString::fromUtf8(why))
+            : tr("Device failed to open (code %1).").arg(result);
         emit errorOccurred(msg);
         emit deviceFailed(msg);
     }

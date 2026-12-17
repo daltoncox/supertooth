@@ -306,6 +306,8 @@ radio_device_type_t app_default_device_type(void)
     return RADIO_DEVICE_HACKRF;
 #elif HAVE_BLADERF
     return RADIO_DEVICE_BLADERF;
+#elif HAVE_BIRRIASDR
+    return RADIO_DEVICE_BIRRIA;
 #else
     return RADIO_DEVICE_FILE;
 #endif
@@ -327,6 +329,13 @@ void app_print_gain_summary(radio_device_type_t type,
     case RADIO_DEVICE_BLADERF:
         printf("Gain        : %d dB%s\n",
                spec ? spec->bladerf_gain_db : RADIO_BLADERF_GAIN_DEFAULT,
+               present ? "" : " (default)");
+        break;
+    case RADIO_DEVICE_BIRRIA:
+        printf("Gain        : LNA %d, LPF %d, DIG %d (raw codes)%s\n",
+               spec ? spec->birria_lna : RADIO_BIRRIA_LNA_DEFAULT,
+               spec ? spec->birria_lpf : RADIO_BIRRIA_LPF_DEFAULT,
+               spec ? spec->birria_dig : RADIO_BIRRIA_DIG_DEFAULT,
                present ? "" : " (default)");
         break;
     default:
@@ -386,4 +395,8 @@ void app_print_drop_breakdown(const session_drop_breakdown_t *b)
            b->out_pool_exhausted);
     printf("        consumer full  : %lu   (a channel worker fell behind)\n",
            b->out_consumer_full);
+    if (b->radio_gaps)
+        printf("    radio (inside the device, before USB):\n"
+               "        gaps           : %lu   (capture overruns; clock advanced by wall time)\n",
+               b->radio_gaps);
 }

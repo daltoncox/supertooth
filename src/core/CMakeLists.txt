@@ -15,6 +15,9 @@ if(PkgConfig_FOUND)
         # new prefixes both work.
         pkg_search_module(BLADERF libbladeRF libbladerf)
     endif()
+    if(ENABLE_BIRRIASDR)
+        pkg_check_modules(BIRRIASDR birriasdr)
+    endif()
 endif()
 if(SUPERTOOTH_USE_SYSTEM_LIQUID)
     if(PkgConfig_FOUND)
@@ -37,6 +40,15 @@ if(ENABLE_BLADERF AND BLADERF_FOUND)
         NO_DEFAULT_PATH)
     if(BLADERF_LIBRARY_PATH)
         set(BLADERF_LIBRARIES ${BLADERF_LIBRARY_PATH})
+    endif()
+endif()
+
+if(ENABLE_BIRRIASDR AND BIRRIASDR_FOUND)
+    find_library(BIRRIASDR_LIBRARY_PATH NAMES birriasdr
+        PATHS ${BIRRIASDR_LIBRARY_DIRS}
+        NO_DEFAULT_PATH)
+    if(BIRRIASDR_LIBRARY_PATH)
+        set(BIRRIASDR_LIBRARIES ${BIRRIASDR_LIBRARY_PATH})
     endif()
 endif()
 
@@ -77,6 +89,18 @@ if(ENABLE_BLADERF AND NOT BLADERF_FOUND)
     endif()
 endif()
 
+if(ENABLE_BIRRIASDR AND NOT BIRRIASDR_FOUND)
+    find_library(BIRRIASDR_LIBRARIES NAMES birriasdr
+        PATHS /opt/birriasdr/lib /opt/birriasdr/lib64 /opt/homebrew/lib /usr/local/lib)
+    find_path(BIRRIASDR_INCLUDE_DIRS birriasdr.h
+        PATHS /opt/birriasdr/include /opt/homebrew/include /usr/local/include)
+
+    if(BIRRIASDR_LIBRARIES AND BIRRIASDR_INCLUDE_DIRS)
+        set(BIRRIASDR_FOUND TRUE)
+        message(STATUS "Found BirriaSDR manually: ${BIRRIASDR_LIBRARIES}")
+    endif()
+endif()
+
 if(ENABLE_HACKRF AND NOT HACKRF_FOUND)
     message(FATAL_ERROR "HackRF library not found. Please install with: brew install hackrf (or configure with -DENABLE_HACKRF=OFF)")
 endif()
@@ -93,7 +117,11 @@ if(ENABLE_BLADERF AND BLADERF_FOUND AND BLADERF_VERSION AND BLADERF_VERSION VERS
     message(FATAL_ERROR "libbladeRF >= 2.5.0 required (found ${BLADERF_VERSION}). Newer Ubuntu releases ship it; otherwise build from source: bash packaging/build-bladerf-linux.sh (or configure with -DENABLE_BLADERF=OFF)")
 endif()
 
-if(NOT ENABLE_HACKRF AND NOT ENABLE_BLADERF)
+if(ENABLE_BIRRIASDR AND NOT BIRRIASDR_FOUND)
+    message(FATAL_ERROR "BirriaSDR library not found. Build it from source: sudo bash packaging/build-birriasdr-linux.sh (or build-birriasdr-macos.sh), or configure with -DENABLE_BIRRIASDR=OFF")
+endif()
+
+if(NOT ENABLE_HACKRF AND NOT ENABLE_BLADERF AND NOT ENABLE_BIRRIASDR)
     message(STATUS "No live radio backends enabled; only file replay will be available")
 endif()
 
@@ -150,8 +178,20 @@ add_library(supertooth_hci STATIC
     hci/hci_info_query.c hci/hci_info_query.h
     hci/hci_inquiry.c hci/hci_inquiry.h
     hci/hci_backend.c hci/hci_backend.h
+    util/priv_helper.c util/priv_helper.h
 )
-target_include_directories(supertooth_hci PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/hci)
+target_include_directories(supertooth_hci PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/hci
+    ${CMAKE_CURRENT_SOURCE_DIR}/util)
+
+# BirriaSDR dongle takeover via sysfs driver bind/unbind. Its own small
+# library so the privileged helper (src/apps/radio_helper) links nothing
+# else; built regardless of ENABLE_BIRRIASDR so its tests always run.
+add_library(supertooth_birria_sysfs STATIC
+    radio/birria_sysfs.c radio/birria_sysfs.h
+    radio/radio_helper_proto.h
+)
+target_include_directories(supertooth_birria_sysfs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/radio)
 
 add_library(supertooth_core STATIC
     dsp/rssi_measurements.c
@@ -258,6 +298,17 @@ if(ENABLE_BLADERF)
     endif()
 else()
     target_compile_definitions(supertooth_core PUBLIC HAVE_BLADERF=0)
+endif()
+
+if(ENABLE_BIRRIASDR)
+    target_sources(supertooth_core PRIVATE
+        radio/birriasdr.c radio/birriasdr.h
+    )
+    target_compile_definitions(supertooth_core PUBLIC HAVE_BIRRIASDR=1)
+    target_link_libraries(supertooth_core ${BIRRIASDR_LIBRARIES} supertooth_birria_sysfs)
+    target_include_directories(supertooth_core PUBLIC ${BIRRIASDR_INCLUDE_DIRS})
+else()
+    target_compile_definitions(supertooth_core PUBLIC HAVE_BIRRIASDR=0)
 endif()
 
 if(SUPERTOOTH_USE_SYSTEM_LIQUID)

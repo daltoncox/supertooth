@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<!--
+  pkexec action for supertooth's BirriaSDR takeover helper (installed by
+  packaging/bundle-deb.sh). The helper only unbinds the Wi-Fi (mt7921u) and
+  Bluetooth (btusb) drivers from one MT7921AU USB dongle for a capture
+  session, and binds them again when the session ends. auth_admin_keep: one
+  password per few minutes rather than per session start.
+-->
+<policyconfig>
+  <vendor>Supertooth</vendor>
+  <vendor_url>https://github.com/daltoncox/supertooth</vendor_url>
+  <action id="io.supertooth.radio-helper">
+    <description>Use a Wi-Fi dongle as a Bluetooth receiver</description>
+    <message>Supertooth needs privileges to borrow the MT7921 Wi-Fi/Bluetooth dongle as a receiver (its Wi-Fi and Bluetooth pause until capture stops)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/opt/supertooth/libexec/supertooth-radio-helper</annotate>
+  </action>
+</policyconfig>
