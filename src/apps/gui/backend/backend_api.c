@@ -229,7 +229,7 @@ int backend_input_type_label(int input_type, char *out, size_t out_len)
         label = "bladeRF";
         break;
     case BACKEND_INPUT_BIRRIA:
-        label = "BirriaSDR (MT7921)";
+        label = "BirriaSDR";
         break;
     case BACKEND_INPUT_FILE:
         label = "File";

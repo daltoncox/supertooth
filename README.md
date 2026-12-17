@@ -87,7 +87,7 @@ sudo bash packaging/build-birriasdr-linux.sh      # or build-birriasdr-macos.sh
 cmake -DENABLE_BIRRIASDR=ON ..
 ```
 
-The dongle stays a normal Wi-Fi/Bluetooth card until a session uses it (`-d birria[:<usb-port>]`, or "BirriaSDR (MT7921)" in the GUI). On Linux, `supertooth-radio-helper` then unbinds its `mt7921u` and `btusb` drivers through pkexec, which asks for an admin password, cached for a few minutes. When the session ends, or if it crashes, the helper binds them again. If the card ever stays unbound, `sudo /opt/supertooth/libexec/supertooth-radio-helper --release <usb-port>` restores it. USB access without root needs the udev rule (the `.deb` installs it):
+The dongle stays a normal Wi-Fi/Bluetooth card until a session uses it (`-d birria[:<usb-port>]`, or "BirriaSDR" in the GUI). On Linux, `supertooth-radio-helper` then unbinds its `mt7921u` and `btusb` drivers through pkexec, which asks for an admin password, cached for a few minutes. When the session ends, or if it crashes, the helper binds them again. If the card ever stays unbound, `sudo /opt/supertooth/libexec/supertooth-radio-helper --release <usb-port>` restores it. USB access without root needs the udev rule (the `.deb` installs it):
 
 ```bash
 sudo install -m 644 packaging/60-supertooth-birria.rules /etc/udev/rules.d/

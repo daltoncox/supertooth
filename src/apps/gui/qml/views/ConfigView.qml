@@ -454,7 +454,7 @@ Rectangle {
             LabeledComboBox {
                 id: inputTypeSelector
                 enabled: !root.running && root.inputTypeValues.length > 0
-                Layout.preferredWidth: 120
+                Layout.preferredWidth: 150
                 label: qsTr("Device")
                 model: root.inputTypeLabels
 
