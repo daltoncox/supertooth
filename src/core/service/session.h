@@ -97,7 +97,8 @@ typedef bredr_channel_config_t session_bredr_config_t;
  *  worker_count is the number of PFB workers at snapshot time (0 when the
  *  service never ran). radio_gaps counts discontinuities inside the radio
  *  itself (BirriaSDR capture-ring overruns: samples lost before USB, of
- *  unknown length; the sample clock is advanced by wall time across each),
+ *  the library gives no length; the sample clock is advanced by the
+ *  firmware's fixed overrun loss, or wall time for full restarts),
  *  read once the radio has stopped; 0 for radios that cannot report them. */
 typedef struct {
     unsigned long rf_pool_exhausted;

@@ -64,6 +64,7 @@ typedef struct
     /* Device gaps (RX thread; the count is read after stop). */
     _Atomic uint64_t gaps;
     int gap_pending;
+    int gap_overrun;           /* the pending gap is a local source overrun */
     uint64_t last_data_ns;
     unsigned long callbacks;
 } birria_radio_t;
@@ -286,13 +287,16 @@ static void flush_stage(birria_radio_t *radio)
     radio->staged = 0u;
 }
 
-/* Library recovery: the capture ring overran (or a transport fault was
- * retried). Samples were lost inside the device, of unknown length. */
+/* Library recovery: a local source gap (the capture ring overran; the
+ * firmware restarts the capture in place) or a full acquisition restart. The
+ * library does not say how many samples were lost: on_samples() works it out. */
 static void on_gap(const struct birriasdr_recovery_event *event, void *context)
 {
     birria_radio_t *radio = (birria_radio_t *)context;
     flush_stage(radio);
     radio->gap_pending = 1;
+    radio->gap_overrun = event->error == BIRRIASDR_ERROR_OVERRUN &&
+        event->previous.firmware_state == BIRRIA_FW_SOURCE_OVERRUN;
     uint64_t n = atomic_fetch_add(&radio->gaps, 1u) + 1u;
     if (radio->debug_enabled && (n <= 10u || (n % 100u) == 0u))
         fprintf(stderr, "[birria] gap #%llu: %s (firmware state %u)\n",
@@ -313,11 +317,25 @@ static void on_samples(const int16_t *iq, uint32_t count, uint64_t first_sample,
     uint64_t now = mono_ns();
     if (radio->gap_pending)
     {
+        /* Wall time is right for a full restart (callbacks resume tens of ms
+         * later, after the host queue was torn down) but not for a local
+         * overrun: the queued post-gap data arrives ~0.2 ms after the last
+         * pre-gap callback, while the firmware threw away a fixed ~0.77 ms
+         * backlog. Missing that shifted every tracked piconet by 1.23 slots
+         * per gap. Take the larger, so a restart reported as an overrun
+         * still advances by its real duration. */
         uint64_t skip = radio->last_data_ns
             ? birria_gap_advance(now - radio->last_data_ns, radio->rate_hz, count)
             : 0u;
+        if (radio->gap_overrun)
+        {
+            uint64_t loss = birria_overrun_loss(radio->rate_hz);
+            if (loss > skip)
+                skip = loss;
+        }
         radio->samples_received += skip;
         radio->gap_pending = 0;
+        radio->gap_overrun = 0;
     }
     radio->callbacks++;
 
@@ -546,6 +564,7 @@ int birriasdr_radio_start_rx(void *device)
     radio->staged = 0u;
     radio->samples_received = 0u;
     radio->gap_pending = 0;
+    radio->gap_overrun = 0;
     radio->last_data_ns = 0u;
     radio->read_result = 0;
     atomic_store(&radio->failed, 0u);

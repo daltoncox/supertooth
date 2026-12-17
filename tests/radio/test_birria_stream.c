@@ -1,7 +1,7 @@
 /* BirriaSDR backend logic that needs no dongle: -g LNA,LPF,DIG parsing, the
  * fixed rate set and the session windows it allows, the gap clock advance
- * and the 14-bit sample scaling. Rate-set checks on the session layout run
- * only when the backend is compiled in (HAVE_BIRRIASDR); elsewhere the type
+ * (wall time, and the fixed loss of a local overrun) and the 14-bit sample
+ * scaling. Rate-set checks on the session layout run only when the backend is compiled in (HAVE_BIRRIASDR); elsewhere the type
  * has no backend and no rate constraint. */
 #include <complex.h>
 #include <math.h>
@@ -133,6 +133,22 @@ static void test_gap_advance(void)
               30000000u - 1000u);
 }
 
+static void test_overrun_loss(void)
+{
+    /* 80/40 Msps: the 61440-sample backlog + 3.8 us of restart dead time.
+     * At 80 Msps that is 0.773 ms = 1.24 slots: the live slot-phase jump
+     * (-145 us mod 625 us) every gap caused before it was accounted for. */
+    CHECK_U64("loss 80M", birria_overrun_loss(80000000u), 61440u + 304u);
+    CHECK_U64("loss 40M", birria_overrun_loss(40000000u), 61440u + 152u);
+    /* 10/20 Msps: a unit is half a sample (packed records). */
+    CHECK_U64("loss 20M", birria_overrun_loss(20000000u), 30720u + 76u);
+    CHECK_U64("loss 10M", birria_overrun_loss(10000000u), 30720u + 38u);
+    /* The case it replaces: queued post-gap data arrives ~0.2 ms after the
+     * last pre-gap callback, so the wall estimate is far short of it. */
+    TEST_ASSERT(birria_gap_advance(200000ull, 80000000u, 16384u) <
+                birria_overrun_loss(80000000u) / 20u);
+}
+
 static void test_iq14(void)
 {
     const int16_t iq[8] = {-8192, 8191, 0, -1, 4096, -4096, 1, 0};
@@ -152,6 +168,7 @@ int main(void)
     test_gain_parsing();
     test_rates();
     test_gap_advance();
+    test_overrun_loss();
     test_iq14();
     return test_finish("test_birria_stream");
 }

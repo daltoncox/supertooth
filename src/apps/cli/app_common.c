@@ -397,6 +397,6 @@ void app_print_drop_breakdown(const session_drop_breakdown_t *b)
            b->out_consumer_full);
     if (b->radio_gaps)
         printf("    radio (inside the device, before USB):\n"
-               "        gaps           : %lu   (capture overruns; clock advanced by wall time)\n",
+               "        gaps           : %lu   (capture overruns; clock advanced by the lost length)\n",
                b->radio_gaps);
 }
