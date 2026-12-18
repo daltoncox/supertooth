@@ -626,6 +626,9 @@ static void print_debug_summary(session_t *session, bool want_ble,
         printf("    confirmed (CONNECT) : %lu\n", st.confirmed_seed);
         printf("    AA bit-error merges : %lu   (frames folded into their link)\n",
                st.ghost_aa_merged);
+        printf("    shadow frames       : %lu   (bit-error copies of a link, dropped)\n",
+               st.shadow_rejected);
+        printf("    shadow links removed: %lu\n", st.shadow_removed);
         if (st.confirm_latency_n)
             printf("    time to confirm     : mean %.2f s, max %.2f s\n",
                    st.confirm_latency_sum_s / (double)st.confirm_latency_n,

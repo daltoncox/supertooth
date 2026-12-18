@@ -54,6 +54,20 @@ extern "C" {
 #define BLE_REGISTRY_MAX_CANDIDATES 8u
 /** AA bit-error variants remembered per link (see ble_connection_t). */
 #define BLE_CONN_ALIASES 4u
+/** An AA is a bit-error copy of a link with the same CRCInit when at most
+ *  BLE_AA_ERROR_MAX_BITS bits differ, in any pattern, or every differing
+ *  bit lies in one BLE_AA_ERROR_BURST_SPAN-bit run. */
+#define BLE_AA_ERROR_MAX_BITS 6u
+#define BLE_AA_ERROR_BURST_SPAN 8u
+/** Shadow packets: a frame whose AA is within BLE_SHADOW_AA_BITS of a
+ *  confirmed link's (but not equal) and whose CRC fails under that link's
+ *  CRCInit by one error burst spanning at most BLE_SHADOW_BURST_SPAN bits
+ *  of the PDU or CRC is that link's packet with bit errors. Because the CRC
+ *  is linear, an error at a fixed position always implies the same wrong
+ *  CRCInit, so repeats of it would otherwise "agree" and confirm a link
+ *  that does not exist. */
+#define BLE_SHADOW_AA_BITS 3u
+#define BLE_SHADOW_BURST_SPAN 4u
 /** Frames an AA must accumulate before it earns an (unconfirmed) connection
  * slot; two frames agreeing on the CRCInit promote and confirm at once. */
 #define BLE_REGISTRY_PROMOTE_THRESHOLD 3u
@@ -121,13 +135,21 @@ typedef struct {
     int last_phy;               /**< receiver_phy_t, -1 before the first */
 
     /** AA bit-error copies folded into this link (same CRCInit, AA within
-     *  2 bits; the CRC does not cover the AA). The link shows the AA most
+     *  BLE_AA_ERROR_MAX_BITS bits or one BLE_AA_ERROR_BURST_SPAN burst; the
+     *  CRC does not cover the AA). The link shows the AA most
      *  accepted packets carried: aa_hits for link.access_address, alias_hits
      *  for each alias; a CONNECT_IND naming an alias makes it the AA. */
     unsigned long aa_hits;
     uint32_t alias_aa[BLE_CONN_ALIASES];
     unsigned long alias_hits[BLE_CONN_ALIASES];
     unsigned int alias_count;
+
+    /** Frames rejected as this link's shadow packets, per shadow AA. When
+     *  one shadow AA carries clearly more frames than this link accepted,
+     *  this link is the shadow (it confirmed first) and is removed. */
+    uint32_t shadow_aa[BLE_CONN_ALIASES];
+    unsigned long shadow_hits[BLE_CONN_ALIASES];
+    unsigned int shadow_count;
 } ble_connection_t;
 
 /** One first-sight table entry (count == 0: empty). */
@@ -151,6 +173,9 @@ typedef struct {
                                             their confirmed link */
     unsigned long junk_gated;          /**< unknown-AA frames dropped by the
                                             BLE_JUNK_* quality gate */
+    unsigned long shadow_rejected;     /**< frames dropped as a confirmed
+                                            link's shadow packets */
+    unsigned long shadow_removed;      /**< links removed as shadows */
     double confirm_latency_sum_s;      /**< first sighting -> confirm */
     double confirm_latency_max_s;
     unsigned long confirm_latency_n;

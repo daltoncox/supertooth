@@ -649,6 +649,195 @@ static void test_connect_ind_names_true_aa(void)
     ble_registry_free(&r);
 }
 
+/* AA bit errors past the old 2-bit rule: bursts of adjacent bits (up to
+ * 8) and up to 6 bits in any pattern. A packet whose CRC holds under a
+ * confirmed link's CRCInit with such an AA is that link's packet, whether
+ * it arrives after the link confirmed or confirms itself first. The live
+ * ghosts were 3-bit bursts (bits 1-3, 7-9, 13-15) and 3-4 bits in two
+ * clusters (the last five patterns, from a bladeRF session). 7+ scattered
+ * bits stay a separate link. */
+static void test_ghost_aa_errors(void)
+{
+    static const uint32_t bursts[] = {
+        0x0000000Eu,    /* bits 1-3  */
+        0x00000380u,    /* bits 7-9  */
+        0x0000E000u,    /* bits 13-15 */
+        0x000F0000u,    /* 4 bits    */
+        0x03F00000u,    /* 6 bits    */
+        0xFF000000u,    /* 8 bits, top */
+        0x00A50000u,    /* 4 bits scattered inside an 8-bit span */
+        0x18100000u,    /* bits 20, 27, 28 */
+        0x00001105u,    /* bits 0, 2, 8, 12 */
+        0x0000C006u,    /* bits 1-2, 14-15 */
+        0x000C0060u,    /* bits 5-6, 18-19 */
+        0x80028000u,    /* bits 15, 17, 31 */
+        0x41041041u,    /* 6 bits spread over the whole AA */
+    };
+    const size_t nb = sizeof(bursts) / sizeof(bursts[0]);
+
+    /* After the link confirmed: every copy lands on the true AA. */
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    confirm_aa(&r, AA_X, INIT_X);
+    unsigned int k = 100u;
+    for (size_t i = 0; i < nb; i++)
+        for (int rep = 0; rep < 3; rep++)
+        {
+            ble_event_t ev;
+            const uint8_t payload[2] = {(uint8_t)k, (uint8_t)(k >> 8)};
+            k++;
+            make_data_event(&ev, AA_X ^ bursts[i], 0x02u, payload, 2u, INIT_X);
+            TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 1);
+            TEST_ASSERT(ev.frame.access_address == AA_X);
+        }
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.ghost_aa_merged == 3u * nb);
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    ble_registry_free(&r);
+
+    /* Before: each burst copy confirms itself first (two agreeing packets),
+     * then the true link confirms and absorbs it. */
+    for (size_t i = 0; i < nb; i++)
+    {
+        ble_registry_init(&r, NULL);
+        const uint32_t ghost = AA_X ^ bursts[i];
+        TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 1u) == 0);
+        TEST_ASSERT(submit_pdu(&r, ghost, INIT_X, 2u) == 1);
+        for (unsigned int j = 10u; j < 16u; j++)
+            TEST_ASSERT(submit_pdu(&r, AA_X, INIT_X, j) == 1);
+        ble_connection_snapshot_t s;
+        TEST_ASSERT(confirmed_count(&r) == 1u);
+        TEST_ASSERT(find_conn(&r, AA_X, &s));
+        TEST_ASSERT(!find_conn(&r, ghost, &s));
+        ble_registry_free(&r);
+    }
+
+    /* Too far: 7 and 8 scattered bits. */
+    static const uint32_t apart[] = {
+        0x41241041u,    /* bits 0, 6, 12, 18, 21, 24, 30 */
+        0x11111111u,    /* 8 bits */
+    };
+    for (size_t i = 0; i < sizeof(apart) / sizeof(apart[0]); i++)
+    {
+        ble_registry_init(&r, NULL);
+        confirm_aa(&r, AA_X, INIT_X);
+        const uint32_t other = AA_X ^ apart[i];
+        TEST_ASSERT(submit_pdu(&r, other, INIT_X, 1u) == 0);
+        TEST_ASSERT(submit_pdu(&r, other, INIT_X, 2u) == 1);
+        TEST_ASSERT(confirmed_count(&r) == 2u);
+        ble_registry_free(&r);
+    }
+}
+
+/* Data PDU (6-byte payload, content @p k) on @p aa under @p init, with the
+ * on-air PDU+CRC bits of @p pattern flipped from bit @p pos (0 = first
+ * header bit; CRC bits follow the PDU). */
+static int submit_damaged(ble_registry_t *r, uint32_t aa, uint32_t init,
+                          unsigned int k, unsigned int pos, unsigned int pattern)
+{
+    ble_event_t ev;
+    const uint8_t payload[6] = {(uint8_t)k, (uint8_t)(k >> 8), 0x5Au, 0x13u,
+                                0xC4u, 0x7Eu};
+    make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), init);
+    for (unsigned int b = 0u; pattern >> b; b++)
+        if (pattern >> b & 1u)
+            ev.frame.raw_pdu[(pos + b) / 8u] ^= (uint8_t)(1u << ((pos + b) % 8u));
+    return ble_registry_submit(r, &ev, NULL);
+}
+
+/* Shadow packets: the confirmed link's packets with an AA bit error AND a
+ * PDU (or CRC) bit error at a fixed position. The CRC is linear, so every
+ * such packet reverses to the same wrong CRCInit and two of them used to
+ * confirm a link that does not exist. The positions are the ones a bladeRF
+ * session produced (header bit 1, payload bits 20, 25, 33, bits 16/17/19),
+ * plus a 2-bit burst in the CRC field. */
+static void test_shadow_rejected(void)
+{
+    static const struct { uint32_t aa_err; unsigned int pos, pattern; } sh[] = {
+        {0x80000000u, 1u, 0x1u},
+        {0x00001000u, 20u, 0x1u},
+        {0x00008000u, 25u, 0x1u},
+        {0x00000010u, 33u, 0x1u},
+        {0x00030000u, 16u, 0xBu},
+        {0x00000400u, 8u * 8u + 5u, 0x3u},   /* CRC field bits 5-6 */
+    };
+    const size_t ns = sizeof(sh) / sizeof(sh[0]);
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    confirm_aa(&r, AA_X, INIT_X);
+    unsigned int k = 200u;
+    for (size_t i = 0; i < ns; i++)
+        for (int rep = 0; rep < 6; rep++)
+            TEST_ASSERT(submit_damaged(&r, AA_X ^ sh[i].aa_err, INIT_X, k++,
+                                       sh[i].pos, sh[i].pattern) == 0);
+    /* The real link goes on as before. */
+    for (unsigned int j = 0u; j < 5u; j++)
+        TEST_ASSERT(submit_pdu(&r, AA_X, INIT_X, 300u + j) == 1);
+    ble_connection_snapshot_t s;
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    for (size_t i = 0; i < ns; i++)
+        TEST_ASSERT(!find_conn(&r, AA_X ^ sh[i].aa_err, &s));
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.shadow_rejected == 6u * ns);
+    ble_registry_free(&r);
+}
+
+/* A shadow that confirms before the real link (two damaged packets while
+ * the real link is unconfirmed): the real link's packets then look like
+ * the shadow's shadows and are dropped, until they clearly outnumber what
+ * the shadow ever accepted; then the shadow goes and the real link
+ * confirms. */
+static void test_shadow_confirmed_first(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t ghost = AA_X ^ 0x00001000u;
+    TEST_ASSERT(submit_damaged(&r, ghost, INIT_X, 1u, 20u, 0x1u) == 0);
+    TEST_ASSERT(submit_damaged(&r, ghost, INIT_X, 2u, 20u, 0x1u) == 1);
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    int accepted = 0;
+    for (unsigned int j = 0u; j < 40u; j++)
+        accepted += submit_pdu(&r, AA_X, INIT_X, 10u + j);
+    TEST_ASSERT(accepted > 0);
+    ble_connection_snapshot_t s;
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    TEST_ASSERT(find_conn(&r, AA_X, &s) && s.crc_init_confirmed &&
+                s.crc_init == INIT_X);
+    TEST_ASSERT(!find_conn(&r, ghost, &s));
+    /* Further damaged copies are dropped against the real link. */
+    TEST_ASSERT(submit_damaged(&r, ghost, INIT_X, 99u, 20u, 0x1u) == 0);
+    TEST_ASSERT(submit_damaged(&r, ghost, INIT_X, 98u, 20u, 0x1u) == 0);
+    TEST_ASSERT(!find_conn(&r, ghost, &s));
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.shadow_removed == 1u);
+    ble_registry_free(&r);
+}
+
+/* The shadow table matches CRCInit offsets computed directly: a bit error
+ * at a fixed PDU position shifts the reversed CRCInit by the same amount
+ * whatever the PDU length (the property the gate relies on). */
+static void test_shadow_delta_length_free(void)
+{
+    for (unsigned int len = 4u; len <= 40u; len += 12u)
+    {
+        uint8_t pdu[40];
+        for (unsigned int i = 0; i < len; i++)
+            pdu[i] = (uint8_t)(i * 29u + 7u);
+        const uint32_t crc = ble_crc_calc(pdu, len, INIT_X);
+        uint8_t bad[40];
+        memcpy(bad, pdu, len);
+        bad[2] ^= 0x10u;   /* bit 20 */
+        const uint32_t d = ble_crc_reverse_init(bad, len, crc) ^ INIT_X;
+        static uint32_t first;
+        if (len == 4u)
+            first = d;
+        TEST_ASSERT(d == first && d != 0u);
+    }
+}
+
 /* One central's links often share AA bits (e.g. the same upper half);
  * different CRCInits mean different connections: never merged, even one
  * bit apart. */
@@ -724,6 +913,10 @@ int main(void)
 {
     test_ghost_confirms_first();
     test_ghost_with_unconfirmed_entry();
+    test_ghost_aa_errors();
+    test_shadow_rejected();
+    test_shadow_confirmed_first();
+    test_shadow_delta_length_free();
     test_connect_ind_names_true_aa();
     test_sibling_links_kept();
     test_phy_counts();
