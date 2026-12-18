@@ -636,6 +636,7 @@ if [ -f /usr/lib/udev/rules.d/60-supertooth-birria.rules ] && command -v udevadm
     udevadm control --reload-rules || true
     udevadm trigger --subsystem-match=usb --attr-match=idVendor=0e8d || true
     udevadm trigger --subsystem-match=usb --attr-match=idVendor=3574 || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=0846 --attr-match=idProduct=9060 || true
 fi
 POSTINST
 chmod 755 "$DEBIAN_DIR/postinst"

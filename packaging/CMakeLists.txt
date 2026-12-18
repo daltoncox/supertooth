@@ -35,6 +35,20 @@ if(ENABLE_BIRRIASDR)
         DESTINATION ${SUPERTOOTH_UDEV_RULES_DIR})
 endif()
 
+# Then make them the rules in force: a same-named /etc copy is set aside and
+# udev is re-applied to attached dongles (see activate-system-rules.cmake.in).
+set(SUPERTOOTH_INSTALLED_RULES
+    "${SUPERTOOTH_POLKIT_DIR}/rules.d/60-supertooth.rules|/etc/polkit-1/rules.d/60-supertooth.rules")
+set(SUPERTOOTH_UDEV_RULE "")
+if(ENABLE_BIRRIASDR)
+    set(SUPERTOOTH_UDEV_RULE "${SUPERTOOTH_UDEV_RULES_DIR}/60-supertooth-birria.rules")
+    list(APPEND SUPERTOOTH_INSTALLED_RULES
+        "${SUPERTOOTH_UDEV_RULE}|/etc/udev/rules.d/60-supertooth-birria.rules")
+endif()
+configure_file(activate-system-rules.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/activate-system-rules.cmake @ONLY)
+install(SCRIPT ${CMAKE_CURRENT_BINARY_DIR}/activate-system-rules.cmake)
+
 if(SUPERTOOTH_SETUP_GROUP)
     install(CODE [[
         set(_manual "sudo groupadd --system supertooth; sudo usermod -aG supertooth $USER")

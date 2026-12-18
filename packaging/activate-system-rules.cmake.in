@@ -1,0 +1,53 @@
+# Install-time step (configured into the build tree, run by `cmake --install`
+# after the rules are copied): make the rules just installed the ones in force.
+#
+# udev and polkit both let a same-named file under /etc override the packaged
+# one, so a rule copied there by hand (the old README way) would keep stale
+# device IDs forever. Such a copy is renamed *.disabled, which neither reads.
+# udev is then reloaded and re-applied to dongles already plugged in, so no
+# replug is needed. polkit watches its directories itself.
+#
+# Only on a real root install: a DESTDIR (package) install has no system to
+# change, and the .deb's postinst does the reload there.
+
+set(_installed_rules "@SUPERTOOTH_INSTALLED_RULES@")  # path|/etc override
+set(_udev_rule "@SUPERTOOTH_UDEV_RULE@")              # empty without BirriaSDR
+
+if(NOT "$ENV{DESTDIR}" STREQUAL "")
+    return()
+endif()
+execute_process(COMMAND id -u OUTPUT_VARIABLE _uid OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(NOT _uid STREQUAL "0")
+    message(STATUS "supertooth rules: not root; installed rules were not activated")
+    return()
+endif()
+
+foreach(_pair IN LISTS _installed_rules)
+    string(REPLACE "|" ";" _pair "${_pair}")
+    list(GET _pair 0 _rule)
+    list(GET _pair 1 _override)
+    if(EXISTS "${_override}" AND NOT _override STREQUAL _rule)
+        file(RENAME "${_override}" "${_override}.disabled")
+        message(STATUS "supertooth rules: ${_override} overrode ${_rule}; "
+                       "moved it to ${_override}.disabled")
+    endif()
+endforeach()
+
+find_program(_udevadm udevadm)
+if(_udev_rule AND EXISTS "${_udev_rule}" AND _udevadm)
+    execute_process(COMMAND ${_udevadm} control --reload-rules RESULT_VARIABLE _rc)
+    if(NOT _rc EQUAL 0)
+        message(WARNING "supertooth rules: udevadm control --reload-rules failed (${_rc})")
+        return()
+    endif()
+    # Trigger exactly the devices the rule names, so it never needs a second list.
+    file(STRINGS "${_udev_rule}" _lines REGEX "^SUBSYSTEM==\"usb\"")
+    foreach(_line IN LISTS _lines)
+        if(_line MATCHES "idVendor}==\"([0-9a-fA-F]+)\".*idProduct}==\"([0-9a-fA-F]+)\"")
+            execute_process(COMMAND ${_udevadm} trigger --subsystem-match=usb
+                                    --attr-match=idVendor=${CMAKE_MATCH_1}
+                                    --attr-match=idProduct=${CMAKE_MATCH_2})
+        endif()
+    endforeach()
+    message(STATUS "supertooth rules: udev reloaded and applied to attached BirriaSDR dongles")
+endif()

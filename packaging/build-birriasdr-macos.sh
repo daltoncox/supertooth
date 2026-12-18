@@ -2,7 +2,8 @@
 # Build and install libbirriasdr from source into an isolated prefix (macOS).
 #
 # Why: BirriaSDR has no Homebrew formula, and supertooth needs the pinned
-# commit's 240 KiB USB aggregation for gap-free 80 Msps (see
+# commit's 240 KiB USB aggregation for gap-free 80 Msps and its Netgear A8000
+# (0846:9060) support (see
 # build-birriasdr-linux.sh). -headerpad + install_name_tool -id fixup so
 # bundle-macos.sh can vendor the dylib into the .dmg. Release CI builds this
 # before configuring supertooth (see .github/workflows/release.yml):
@@ -13,7 +14,7 @@
 #
 # Defaults:
 #   --repo     https://github.com/daltoncox/BirriaSDR.git
-#   --ref      418d4f8b4bc4feeaf9a668b61aef7c2f0b9ad6c0
+#   --ref      e0e48a11ad027acf0167aecbab2ef131920a6349
 #   --prefix   /opt/birriasdr
 #   --jobs     sysctl -n hw.ncpu
 #
@@ -22,7 +23,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/daltoncox/BirriaSDR.git"
-REF="418d4f8b4bc4feeaf9a668b61aef7c2f0b9ad6c0"
+REF="e0e48a11ad027acf0167aecbab2ef131920a6349"
 PREFIX="/opt/birriasdr"
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
 

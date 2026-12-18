@@ -40,7 +40,7 @@ typedef struct
 /** Syntactic check: "<bus>-<port>[.<port>...]" with decimal numbers. */
 bool birria_port_valid(const char *port);
 
-/** USB VID:PID of a BirriaSDR-capable MT7921AU (0e8d:7961, 3574:6211). */
+/** USB VID:PID of a BirriaSDR-capable MT7921AU (0e8d:7961, 3574:6211, 0846:9060). */
 bool birria_usb_id_supported(unsigned vid, unsigned pid);
 
 /** Port path of the USB device at @p bus / @p devnum. 0 or -1. */

@@ -291,6 +291,8 @@ static void test_static(void)
 
     TEST_ASSERT(birria_usb_id_supported(0x0e8d, 0x7961));
     TEST_ASSERT(birria_usb_id_supported(0x3574, 0x6211));
+    TEST_ASSERT(birria_usb_id_supported(0x0846, 0x9060));   /* Netgear A8000 */
+    TEST_ASSERT(!birria_usb_id_supported(0x0846, 0x9050));  /* A8500: MT7925 */
     TEST_ASSERT(!birria_usb_id_supported(0x0e8d, 0x7922));
 
     TEST_ASSERT(birria_port_supported(g_root, "8-1"));

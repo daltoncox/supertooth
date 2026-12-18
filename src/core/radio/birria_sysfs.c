@@ -62,7 +62,8 @@ bool birria_port_valid(const char *port)
 bool birria_usb_id_supported(unsigned vid, unsigned pid)
 {
     return (vid == 0x0e8du && pid == 0x7961u) ||   /* generic MT7921AU */
-           (vid == 0x3574u && pid == 0x6211u);     /* COMFAST CF-951AX */
+           (vid == 0x3574u && pid == 0x6211u) ||   /* COMFAST CF-951AX */
+           (vid == 0x0846u && pid == 0x9060u);     /* Netgear A8000 (Wi-Fi only) */
 }
 
 /* Read a small sysfs attribute, trailing newline stripped. 0 or -1. */

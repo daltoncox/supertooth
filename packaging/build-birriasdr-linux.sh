@@ -5,7 +5,8 @@
 # package. supertooth needs 80 Msps for the full 79-channel band, which on
 # upstream's stock 32 KiB USB aggregation overruns the dongle's 0.82 ms
 # capture ring every 55-70 ms. The pinned commit aggregates up to 240 KiB at
-# 40/80 Msps and streams 80 Msps gap-free. It lives on the supertooth
+# 40/80 Msps and streams 80 Msps gap-free, and adds the Netgear A8000
+# (0846:9060) to the device table. It lives on the supertooth
 # maintainer's fork until upstream merges it; then point --repo back at
 # https://github.com/luigifcruz/BirriaSDR.git and --ref at the merge commit.
 #
@@ -20,8 +21,9 @@
 #
 # Defaults:
 #   --repo     https://github.com/daltoncox/BirriaSDR.git
-#   --ref      418d4f8b4bc4feeaf9a668b61aef7c2f0b9ad6c0
-#              (fix(mt7921): aggregate up to 240 KiB at 40 and 80 MSps)
+#   --ref      e0e48a11ad027acf0167aecbab2ef131920a6349
+#              (feat(usb): qualify the Netgear A8000 (0846:9060), on top of
+#               fix(mt7921): aggregate up to 240 KiB at 40 and 80 MSps)
 #   --prefix   /opt/birriasdr
 #   --jobs     nproc
 #
@@ -30,7 +32,7 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/daltoncox/BirriaSDR.git"
-REF="418d4f8b4bc4feeaf9a668b61aef7c2f0b9ad6c0"
+REF="e0e48a11ad027acf0167aecbab2ef131920a6349"
 PREFIX="/opt/birriasdr"
 JOBS="$(nproc 2>/dev/null || echo 4)"
 

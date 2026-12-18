@@ -5,3 +5,5 @@
 # supertooth-radio-helper.
 SUBSYSTEM=="usb", ATTR{idVendor}=="3574", ATTR{idProduct}=="6211", MODE="0660", GROUP="plugdev"
 SUBSYSTEM=="usb", ATTR{idVendor}=="0e8d", ATTR{idProduct}=="7961", MODE="0660", GROUP="plugdev"
+# Netgear A8000 (Wi-Fi only, no Bluetooth interfaces)
+SUBSYSTEM=="usb", ATTR{idVendor}=="0846", ATTR{idProduct}=="9060", MODE="0660", GROUP="plugdev"
