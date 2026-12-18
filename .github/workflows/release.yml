@@ -114,8 +114,21 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install --quiet cmake pkg-config hackrf libusb ncurses qt@6
-          echo "$(brew --prefix qt@6)/bin" >> "$GITHUB_PATH"
+          brew install --quiet cmake pkg-config hackrf libusb ncurses
+
+      - name: Install Qt 6.8.0
+        # Same Qt version and modules as the Linux job, from Qt's own
+        # prebuilt packages (aqtinstall) rather than Homebrew's qt@6: that
+        # is all of Qt, so macdeployqt spent ~13 minutes scanning and
+        # deploying QML plugins the app never loads.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/aqt-venv"
+          "$RUNNER_TEMP/aqt-venv/bin/pip" install --quiet aqtinstall==3.3.0
+          "$RUNNER_TEMP/aqt-venv/bin/aqt" install-qt mac desktop 6.8.0 clang_64 \
+            -m qtgraphs qtquick3d qtquicktimeline qtshadertools \
+            -O "$RUNNER_TEMP/Qt"
+          echo "QT_PREFIX=$RUNNER_TEMP/Qt/6.8.0/macos" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/Qt/6.8.0/macos/bin" >> "$GITHUB_PATH"
 
       - name: Build libbladeRF from source
         # Same firmware-framing reason as the Linux job: Homebrew's libbladerf
@@ -139,7 +152,7 @@ jobs:
         run: |
           export PKG_CONFIG_PATH="/opt/bladerf/lib/pkgconfig:/opt/birriasdr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S . -B build \
-            -DCMAKE_PREFIX_PATH="/opt/bladerf;/opt/birriasdr;$(brew --prefix qt@6)" \
+            -DCMAKE_PREFIX_PATH="/opt/bladerf;/opt/birriasdr;$QT_PREFIX" \
             -DBUILD_GUI=ON \
             -DENABLE_BLADERF=ON \
             -DENABLE_BIRRIASDR=ON \
@@ -157,7 +170,7 @@ jobs:
         run: |
           bash packaging/bundle-macos.sh build \
             --version "${{ github.ref_name }}" \
-            --qt-prefix "$(brew --prefix qt@6)" \
+            --qt-prefix "$QT_PREFIX" \
             --output "./supertooth_macos_arm64.dmg"
 
       - name: Upload .dmg
