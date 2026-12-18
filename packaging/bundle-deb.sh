@@ -601,13 +601,14 @@ Depends: libc6 (>= 2.35), libstdc++6 (>= 12), libgl1, libglx0
 Section: comm
 Priority: optional
 Homepage: https://github.com/daltoncox/supertooth
- Description: Supertooth is a C-based software-defined Bluetooth receiver that
-  captures and decodes BR/EDR and BLE packets using a HackRF, bladeRF or
-  BirriaSDR (MT7921AU Wi-Fi dongle) receiver.
-  .
-  This package includes both applications:
-   - supertooth: multiplexed CLI (hybrid, ble, bredr, record)
-   - supertooth-desktop: Qt GUI application
+Description: Software-defined Bluetooth BR/EDR and LE receiver
+ Supertooth is a C-based software-defined Bluetooth receiver that
+ captures and decodes BR/EDR and BLE packets using a HackRF, bladeRF or
+ BirriaSDR (MT7921AU Wi-Fi dongle) receiver.
+ .
+ This package includes both applications:
+  - supertooth: multiplexed CLI (hybrid, ble, bredr, record)
+  - supertooth-desktop: Qt GUI application
 CONTROL
 
 cat > "$DEBIAN_DIR/postinst" << 'POSTINST'
