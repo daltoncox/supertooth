@@ -1092,6 +1092,14 @@ static void service_accumulate_breakdown(const channelizer_service_t *svc,
                           &out->out_consumer_full);
 }
 
+void session_set_teardown_cb(session_t *session, session_teardown_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->teardown_cb = cb;
+    session->teardown_user = user;
+}
+
 int session_destroy(session_t *session)
 {
     if (!session) return -1;
@@ -1177,6 +1185,10 @@ int session_destroy(session_t *session)
     session->protect_discoverable = 0;
     hci_backend_close(session->hci_backend);
     session->hci_backend = NULL;
+
+    /* Capture and probes are done: the registries are final. */
+    if (session->teardown_cb)
+        session->teardown_cb(session, session->teardown_user);
 
     bredr_registry_hop_stats(&session->bredr_registry, &session->bredr_hop_jobs,
                              &session->bredr_hop_ms);

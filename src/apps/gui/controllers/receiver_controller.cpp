@@ -3,6 +3,7 @@
 
 #include <QByteArray>
 #include <QDebug>
+#include <QFile>
 #include <QLoggingCategory>
 #include <QMetaObject>
 #include <QTimer>
@@ -47,6 +48,8 @@ ReceiverController::~ReceiverController()
     if (m_session)
         backend_session_destroy(m_session);
     m_session = nullptr;
+    backend_device_snapshot_free(m_lastDevices);
+    m_lastDevices = nullptr;
 }
 
 void ReceiverController::setRunning(bool running)
@@ -55,6 +58,53 @@ void ReceiverController::setRunning(bool running)
         return;
     m_running = running;
     emit runningChanged();
+    emit canExportDevicesChanged();
+}
+
+bool ReceiverController::canExportDevices() const
+{
+    return m_running || backend_device_snapshot_count(m_lastDevices) > 0u;
+}
+
+void ReceiverController::setLastDevices(backend_device_snapshot_t *snap)
+{
+    backend_device_snapshot_free(m_lastDevices);
+    m_lastDevices = snap;
+    emit canExportDevicesChanged();
+}
+
+QString ReceiverController::exportDevices(const QUrl &file, const QString &format)
+{
+    const QString path = file.isLocalFile() ? file.toLocalFile() : file.toString();
+    if (path.isEmpty())
+        return tr("No file selected.");
+    const bool json = format.compare(QStringLiteral("json"), Qt::CaseInsensitive) == 0;
+
+    /* Running: this moment's list. Stopped: the list the session left. */
+    backend_device_snapshot_t *fresh = nullptr;
+    const backend_device_snapshot_t *snap = m_lastDevices;
+    if (m_running && m_session)
+    {
+        fresh = backend_session_snapshot_devices(m_session);
+        snap = fresh;
+    }
+    if (!snap)
+        return tr("There are no devices to export yet.");
+
+    char err[512] = {0};
+    const QByteArray native = QFile::encodeName(path);
+    const int rc = backend_device_snapshot_export(
+        snap, native.constData(), json ? BACKEND_EXPORT_JSON : BACKEND_EXPORT_CSV,
+        err, sizeof(err));
+    const size_t count = backend_device_snapshot_count(snap);
+    backend_device_snapshot_free(fresh);
+    if (rc != 0)
+    {
+        qCWarning(lcSession) << "device export failed:" << err;
+        return tr("Export failed: %1").arg(QString::fromLocal8Bit(err));
+    }
+    qCInfo(lcSession) << "exported" << count << "devices to" << path;
+    return QString();
 }
 
 void ReceiverController::setStarting(bool starting)
@@ -275,6 +325,7 @@ bool ReceiverController::start(const QVariantMap &config)
         }, Qt::QueuedConnection);
     });
 
+    setLastDevices(nullptr);
     setStarting(true);
     setRunning(true);
     m_poll.start();
@@ -316,8 +367,13 @@ void ReceiverController::onFinish(int result)
      * no detached cleanup thread, so nothing outlives the controller. */
     if (old_thread && old_thread->joinable())
         old_thread->join();
+    /* The device table keeps showing this session's rows after the stop:
+     * keep them for File > Export before the registries are freed. */
     if (old_session)
+    {
+        setLastDevices(backend_session_snapshot_devices(old_session));
         backend_session_destroy(old_session);
+    }
 
     setStarting(false);
     setStopping(false);

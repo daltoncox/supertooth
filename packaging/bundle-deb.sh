@@ -439,7 +439,7 @@ fi
 echo "=== Copying QML modules ==="
 if [[ -d "$QT_PREFIX/qml" ]]; then
     mkdir -p "$QML_DIR"
-    for qml_mod in QtQuick QtQuick.2 QtQml QtQml.Models QtGraphs QtQuick3D; do
+    for qml_mod in QtCore QtQuick QtQuick.2 QtQml QtQml.Models QtGraphs QtQuick3D; do
         src="$QT_PREFIX/qml/$qml_mod"
         if [[ -d "$src" ]]; then
             cp -a "$src" "$QML_DIR/"

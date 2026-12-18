@@ -61,6 +61,8 @@ typedef struct
     bool list_devices;         /**< -d given (bare = list) */
     const char *device_spec;   /**< -d argument, NULL when bare */
     const char *gain_raw;      /**< -g argument, NULL = device defaults */
+    /** --export-devices file: device list written at session end (NULL = off). */
+    const char *export_devices;
 
     unsigned int channels;     /**< -c (LE or BR/EDR channels, per mode) */
     unsigned int bottom;       /**< -b (LE or BR/EDR channel number) */

@@ -38,6 +38,8 @@
 #include "bredr_display.h"
 #include "bt_assigned_numbers.h"
 #include "cli_options.h"
+#include "device_export.h"
+#include "device_records.h"
 #include "file.h"
 #include "session.h"
 #include "version.h"
@@ -669,6 +671,34 @@ static void print_session_summary(const cli_mode_t *mode,
  * Decode modes
  * -------------------------------------------------------------------------*/
 
+/* --export-devices: the device list as the session ended, taken in
+ * teardown (session_run() frees the registries before it returns). */
+static device_record_t *g_export_recs;
+static size_t g_export_count;
+
+static void export_snapshot(const session_t *session, void *user)
+{
+    (void)user;
+    free(g_export_recs);
+    g_export_recs = device_records_snapshot(session, &g_export_count);
+}
+
+static void export_devices(const char *path)
+{
+    device_export_format_t fmt = device_export_format_for_path(path);
+    char err[512];
+    size_t n = g_export_count;
+    if (device_export_to_path(path, fmt, g_export_recs, n, supertooth_get_version(),
+                              err, sizeof(err)) == 0)
+        printf("Exported %zu device%s to %s (%s)\n", n, n == 1u ? "" : "s", path,
+               fmt == DEVICE_EXPORT_JSON ? "JSON" : "CSV");
+    else
+        fprintf(stderr, "Device export failed: %s\n", err);
+    free(g_export_recs);
+    g_export_recs = NULL;
+    g_export_count = 0u;
+}
+
 /* Open, run and tear down the session for a resolved plan. */
 static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
 {
@@ -692,6 +722,8 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
     }
     /* Ctrl+C / SIGTERM stop the capture loop once the session exists. */
     app_install_sigint_handler(session);
+    if (g_opts.export_devices)
+        session_set_teardown_cb(session, export_snapshot, NULL);
 
     if (mode_decodes_bredr(mode))
     {
@@ -760,6 +792,8 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
         if (result != 0)
             fprintf(stderr, "%s receiver failed.\n", mode->title);
         print_session_summary(mode, plan, session);
+        if (g_opts.export_devices)
+            export_devices(g_opts.export_devices);
     }
 
     /* Detach the signal handler before the session goes away. */

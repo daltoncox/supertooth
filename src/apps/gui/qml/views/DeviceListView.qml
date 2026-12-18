@@ -19,6 +19,10 @@ Item {
 
     property var deviceModel: null
 
+    // Export from the page toolbar; Main opens the save dialog.
+    property bool canExport: false
+    signal exportRequested(string format)
+
     // Selection is tracked by stable device ID, not row index, so that a
     // re-sort (header click or the 1 Hz tick re-ordering volatile RSSI/rate)
     // keeps the same device highlighted instead of latching onto whichever
@@ -389,9 +393,30 @@ ListModel {
         ListElement { label: "5 min"; secs: 300 }
     }
 
+    PageToolbar {
+        id: toolbar
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        canExport: root.canExport
+        exportNoun: qsTr("devices")
+        onExportRequested: function (format) { root.exportRequested(format) }
+
+        Label {
+            Layout.alignment: Qt.AlignVCenter
+            readonly property int n: root.deviceModel ? root.deviceModel.count : 0
+            text: n === 1 ? qsTr("1 device") : qsTr("%1 devices").arg(n)
+            font.pixelSize: 12
+            color: "#9a9a9a"
+        }
+    }
+
     SplitView {
         id: mainSplit
-        anchors.fill: parent
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: toolbar.bottom
+        anchors.bottom: parent.bottom
         orientation: Qt.Horizontal
         handle: Rectangle {
             implicitWidth: 4

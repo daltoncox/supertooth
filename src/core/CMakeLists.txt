@@ -206,8 +206,11 @@ add_library(supertooth_core STATIC
     dsp/edr_detect.c
     dsp/edr_detect.h
     models/receive_event_models.h
+    models/device_export.c
+    models/device_export.h
     models/device_list.c
     models/device_list.h
+    models/device_record.h
     models/phy.h
     models/rssi_tracker.c
     models/rssi_tracker.h
@@ -239,6 +242,7 @@ add_library(supertooth_core STATIC
     service/channelizer_service.c service/channelizer_service.h
     service/channelizer_service_internal.h
     service/collector.c service/collector.h
+    service/device_records.c service/device_records.h
     service/session.c service/session.h
     util/time_util.h
     ${CMAKE_CURRENT_BINARY_DIR}/version.c

@@ -1,5 +1,7 @@
+import QtCore
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Dialogs
 import QtQuick.Layouts
 
 import Supertooth
@@ -13,6 +15,49 @@ ApplicationWindow {
 
     ReceiverController {
         id: receiverController
+    }
+
+    Shortcut {
+        sequence: "Ctrl+Q"
+        onActivated: Qt.quit()
+    }
+
+    // Save dialog for a page toolbar's Export menu. Starts in Documents,
+    // then in the folder of the last export.
+    FileDialog {
+        id: exportDialog
+        property string format: "csv"
+        fileMode: FileDialog.SaveFile
+        title: format === "json" ? qsTr("Export Devices as JSON")
+                                 : qsTr("Export Devices as CSV")
+        nameFilters: format === "json"
+                     ? [qsTr("JSON files (*.json)"), qsTr("All files (*)")]
+                     : [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+        defaultSuffix: format
+        currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+
+        function openFor(fmt) {
+            format = fmt
+            var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
+            selectedFile = currentFolder + "/supertooth-devices-" + stamp + "." + fmt
+            open()
+        }
+
+        onAccepted: {
+            var file = selectedFile.toString()
+            currentFolder = file.substring(0, file.lastIndexOf("/"))
+            var err = receiverController.exportDevices(selectedFile, format)
+            if (err !== "") {
+                exportErrorDialog.text = err
+                exportErrorDialog.open()
+            }
+        }
+    }
+
+    MessageDialog {
+        id: exportErrorDialog
+        title: qsTr("Export failed")
+        buttons: MessageDialog.Ok
     }
 
     FrameListModel {
@@ -121,6 +166,8 @@ ApplicationWindow {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 deviceModel: deviceListModel
+                canExport: receiverController.canExportDevices
+                onExportRequested: function (format) { exportDialog.openFor(format) }
             }
             ConfigView {
                 id: configView

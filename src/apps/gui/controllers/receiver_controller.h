@@ -6,6 +6,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 #include <QTimer>
+#include <QUrl>
 
 #include <memory>
 #include <thread>
@@ -40,6 +41,9 @@ class ReceiverController : public QObject
     // down. running() stays true through both.
     Q_PROPERTY(bool starting READ starting NOTIFY startingChanged)
     Q_PROPERTY(bool stopping READ stopping NOTIFY stoppingChanged)
+    // There is a device list to export: the running session's, or the one
+    // a stopped session left behind (snapshotted before teardown).
+    Q_PROPERTY(bool canExportDevices READ canExportDevices NOTIFY canExportDevicesChanged)
 
 public:
     explicit ReceiverController(QObject *parent = nullptr);
@@ -48,6 +52,7 @@ public:
     bool running() const { return m_running; }
     bool starting() const { return m_starting; }
     bool stopping() const { return m_stopping; }
+    bool canExportDevices() const;
 
     /**
      * Start a capture session. @p config keys (missing keys take the
@@ -88,6 +93,14 @@ public:
     Q_INVOKABLE void stop();
     /** Local Bluetooth adapters: [{devId, name, addr, up, label}]. */
     Q_INVOKABLE QVariantList hciAdapters() const;
+    /**
+     * Write the device list to @p file (a local file URL or path):
+     * @p format "csv" (every scalar field) or "json" (everything, nested
+     * data included). While running it is a snapshot of that moment;
+     * after a stop, the list as the session ended.
+     * @return "" on success, else an error message for the user.
+     */
+    Q_INVOKABLE QString exportDevices(const QUrl &file, const QString &format);
 
 signals:
     void frameDecoded(const QVariantMap &row);
@@ -95,6 +108,7 @@ signals:
     void runningChanged();
     void startingChanged();
     void stoppingChanged();
+    void canExportDevicesChanged();
     void errorOccurred(const QString &message);
     /** The radio could not be used: no device to start on, or the session
      *  failed before capturing (open/configure/start). Emitted alongside
@@ -119,7 +133,11 @@ private:
     // 1 Hz poll: snapshot the core trackers and emit devicesUpdated().
     void pollDevices();
 
+    void setLastDevices(backend_device_snapshot_t *snap);
+
     backend_session_t *m_session = nullptr;
+    // Device list of the last stopped session (nullptr once a new one starts).
+    backend_device_snapshot_t *m_lastDevices = nullptr;
     std::unique_ptr<std::thread> m_thread;
     bool m_running = false;
     bool m_starting = false;

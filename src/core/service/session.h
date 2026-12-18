@@ -177,6 +177,10 @@ typedef struct session {
      * called both from within session_run() and by the owner afterwards). */
     int torn_down;
 
+    /* session_set_teardown_cb(): called once in teardown, registries intact. */
+    void (*teardown_cb)(const struct session *session, void *user);
+    void *teardown_user;
+
     /* Snapshot of the total dropped-block count, taken just before the
      * dispatchers are reset during session_destroy().  The live counters are
      * zeroed by the reset, so this is what callers must read after a run. */
@@ -293,6 +297,16 @@ void session_set_bredr_discover_interval(session_t *session, unsigned int second
 int session_enable_bredr_active_info(session_t *session, int hci_dev,
                                      unsigned int probes, char *msg,
                                      size_t msg_len);
+
+/**
+ * Be called once during teardown (session_destroy(), which session_run()
+ * runs itself before returning), after capture has stopped and while the
+ * registries still hold everything: the last moment session_get_*() can
+ * read the device list. Runs on the tearing-down thread. Call after
+ * session_init().
+ */
+typedef void (*session_teardown_fn)(const session_t *session, void *user);
+void session_set_teardown_cb(session_t *session, session_teardown_fn cb, void *user);
 
 /** Be told when a central's active info changes (called on the probe
  *  worker thread, after the registry has it). Call before session_run(). */

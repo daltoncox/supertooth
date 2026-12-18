@@ -118,6 +118,7 @@ static void test_defaults(void)
     CHECK_TRUE("default discover interval", o.discover_interval_s == 30u);
     CHECK_TRUE("default page discoverable off", !o.page_discoverable);
     CHECK_TRUE("default hci0", o.hci_dev == 0 && !o.list_hci);
+    CHECK_TRUE("default no device export", o.export_devices == NULL);
 }
 
 static void test_parse_le(void)
@@ -254,6 +255,12 @@ static void test_parse_bredr(void)
     CHECK_TRUE("bad view rejected", parse(&k_bredr, &o, 3, bad_view) == CLI_PARSE_EXIT_FAIL);
     const char *pfb[] = {"bredr", "--pfb-threads", "0"};
     CHECK_TRUE("pfb 0 rejected", parse(&k_bredr, &o, 3, pfb) == CLI_PARSE_EXIT_FAIL);
+    const char *exp[] = {"bredr", "--export-devices", "out.json"};
+    CHECK_TRUE("export parse ok", parse(&k_bredr, &o, 3, exp) == CLI_PARSE_OK &&
+                                      o.export_devices &&
+                                      strcmp(o.export_devices, "out.json") == 0);
+    const char *exp_empty[] = {"le", "--export-devices", ""};
+    CHECK_TRUE("empty export rejected", parse(&k_le, &o, 3, exp_empty) == CLI_PARSE_EXIT_FAIL);
 }
 
 static void test_parse_record(void)
@@ -266,6 +273,9 @@ static void test_parse_record(void)
     CHECK_TRUE("record -v rejected", parse(&k_record, &o, 3, view) == CLI_PARSE_EXIT_FAIL);
     const char *exh[] = {"record", "--exhaustive"};
     CHECK_TRUE("record --exhaustive rejected", parse(&k_record, &o, 2, exh) == CLI_PARSE_EXIT_FAIL);
+    const char *exp[] = {"record", "--export-devices", "out.csv"};
+    CHECK_TRUE("record --export-devices rejected",
+               parse(&k_record, &o, 3, exp) == CLI_PARSE_EXIT_FAIL);
 
     FILE *saved = stdout;
     stdout = fopen("/dev/null", "w");

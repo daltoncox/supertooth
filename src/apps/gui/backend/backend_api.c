@@ -5,6 +5,7 @@
  */
 #include "backend_api.h"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -26,7 +27,9 @@
 #include "bt_lmp.h"
 #include "bt_oui.h"
 #include "hci_raw.h"
+#include "device_export.h"
 #include "device_list.h"
+#include "device_records.h"
 #include "radio_common.h"
 #include "version.h"
 
@@ -53,6 +56,15 @@ struct backend_session
     void               *status_user;
     backend_started_fn  started_cb;
     void               *started_user;
+
+    /* Device list: read live while the session runs (live = 1), else the
+     * copy taken at teardown, just before the registries are freed
+     * (session_run() frees them before it returns). The lock keeps a live
+     * read from overlapping that teardown. */
+    pthread_mutex_t     records_lock;
+    int                 live;
+    device_record_t    *final_recs;
+    size_t              final_count;
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -1069,63 +1081,6 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     bs->on_row(&row, bs->user);
 }
 
-/* Active info columns of a BR/EDR connection row. */
-/* List the non-zero packet-type counters (BR/EDR snapshot type_counts). */
-static void backend_fill_pkt_types(backend_entity_t *e, const uint32_t counts[2][32],
-                                   bool esco_lt)
-{
-    e->pkt_type_count = 0u;
-    for (unsigned int k = 0; k < 32u && e->pkt_type_count < BACKEND_PKT_TYPE_MAX; k++)
-    {
-        if (!counts[0][k] && !counts[1][k])
-            continue;
-        backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
-        snprintf(t->name, sizeof(t->name), "%s", bredr_packet_key_name(k, esco_lt));
-        t->from_central = counts[0][k];
-        t->to_central = counts[1][k];
-    }
-}
-
-static void backend_fill_active_info(backend_entity_t *e, const bredr_remote_info_t *ri)
-{
-    static const char *const states[] = {"", "pending", "querying", "complete",
-                                         "gave up"};
-    e->active_state = ri->state;
-    if (ri->state == BREDR_REMOTE_INFO_NONE)
-        return;
-    const char *st = (ri->state >= 0 && ri->state <= BREDR_REMOTE_INFO_GAVE_UP)
-                         ? states[ri->state] : "?";
-    if (ri->state == BREDR_REMOTE_INFO_PENDING && ri->attempts > 0u)
-        st = "retrying";
-    /* Identity done, only the NAP left: say what it is doing. */
-    char napst[64];
-    if (ri->nap_wanted && (ri->have & BREDR_REMOTE_HAVE_FEATURES) &&
-        ri->state != BREDR_REMOTE_INFO_COMPLETE)
-    {
-        snprintf(napst, sizeof(napst), "finding NAP via role switch (%u switch%s)",
-                 ri->role_switches, ri->role_switches == 1u ? "" : "es");
-        st = napst;
-    }
-    if (ri->state != BREDR_REMOTE_INFO_COMPLETE && ri->last_error[0])
-        snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s (%s)",
-                 st, ri->attempts, ri->attempts == 1u ? "" : "s", ri->last_error);
-    else
-        snprintf(e->active_status, sizeof(e->active_status), "%s, %u attempt%s", st,
-                 ri->attempts, ri->attempts == 1u ? "" : "s");
-    if (ri->have & BREDR_REMOTE_HAVE_NAME)
-        snprintf(e->name, sizeof(e->name), "%s", ri->name); /* untruncated */
-    if (ri->have & BREDR_REMOTE_HAVE_VERSION)
-    {
-        snprintf(e->lmp_version, sizeof(e->lmp_version), "%s (0x%x), subversion 0x%x",
-                 bt_lmp_version_name(ri->lmp_version), ri->lmp_version,
-                 ri->lmp_subversion);
-        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s (%u)",
-                 bt_assigned_company_name(ri->manufacturer), ri->manufacturer);
-    }
-    memcpy(e->lmp_features, ri->features, sizeof(e->lmp_features));
-    e->lmp_pages_valid = ri->pages_valid;
-}
-
 /* ---------------------------------------------------------------------------
  * Public API
  * ---------------------------------------------------------------------------*/
@@ -1142,6 +1097,7 @@ backend_session_t *backend_session_create(void)
         return NULL;
     }
     bs->full_clock_solving = 1;
+    pthread_mutex_init(&bs->records_lock, NULL);
     return bs;
 }
 
@@ -1268,7 +1224,44 @@ void backend_session_destroy(backend_session_t *session)
     if (session->session)
         session_destroy(session->session);
     free(session->session);
+    free(session->final_recs);
+    pthread_mutex_destroy(&session->records_lock);
     free(session);
+}
+
+/* Teardown hook: keep the final device list before the registries go. */
+static void backend_session_teardown(const session_t *session, void *user)
+{
+    backend_session_t *bs = (backend_session_t *)user;
+    size_t n = 0u;
+    pthread_mutex_lock(&bs->records_lock);
+    device_record_t *recs = device_records_snapshot(session, &n);
+    free(bs->final_recs);
+    bs->final_recs = recs;
+    bs->final_count = n;
+    bs->live = 0;
+    pthread_mutex_unlock(&bs->records_lock);
+}
+
+/* The device list now (live), or as the last run ended; NULL when none. */
+static device_record_t *backend_session_records(backend_session_t *bs, size_t *n)
+{
+    *n = 0u;
+    device_record_t *recs = NULL;
+    pthread_mutex_lock(&bs->records_lock);
+    if (bs->live)
+        recs = device_records_snapshot(bs->session, n);
+    else if (bs->final_count > 0u)
+    {
+        recs = malloc(bs->final_count * sizeof(*recs));
+        if (recs)
+        {
+            memcpy(recs, bs->final_recs, bs->final_count * sizeof(*recs));
+            *n = bs->final_count;
+        }
+    }
+    pthread_mutex_unlock(&bs->records_lock);
+    return recs;
 }
 
 /* Reset per-run state and initialise the core session for @p input_type.
@@ -1291,10 +1284,20 @@ static int backend_session_begin(backend_session_t *bs, int input_type,
         .debug = g_gui_debug,
     };
     backend_resolve_gain(input_type, gain, &cfg.gain);
+    pthread_mutex_lock(&bs->records_lock);
+    free(bs->final_recs);
+    bs->final_recs = NULL;
+    bs->final_count = 0u;
+    bs->live = 0;
+    pthread_mutex_unlock(&bs->records_lock);
     if (session_init(bs->session, &cfg) != 0)
         return -1;
-    /* session_init() clears the session: set the started hook after it. */
+    /* session_init() clears the session: set the hooks after it. */
     session_set_started_cb(bs->session, bs->started_cb, bs->started_user);
+    session_set_teardown_cb(bs->session, backend_session_teardown, bs);
+    pthread_mutex_lock(&bs->records_lock);
+    bs->live = 1;
+    pthread_mutex_unlock(&bs->records_lock);
     return 0;
 }
 
@@ -1444,21 +1447,79 @@ int backend_get_default_device(char *out_type_name, size_t type_len,
     return 0;
 }
 
-/* See BACKEND_ID_NS_*: protocol namespace in the high word; 0 stays "none". */
-static uint64_t entity_id(unsigned int ns, uint64_t core_id)
-{
-    return core_id ? ((uint64_t)ns << 32) | (core_id & 0xFFFFFFFFu) : 0u;
-}
+_Static_assert(BACKEND_ID_NS_BREDR == DEVICE_RECORD_NS_BREDR &&
+                   BACKEND_ID_NS_LE == DEVICE_RECORD_NS_LE,
+               "backend entity ids are device record ids");
+_Static_assert(BACKEND_LT_SLOT_CENTRAL == DEVICE_RECORD_LT_CENTRAL,
+               "backend Central slot is the record's");
+_Static_assert(BACKEND_ESCO_YES == BREDR_ESCO_YES &&
+                   BACKEND_ESCO_SCO_OR_ESCO == BREDR_ESCO_SCO_OR_ESCO,
+               "backend eSCO states are the link's");
 
-/* "<IEEE vendor> (NN:NN:UU)" for a full BD_ADDR. */
-static void backend_format_oui(backend_entity_t *e, uint32_t lap, uint8_t uap,
-                               uint16_t nap)
+#define COPY_STR(dst, src) snprintf((dst), sizeof(dst), "%s", (src))
+
+/* One device record as the GUI table's row. */
+static void entity_from_record(backend_entity_t *e, const device_record_t *r)
 {
-    uint64_t a = ((uint64_t)nap << 32) | ((uint64_t)uap << 24) | (lap & 0xFFFFFFu);
-    const char *v = bt_oui_lookup(a);
-    snprintf(e->oui, sizeof(e->oui), "%s (%02X:%02X:%02X)",
-             v ? v : bt_oui_available() ? "Unregistered" : "No OUI database",
-             (unsigned)(nap >> 8), (unsigned)(nap & 0xFFu), uap);
+    memset(e, 0, sizeof(*e));
+    e->id = r->id;
+    e->kind = (int)r->kind;
+    COPY_STR(e->proto, r->proto);
+    COPY_STR(e->addr, r->addr);
+    if (r->bdaddr[0])
+        snprintf(e->bdaddr, sizeof(e->bdaddr), "%s%s", r->bdaddr,
+                 r->nap_known ? "" : " (NAP unknown)");
+    COPY_STR(e->oui, r->oui);
+    COPY_STR(e->device, r->label);
+    COPY_STR(e->addr_type, r->addr_type);
+    COPY_STR(e->name, r->name);
+    COPY_STR(e->manufacturer, r->manufacturer);
+    COPY_STR(e->services, r->services);
+    COPY_STR(e->appearance, r->appearance);
+    COPY_STR(e->flags, r->flags);
+    COPY_STR(e->device_class, r->device_class);
+    COPY_STR(e->cod_major, r->cod_major);
+    COPY_STR(e->cod_minor, r->cod_minor);
+    COPY_STR(e->cod_services, r->cod_services);
+    e->tx_power = r->tx_power;
+    e->tx_power_valid = r->tx_power_valid;
+    e->rssi_db = r->rssi_db;
+    e->rssi_valid = r->rssi_valid;
+    e->first_seen_ms = r->first_seen_ms;
+    e->last_seen_ms = r->last_seen_ms;
+    e->total_packets = r->total_packets;
+    e->packet_rate = r->packet_rate;
+    e->crc_init = r->crc_init;
+    e->crc_init_confirmed = r->crc_init_confirmed;
+    e->crc_init_candidates = r->crc_init_candidates;
+    e->group_id = r->group_id;
+    e->lt_slot = r->lt_slot;
+    e->inquiry = r->inquiry;
+    COPY_STR(e->bredr_clock, r->bredr_clock);
+    e->bredr_clock_valid = r->clock_locked;
+    e->bredr_uap_from_hop = r->uap_from_hop;
+    COPY_STR(e->afh_map, r->afh_map);
+    e->afh_used = r->afh_used;
+    e->afh_unused = r->afh_unused;
+    COPY_STR(e->phy_mix, r->phy_mix);
+    e->active_state = r->active_state;
+    COPY_STR(e->active_status, r->active_status);
+    COPY_STR(e->lmp_version, r->lmp_version);
+    memcpy(e->lmp_features, r->lmp_features, sizeof(e->lmp_features));
+    e->lmp_pages_valid = (int)r->lmp_pages_valid;
+    /* Piconet rows were flagged discoverable only for the export (their
+     * LAP was found by an inquiry); the table marks the Central. */
+    e->discoverable = r->kind != ENTITY_BREDR_CONNECTION && r->discoverable;
+    for (unsigned int i = 0; i < r->pkt_type_count && e->pkt_type_count < BACKEND_PKT_TYPE_MAX; i++)
+    {
+        backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
+        COPY_STR(t->name, r->pkt_types[i].name);
+        t->from_central = r->pkt_types[i].from_central;
+        t->to_central = r->pkt_types[i].to_central;
+        t->undirected = r->pkt_types[i].undirected;
+    }
+    e->esco_state = r->esco_state;
+    e->esco_interval_slots = r->esco_interval_slots;
 }
 
 size_t backend_session_poll_entities(backend_session_t *session,
@@ -1466,175 +1527,65 @@ size_t backend_session_poll_entities(backend_session_t *session,
 {
     if (!session || !session->session || !out || max == 0u)
         return 0u;
-
-    session_t *s = session->session;
-    size_t cap = max;
     size_t n = 0u;
-
-    bredr_device_snapshot_t     *bd = (bredr_device_snapshot_t *)calloc(cap, sizeof(*bd));
-    bredr_connection_snapshot_t *bp = (bredr_connection_snapshot_t *)calloc(cap, sizeof(*bp));
-    ble_device_snapshot_t       *ld = (ble_device_snapshot_t *)calloc(cap, sizeof(*ld));
-    ble_connection_snapshot_t   *lp = (ble_connection_snapshot_t *)calloc(cap, sizeof(*lp));
-    bredr_discovered_snapshot_t *dd = (bredr_discovered_snapshot_t *)calloc(cap, sizeof(*dd));
-    if (!bd || !bp || !ld || !lp || !dd)
-    {
-        free(bd); free(bp); free(ld); free(lp); free(dd);
-        return 0u;
-    }
-
-    size_t nb = session_get_bredr_devices(s, bd, cap);
-    size_t np = session_get_bredr_connections(s, bp, cap);
-    size_t nl = session_get_ble_devices(s, ld, cap);
-    size_t nq = session_get_ble_connections(s, lp, cap);
-    size_t nd = session_get_bredr_discovered(s, dd, cap);
-
-    #define EMIT_BASE(e, snap, ns)                                            \
-        do {                                                                  \
-            (e)->id = entity_id(ns, (snap)->id);                             \
-            (e)->kind = (int)(snap)->kind;                                   \
-            (e)->rssi_db = (snap)->rssi_db;                                  \
-            (e)->rssi_valid = (snap)->rssi_valid;                            \
-            (e)->first_seen_ms = (snap)->first_seen_ms;                      \
-            (e)->last_seen_ms = (snap)->last_seen_ms;                        \
-            (e)->total_packets = (snap)->total_packets;                      \
-            (e)->packet_rate = (snap)->packet_rate;                          \
-            snprintf((e)->addr, sizeof((e)->addr), "%s", (snap)->addr_str);  \
-        } while (0)
-
-    for (size_t i = 0; i < nb && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bd[i], BACKEND_ID_NS_BREDR);
-        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
-        snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
-        e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
-        e->lt_slot = (int)bd[i].lt_addr;
-        e->esco_state = bd[i].esco_state;
-        e->esco_interval_slots = bd[i].esco_interval_slots;
-        bool esco_names = bd[i].esco_state == BACKEND_ESCO_YES;
-        if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
-            for (size_t j = 0; j < np; j++)
-                if (bp[j].id == bd[i].connection_id)
-                    esco_names = bp[j].esco_lt_mask != 0u;
-        backend_fill_pkt_types(e, bd[i].type_counts, esco_names);
-        snprintf(e->name, sizeof(e->name), "%s", bd[i].name);
-        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", bd[i].manufacturer);
-        if (bd[i].lt_addr == BREDR_DEVICE_LT_CENTRAL)
-        {
-            e->discoverable = bd[i].discoverable;
-            backend_fill_active_info(e, &bd[i].remote);
-            snprintf(e->device_class, sizeof(e->device_class), "%s",
-                     bd[i].device_class);
-            if (bd[i].has_cod)
-                bt_cod_format_parts(bd[i].cod, e->cod_major, sizeof(e->cod_major),
-                                    e->cod_minor, sizeof(e->cod_minor),
-                                    e->cod_services, sizeof(e->cod_services));
-            /* Paging needs only LAP+UAP, so 00:00 is the usable address
-             * until an FHS (or a local adapter) gives the real NAP. */
-            snprintf(e->bdaddr, sizeof(e->bdaddr),
-                     "%02X:%02X:%02X:%02X:%02X:%02X%s",
-                     (unsigned)(bd[i].nap >> 8), (unsigned)(bd[i].nap & 0xFFu),
-                     bd[i].uap, (unsigned)((bd[i].lap >> 16) & 0xFFu),
-                     (unsigned)((bd[i].lap >> 8) & 0xFFu),
-                     (unsigned)(bd[i].lap & 0xFFu),
-                     bd[i].nap_source == BREDR_NAP_UNKNOWN ? " (NAP unknown)" : "");
-            if (bd[i].nap_source != BREDR_NAP_UNKNOWN)
-                backend_format_oui(e, bd[i].lap, bd[i].uap, bd[i].nap);
-        }
-    }
-    for (size_t i = 0; i < np && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bp[i], BACKEND_ID_NS_BREDR);
-        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
-        snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
-        /* Piconet linkage: the connection owns its group. */
-        e->group_id = e->id;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-        e->inquiry = bredr_lap_is_inquiry(bp[i].lap);
-        bredr_format_clock(&bp[i], e->bredr_clock, sizeof(e->bredr_clock));
-        e->bredr_clock_valid = bp[i].clk27_valid;
-        e->bredr_uap_from_hop = bp[i].uap_from_hop;
-        bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
-        e->afh_used = bp[i].afh_used;
-        e->afh_unused = bp[i].afh_unused;
-        bredr_format_phy_mix(&bp[i], e->phy_mix, sizeof(e->phy_mix));
-        /* Basic-rate 0x7 reads EV3 once an LT_ADDR is known to be eSCO (SCO
-         * HV3 and eSCO EV3 in one piconet at once is not expected). */
-        backend_fill_pkt_types(e, bp[i].type_counts, bp[i].esco_lt_mask != 0u);
-        if (bp[i].unidentified_pkts > 0u && e->pkt_type_count < BACKEND_PKT_TYPE_MAX)
-        {
-            backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
-            snprintf(t->name, sizeof(t->name), "%s", BACKEND_PKT_TYPE_UNIDENTIFIED);
-            t->undirected = bp[i].unidentified_pkts;
-        }
-    }
-    for (size_t i = 0; i < nl && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &ld[i], BACKEND_ID_NS_LE);
-        snprintf(e->proto, sizeof(e->proto), "LE");
-        snprintf(e->device, sizeof(e->device), "%s", ld[i].label);
-        snprintf(e->addr_type, sizeof(e->addr_type), "%s", ld[i].addr_type);
-        snprintf(e->name, sizeof(e->name), "%s", ld[i].name);
-        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s",
-                 ld[i].manufacturer);
-        snprintf(e->services, sizeof(e->services), "%s", ld[i].services);
-        snprintf(e->appearance, sizeof(e->appearance), "%s", ld[i].appearance);
-        snprintf(e->flags, sizeof(e->flags), "%s", ld[i].flags);
-        snprintf(e->device_class, sizeof(e->device_class), "%s", ld[i].device_class);
-        if (ld[i].has_cod)
-            bt_cod_format_parts(ld[i].cod, e->cod_major, sizeof(e->cod_major),
-                                e->cod_minor, sizeof(e->cod_minor),
-                                e->cod_services, sizeof(e->cod_services));
-        e->tx_power = ld[i].tx_power;
-        e->tx_power_valid = ld[i].tx_power_valid;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-    }
-    for (size_t i = 0; i < nq && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &lp[i], BACKEND_ID_NS_LE);
-        snprintf(e->proto, sizeof(e->proto), "LE");
-        snprintf(e->device, sizeof(e->device), "%s", lp[i].label);
-        e->crc_init = lp[i].crc_init;
-        e->crc_init_confirmed = lp[i].crc_init_confirmed;
-        e->crc_init_candidates = lp[i].candidate_count;
-        ble_format_phy_mix(lp[i].phy_packets, e->phy_mix, sizeof(e->phy_mix));
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-    }
-
-    for (size_t i = 0; i < nd && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &dd[i], BACKEND_ID_NS_BREDR);
-        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
-        snprintf(e->device, sizeof(e->device), "%s", dd[i].label);
-        snprintf(e->bdaddr, sizeof(e->bdaddr), "%s", dd[i].addr_str);
-        backend_format_oui(e, dd[i].lap, dd[i].uap, dd[i].nap);
-        snprintf(e->name, sizeof(e->name), "%s", dd[i].name);
-        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s", dd[i].manufacturer);
-        snprintf(e->device_class, sizeof(e->device_class), "%s", dd[i].device_class);
-        if (dd[i].has_cod)
-            bt_cod_format_parts(dd[i].cod, e->cod_major, sizeof(e->cod_major),
-                                e->cod_minor, sizeof(e->cod_minor),
-                                e->cod_services, sizeof(e->cod_services));
-        e->tx_power = dd[i].tx_power;
-        e->tx_power_valid = dd[i].tx_power_valid;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-        e->discoverable = 1;
-        backend_fill_active_info(e, &dd[i].remote);
-    }
-
-    #undef EMIT_BASE
-
-    free(bd); free(bp); free(ld); free(lp); free(dd);
+    device_record_t *recs = backend_session_records(session, &n);
+    if (n > max)
+        n = max;
+    for (size_t i = 0; i < n; i++)
+        entity_from_record(&out[i], &recs[i]);
+    free(recs);
     return n;
+}
+
+/* ---------------------------------------------------------------------------
+ * Device export
+ * ---------------------------------------------------------------------------*/
+
+struct backend_device_snapshot
+{
+    device_record_t *recs;
+    size_t           count;
+};
+
+backend_device_snapshot_t *backend_session_snapshot_devices(backend_session_t *session)
+{
+    if (!session || !session->session)
+        return NULL;
+    backend_device_snapshot_t *snap = calloc(1, sizeof(*snap));
+    if (!snap)
+        return NULL;
+    snap->recs = backend_session_records(session, &snap->count);
+    return snap;
+}
+
+size_t backend_device_snapshot_count(const backend_device_snapshot_t *snap)
+{
+    return snap ? snap->count : 0u;
+}
+
+void backend_device_snapshot_free(backend_device_snapshot_t *snap)
+{
+    if (!snap)
+        return;
+    free(snap->recs);
+    free(snap);
+}
+
+int backend_device_snapshot_export(const backend_device_snapshot_t *snap,
+                                   const char *path, int format, char *err,
+                                   size_t errcap)
+{
+    if (!snap)
+    {
+        if (err && errcap)
+            snprintf(err, errcap, "no devices to export");
+        return -1;
+    }
+    return device_export_to_path(path,
+                                 format == BACKEND_EXPORT_JSON ? DEVICE_EXPORT_JSON
+                                                               : DEVICE_EXPORT_CSV,
+                                 snap->recs, snap->count, supertooth_get_version(),
+                                 err, errcap);
 }
 
 const char *backend_version(void)

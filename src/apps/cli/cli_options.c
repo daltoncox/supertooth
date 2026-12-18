@@ -27,6 +27,7 @@ enum
     OPT_DISCOVER_INTERVAL,
     OPT_HCI,
     OPT_LE_PHY,
+    OPT_EXPORT_DEVICES,
 };
 
 /* Every option any mode accepts; a mode sees the rows whose feature it
@@ -48,6 +49,7 @@ static const cli_option_row_t s_options[] = {
     {{"debug", no_argument, NULL, OPT_DEBUG}, NULL, 0u},
     {{"exhaustive", no_argument, NULL, OPT_EXHAUSTIVE}, NULL, CLI_F_DECODE},
     {{"pfb-threads", required_argument, NULL, OPT_PFB_THREADS}, NULL, CLI_F_DECODE},
+    {{"export-devices", required_argument, NULL, OPT_EXPORT_DEVICES}, NULL, CLI_F_DECODE},
     {{"ac-errors", required_argument, NULL, OPT_AC_ERRORS}, NULL, CLI_F_BREDR},
     {{"full-clock-solving", required_argument, NULL, OPT_FULL_CLOCK}, NULL, CLI_F_BREDR},
     {{"probe-names", required_argument, NULL, OPT_PROBE_NAMES}, NULL, CLI_F_BREDR},
@@ -270,6 +272,8 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
                    "Replay as fast as consumers allow, never drop (default: realtime)");
         usage_line("--pfb-threads <n>",
                    "PFB channelizer worker threads (default: auto from sample rate)");
+        usage_line("--export-devices <file>",
+                   "Write the device list when the session ends (.json: JSON, else CSV)");
     }
     if (f & (CLI_F_LAP | CLI_F_BREDR))
     {
@@ -425,6 +429,11 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
             break;
         case 'g':
             o->gain_raw = optarg;
+            break;
+        case OPT_EXPORT_DEVICES:
+            if (!optarg || !optarg[0])
+                return bad_value(mode, prog, "--export-devices", optarg, "a file name");
+            o->export_devices = optarg;
             break;
         case OPT_DEBUG:
             o->debug = true;

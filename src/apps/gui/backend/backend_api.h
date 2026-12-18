@@ -126,7 +126,7 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
 #define BACKEND_PKT_TYPE_MAX 32
 typedef struct
 {
-    char     name[12];       /**< "DM1", "2-DH5", "EV3" ... */
+    char     name[16];       /**< "DM1", "2-DH5", "EV3", "Unidentified" */
     uint32_t from_central;   /**< sent by the central */
     uint32_t to_central;     /**< sent by a peripheral */
     unsigned long undirected; /**< direction unknown ("Unidentified": the
@@ -525,6 +525,27 @@ unsigned int backend_le_channel_for_rf(unsigned int rf);
 
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max);
+
+/* ---- Device export -------------------------------------------------------
+ * A snapshot holds every device-list row with all its fields; it outlives
+ * the session, so the list of a stopped session can still be exported. */
+
+#define BACKEND_EXPORT_CSV  0 /**< every scalar field, one row per device */
+#define BACKEND_EXPORT_JSON 1 /**< everything, nested data included */
+
+typedef struct backend_device_snapshot backend_device_snapshot_t;
+
+/** Snapshot the session's device list: live while it runs, else the list
+ *  as the last run ended (kept at teardown). NULL when there is no session. */
+backend_device_snapshot_t *backend_session_snapshot_devices(backend_session_t *session);
+size_t backend_device_snapshot_count(const backend_device_snapshot_t *snap);
+void backend_device_snapshot_free(backend_device_snapshot_t *snap);
+
+/** Write @p snap to @p path (UTF-8) as BACKEND_EXPORT_*. Returns 0, or -1
+ *  with a message in @p err. */
+int backend_device_snapshot_export(const backend_device_snapshot_t *snap,
+                                   const char *path, int format, char *err,
+                                   size_t errcap);
 
 /** Build version string (e.g. "v1.2.3" or a git describe). */
 const char *backend_version(void);

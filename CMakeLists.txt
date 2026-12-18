@@ -9,6 +9,12 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 add_compile_definitions($<$<COMPILE_LANGUAGE:C>:_DEFAULT_SOURCE>)
 
+# Installed binaries keep the RPATH entries for libraries linked from outside
+# the system dirs (/opt/birriasdr/lib, /opt/bladerf/lib, ...): cmake --install
+# otherwise strips them and the binary fails with "libbirriasdr.so.0: cannot
+# open shared object file". The .deb bundle rewrites RPATH with patchelf.
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+
 # Default to an optimized build when the user doesn't specify one explicitly
 # (e.g. plain `cmake ..` previously meant unoptimized -O0). Single-config
 # generators only; multi-config generators (Visual Studio, Xcode) and explicit
