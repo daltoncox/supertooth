@@ -14,6 +14,9 @@ Item {
     property alias valueRole: combo.valueRole
     property alias currentIndex: combo.currentIndex
     property alias currentText: combo.currentText
+    // For a custom popup delegate (e.g. one that disables some entries).
+    property alias delegate: combo.delegate
+    readonly property alias highlightedIndex: combo.highlightedIndex
     // Error state: red outline + label, with errorText as a hover tooltip.
     property bool error: false
     property string errorText: ""

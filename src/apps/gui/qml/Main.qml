@@ -188,6 +188,7 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 running: receiverController.running
                 hciAdapters: receiverController.hciAdapters()
+                controller: receiverController
                 onRefreshHciAdapters: hciAdapters = receiverController.hciAdapters()
             }
         }

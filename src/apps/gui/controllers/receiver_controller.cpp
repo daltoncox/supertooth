@@ -461,6 +461,15 @@ QVariantList ReceiverController::hciAdapters() const
     return out;
 }
 
+bool ReceiverController::inputOwnsHci(int inputType, const QString &deviceId,
+                                      int hciDev) const
+{
+    if (deviceId.isEmpty())
+        return false;
+    return backend_input_owns_hci(inputType, deviceId.toUtf8().constData(),
+                                  hciDev) != 0;
+}
+
 /* static */ void ReceiverController::rowTrampoline(const backend_row_t *row,
                                                     void *user)
 {

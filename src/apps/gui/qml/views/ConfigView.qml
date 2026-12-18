@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -38,8 +40,8 @@ Rectangle {
     // Active Info Collection: once a piconet central's UAP is known, ask it
     // over a local Bluetooth adapter for its name (no privileges needed)
     // and/or its LMP version, manufacturer and features (needs privileges:
-    // polkit prompt). Both off by default, matching --probe-names and
-    // --probe-extended-info.
+    // polkit, no prompt for the supertooth group). Both off by default,
+    // matching --probe-names and --probe-extended-info.
     property bool probeNames: false
     property bool probeExtended: false
     // Probe Discoverable: while no probe is due, the adapter runs an HCI
@@ -67,16 +69,42 @@ Rectangle {
                 return hciAdapters[i].devId
         return hciAdapters.length > 0 ? hciAdapters[0].devId : 0
     }
+    // ReceiverController (set by Main.qml): its inputOwnsHci() says whether
+    // an adapter is the selected receiver's own controller (a BirriaSDR
+    // dongle's MediaTek hciN), which a session takes over.
+    property var controller: null
+    // Per hciAdapters entry: owned by the selected receiver (greyed out in
+    // the adapter list, never selected, not counted as available).
+    readonly property var hciOwned: {
+        var out = []
+        for (var i = 0; i < hciAdapters.length; i++)
+            out.push(controller !== null &&
+                     controller.inputOwnsHci(inputType, deviceID, hciAdapters[i].devId))
+        return out
+    }
+    readonly property int usableHciCount: {
+        var n = 0
+        for (var i = 0; i < hciOwned.length; i++)
+            if (!hciOwned[i])
+                n++
+        return n
+    }
     // Last outcome of opening the adapter (shown under the switch).
     property string activeInfoMessage: ""
     property bool activeInfoOk: true
     signal refreshHciAdapters()
-    // After a refresh, keep the selected adapter if it is still there (by
-    // address); otherwise fall back to the first one.
-    onHciAdaptersChanged: {
+    // After a refresh or a receiver change, keep the selected adapter if it
+    // is still there (by address) and not the receiver's own; otherwise fall
+    // back to the first usable one.
+    onHciOwnedChanged: {
         for (var i = 0; i < hciAdapters.length; i++)
-            if (hciAdapters[i].addr === hciAddr)
+            if (hciAdapters[i].addr === hciAddr && !hciOwned[i])
                 return
+        for (var j = 0; j < hciAdapters.length; j++)
+            if (!hciOwned[j]) {
+                hciAddr = hciAdapters[j].addr
+                return
+            }
         hciAddr = hciAdapters.length > 0 ? hciAdapters[0].addr : ""
     }
     // RX gains. HackRF: LNA 0,8,...,40 (default 24), VGA even 0-62
@@ -203,9 +231,9 @@ Rectangle {
             acErrors: acErrors,
             fullClockSolving: fullClockSolving,
             lePhys: lePhys,
-            probeNames: probeNames && hciAdapters.length > 0,
-            probeExtended: probeExtended && hciAdapters.length > 0,
-            probeDiscoverable: probeDiscoverable && hciAdapters.length > 0,
+            probeNames: probeNames && usableHciCount > 0,
+            probeExtended: probeExtended && usableHciCount > 0,
+            probeDiscoverable: probeDiscoverable && usableHciCount > 0,
             discoverInterval: discoverInterval,
             pageDiscoverable: pageDiscoverable && probeDiscoverable &&
                                  (probeNames || probeExtended),
@@ -546,8 +574,8 @@ Rectangle {
             }
 
             // BirriaSDR: raw gain codes. Starting a session takes the
-            // dongle's Wi-Fi/Bluetooth away until Stop (admin password via
-            // polkit; the first takeover can take ~10 s).
+            // dongle's Wi-Fi/Bluetooth away until Stop (polkit; no password
+            // for the supertooth group; the first takeover can take ~10 s).
             RowLayout {
                 spacing: 4
                 visible: root.inputType === 3
@@ -681,7 +709,7 @@ Rectangle {
                     Switch {
                         id: probeNamesSwitch
                         enabled: !root.running && root.sessionTypeIndex !== 1 &&
-                                 root.hciAdapters.length > 0
+                                 root.usableHciCount > 0
                         checked: root.probeNames
                         text: checked ? qsTr("On") : qsTr("Off")
 
@@ -693,14 +721,14 @@ Rectangle {
                     }
 
                     Label {
-                        text: qsTr("Probe Extended Info (needs admin)")
+                        text: qsTr("Probe Extended Info")
                         color: "#cccccc"
                     }
 
                     Switch {
                         id: probeExtendedSwitch
                         enabled: !root.running && root.sessionTypeIndex !== 1 &&
-                                 root.hciAdapters.length > 0
+                                 root.usableHciCount > 0
                         checked: root.probeExtended
                         text: checked ? qsTr("On") : qsTr("Off")
 
@@ -723,7 +751,7 @@ Rectangle {
                         Switch {
                             id: probeDiscoverableSwitch
                             enabled: !root.running && root.sessionTypeIndex !== 1 &&
-                                     root.hciAdapters.length > 0
+                                     root.usableHciCount > 0
                             checked: root.probeDiscoverable
                             text: checked ? qsTr("On") : qsTr("Off")
                             ToolTip.visible: hovered
@@ -802,7 +830,22 @@ Rectangle {
                                 return 0
                             }
 
+                            // The receiver's own adapter (BirriaSDR's MediaTek
+                            // hciN) is listed but greyed out: the session
+                            // takes it over.
+                            delegate: MenuItem {
+                                required property int index
+                                readonly property bool owned: root.hciOwned[index] === true
+                                width: ListView.view ? ListView.view.width : implicitWidth
+                                text: root.hciAdapters[index].label +
+                                      (owned ? qsTr(" - used by the receiver") : "")
+                                enabled: !owned
+                                highlighted: hciCombo.highlightedIndex === index
+                            }
+
                             onActivated: function (index) {
+                                if (root.hciOwned[index])
+                                    return
                                 root.hciAddr = root.hciAdapters[index].addr
                             }
                         }

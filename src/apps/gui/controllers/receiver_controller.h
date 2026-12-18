@@ -93,6 +93,11 @@ public:
     Q_INVOKABLE void stop();
     /** Local Bluetooth adapters: [{devId, name, addr, up, label}]. */
     Q_INVOKABLE QVariantList hciAdapters() const;
+    /** True when hci@p hciDev is the Bluetooth controller of the receiver
+     *  (@p inputType = BACKEND_INPUT_*, @p deviceId), which a session takes
+     *  over (a BirriaSDR dongle's own MediaTek adapter). */
+    Q_INVOKABLE bool inputOwnsHci(int inputType, const QString &deviceId,
+                                  int hciDev) const;
     /**
      * Write the device list to @p file (a local file URL or path):
      * @p format "csv" (every scalar field) or "json" (everything, nested
