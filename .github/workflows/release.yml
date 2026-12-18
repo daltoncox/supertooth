@@ -116,19 +116,21 @@ jobs:
         run: |
           brew install --quiet cmake pkg-config hackrf libusb ncurses
 
-      - name: Install Qt 6.8.0
-        # Same Qt version and modules as the Linux job, from Qt's own
+      - name: Install Qt 6.8.3
+        # Same Qt series and modules as the Linux job, from Qt's own
         # prebuilt packages (aqtinstall) rather than Homebrew's qt@6: that
         # is all of Qt, so macdeployqt spent ~13 minutes scanning and
-        # deploying QML plugins the app never loads.
+        # deploying QML plugins the app never loads. 6.8.3, not 6.8.0:
+        # 6.8.0's CMake files link the AGL framework, which current Xcode
+        # SDKs no longer ship ("ld: framework 'AGL' not found").
         run: |
           python3 -m venv "$RUNNER_TEMP/aqt-venv"
           "$RUNNER_TEMP/aqt-venv/bin/pip" install --quiet aqtinstall==3.3.0
-          "$RUNNER_TEMP/aqt-venv/bin/aqt" install-qt mac desktop 6.8.0 clang_64 \
+          "$RUNNER_TEMP/aqt-venv/bin/aqt" install-qt mac desktop 6.8.3 clang_64 \
             -m qtgraphs qtquick3d qtquicktimeline qtshadertools \
             -O "$RUNNER_TEMP/Qt"
-          echo "QT_PREFIX=$RUNNER_TEMP/Qt/6.8.0/macos" >> "$GITHUB_ENV"
-          echo "$RUNNER_TEMP/Qt/6.8.0/macos/bin" >> "$GITHUB_PATH"
+          echo "QT_PREFIX=$RUNNER_TEMP/Qt/6.8.3/macos" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/Qt/6.8.3/macos/bin" >> "$GITHUB_PATH"
 
       - name: Build libbladeRF from source
         # Same firmware-framing reason as the Linux job: Homebrew's libbladerf
