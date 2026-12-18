@@ -836,17 +836,26 @@ Item {
                 anchors.fill: parent
                 spacing: 0
 
-                ResizableHeader {
-                    id: headerRow
+                // The header scrolls with the rows: it is as wide as the
+                // table and shifted by the list's horizontal offset.
+                Item {
                     Layout.fillWidth: true
                     Layout.preferredHeight: 24
-                    columnModel: columns
-                    tableWidth: root.tableWidth
-                    minColWidth: root.minColWidth
-                    handleHit: root.handleHit
-                    sortRole: deviceModel ? deviceModel.sortRoleName : ""
-                    sortAscending: !deviceModel || deviceModel.sortOrder === Qt.AscendingOrder
-                    onColumnClicked: function (index) { root.headerClicked(index) }
+                    clip: true
+                    ResizableHeader {
+                        id: headerRow
+                        x: -deviceListView.contentX
+                        width: contentWidth
+                        height: parent.height
+                        overflow: true
+                        columnModel: columns
+                        tableWidth: root.tableWidth
+                        minColWidth: root.minColWidth
+                        handleHit: root.handleHit
+                        sortRole: deviceModel ? deviceModel.sortRoleName : ""
+                        sortAscending: !deviceModel || deviceModel.sortOrder === Qt.AscendingOrder
+                        onColumnClicked: function (index) { root.headerClicked(index) }
+                    }
                 }
 
                 Rectangle {
@@ -861,6 +870,26 @@ Item {
                     Layout.fillHeight: true
                     clip: true
                     model: root.deviceModel
+                    // Scrolls sideways when the columns are wider than the
+                    // pane (the header follows contentX).
+                    contentWidth: headerRow.contentWidth
+                    flickableDirection: Flickable.AutoFlickDirection
+                    boundsBehavior: Flickable.StopAtBounds
+                    readonly property real maxContentX: Math.max(0, contentWidth - width)
+                    onMaxContentXChanged: if (contentX > maxContentX) contentX = maxContentX
+
+                    // Shift+wheel scrolls sideways (a plain wheel stays
+                    // vertical; touchpads scroll both ways natively).
+                    WheelHandler {
+                        acceptedModifiers: Qt.ShiftModifier
+                        acceptedDevices: PointerDevice.Mouse
+                        onWheel: function (event) {
+                            var d = event.angleDelta.y !== 0 ? event.angleDelta.y : event.angleDelta.x
+                            var lv = deviceListView
+                            lv.contentX = Math.max(0, Math.min(lv.maxContentX, lv.contentX - d))
+                            event.accepted = true
+                        }
+                    }
 
                     // Selection highlight must NOT drive scrolling. reselectDevice()
                     // reassigns currentIndex on every model re-sort/insert/remove,
@@ -884,6 +913,13 @@ Item {
                     ScrollBar.vertical: ScrollBar {
                         policy: ScrollBar.AsNeeded
                     }
+                    // Always shown while columns overflow, so it is clear
+                    // there is more to the right (AsNeeded only shows while
+                    // scrolling or hovered).
+                    ScrollBar.horizontal: ScrollBar {
+                        policy: deviceListView.maxContentX > 0 ? ScrollBar.AlwaysOn
+                                                               : ScrollBar.AlwaysOff
+                    }
 
                     // Re-resolve the selected device to its new proxy row
                     // whenever the model re-orders (sort, 1 Hz tick re-sort)
@@ -900,6 +936,8 @@ Item {
                     }
 
                     Label {
+                        // Centred on the visible pane, not the scrolled content.
+                        parent: deviceListView
                         anchors.centerIn: parent
                         visible: !deviceModel || deviceModel.count === 0
                         text: "No devices — start a capture to populate"
@@ -908,7 +946,7 @@ Item {
 
                     delegate: Rectangle {
                         id: rowDelegate
-                        width: deviceListView.width
+                        width: Math.max(deviceListView.width, headerRow.contentWidth)
                         height: 22
                         color: deviceListView.currentIndex === index ? "#094771" : (index % 2 === 0 ? "#1e1e1e" : "#252525")
                         clip: true
@@ -940,27 +978,34 @@ Item {
                         Repeater {
                             model: columns
                             Rectangle {
+                                id: cell
+                                // This column's entry, from the Repeater's own
+                                // model data: columns.get(index) is briefly
+                                // undefined while the layout is rebuilt.
+                                readonly property string colRole: model.role || ""
+                                readonly property color colColor: model.color || "#cccccc"
+                                readonly property int colAlign: model.hAlign || Text.AlignLeft
                                 x: colX(index)
                                 width: colWidth(index)
                                 height: rowDelegate.height
                                 color: "transparent"
                                 Label {
                                     anchors.fill: parent
-                                    text: formatCell(columns.get(index).role,
-                                                     rowDelegate.rowModel[columns.get(index).role])
-                                    color: columns.get(index).color
-                                    horizontalAlignment: columns.get(index).hAlign
+                                    text: cell.colRole === "" ? ""
+                                          : formatCell(cell.colRole, rowDelegate.rowModel[cell.colRole])
+                                    color: cell.colColor
+                                    horizontalAlignment: cell.colAlign
                                     verticalAlignment: Text.AlignVCenter
                                     leftPadding: 8
                                     rightPadding: discBadge.visible ? discBadge.width + 12 : 8
-                                    font.bold: columns.get(index).role === "identifier"
+                                    font.bold: cell.colRole === "identifier"
                                                && rowDelegate.isConnection
                                     elide: Text.ElideRight
                                     clip: true
                                 }
                                 Rectangle {
                                     id: discBadge
-                                    visible: columns.get(index).role === "identifier"
+                                    visible: cell.colRole === "identifier"
                                              && rowDelegate.discoverableBadge
                                     anchors.right: parent.right
                                     anchors.rightMargin: 6
