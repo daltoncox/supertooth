@@ -156,6 +156,9 @@ DESTDIR="$STAGING" cmake --install "$BUILD_DIR" --prefix /usr
 # only supertooth's own files (dpkg-deb packages the whole staging tree).
 echo "=== Purging vendored liquid-dsp install artifacts (statically linked) ==="
 find "$STAGING" -depth -iname '*liquid*' -exec rm -rf {} +
+# ...and the directories that held them (usr/include, usr/lib/cmake,
+# usr/lib/pkgconfig), which would otherwise ship empty.
+find "$STAGING" -mindepth 1 -depth -type d -empty -delete
 if find "$STAGING" -iname '*liquid*' | grep -q .; then
     echo "  ERROR: liquid artifacts remain in staging"
     exit 1
