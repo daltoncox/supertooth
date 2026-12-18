@@ -629,6 +629,13 @@ static void print_debug_summary(session_t *session, bool want_ble,
         printf("    shadow frames       : %lu   (bit-error copies of a link, dropped)\n",
                st.shadow_rejected);
         printf("    shadow links removed: %lu\n", st.shadow_removed);
+        printf("    busy AAs deferred   : %lu   (2 agreeing packets refused, %lu later confirmed by a 3rd)\n",
+               st.busy_deferred, st.confirmed_busy);
+        if (st.confirmed_busy)
+            printf("    busy confirm delay  : mean %.3f s / %.1f frames, max %.3f s\n",
+                   st.busy_delay_sum_s / (double)st.confirmed_busy,
+                   (double)st.busy_delay_frames / (double)st.confirmed_busy,
+                   st.busy_delay_max_s);
         if (st.confirm_latency_n)
             printf("    time to confirm     : mean %.2f s, max %.2f s\n",
                    st.confirm_latency_sum_s / (double)st.confirm_latency_n,

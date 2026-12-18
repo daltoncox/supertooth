@@ -714,13 +714,41 @@ static bool gate_data_pdu(ble_registry_t *r, ble_connection_t *c,
     }
 
     bool via_seed = link->has_seed && cand_agrees(&link->seed, &cand);
-    bool agrees = via_seed;
-    for (unsigned int i = 0; !agrees && i < link->candidate_count; i++)
-        agrees = cand_agrees(&link->candidates[i], &cand);
-    if (!agrees)
+    /* Stored candidates agreeing with this packet. link_add_candidate()
+     * keeps no two with one CRCInit from the same source or contents, so
+     * each is independent evidence. */
+    unsigned int votes = 0u;
+    for (unsigned int i = 0; i < link->candidate_count; i++)
+        if (cand_agrees(&link->candidates[i], &cand))
+            votes++;
+    /* A busy AA (BLE_BUSY_AA_FRAMES frames before this one) needs two
+     * earlier agreeing packets; a seed always suffices. */
+    const bool busy = link->packets_seen > BLE_BUSY_AA_FRAMES + 1u;
+    const unsigned int need = busy ? 2u : 1u;
+    if (!via_seed && votes < need)
     {
+        if (votes > 0u && !c->busy_defer_sample)
+        {
+            c->busy_defer_sample = sample ? sample : 1u;
+            c->busy_defer_seen = link->packets_seen;
+            r->stats.busy_deferred++;
+        }
         link_add_candidate(link, cand);
         return false;
+    }
+    if (c->busy_defer_sample)
+    {
+        r->stats.confirmed_busy++;
+        r->stats.busy_delay_frames += link->packets_seen - c->busy_defer_seen;
+        if (rate_hz && sample >= c->busy_defer_sample)
+        {
+            const double dt = (double)(sample - c->busy_defer_sample) /
+                              (double)rate_hz;
+            r->stats.busy_delay_sum_s += dt;
+            if (dt > r->stats.busy_delay_max_s)
+                r->stats.busy_delay_max_s = dt;
+        }
+        c->busy_defer_sample = 0u;
     }
 
     link->state = BLE_CONNECTION_CONFIRMED;

@@ -838,6 +838,46 @@ static void test_shadow_delta_length_free(void)
     }
 }
 
+/* A busy AA (BLE_BUSY_AA_FRAMES frames without agreement, e.g. junk read
+ * off a periodic signal) needs a third agreeing packet: two that agree by
+ * chance (2^-24 per comparison, but thousands of comparisons) no longer
+ * confirm a link. A quiet AA still confirms on two. */
+static void test_busy_aa_needs_three(void)
+{
+    ble_registry_t r;
+    ble_registry_init(&r, NULL);
+    const uint32_t aa = 0x4195B38Du;
+    for (unsigned int k = 0u; k < BLE_BUSY_AA_FRAMES + 4u; k++)
+    {
+        ble_event_t ev;
+        const uint8_t payload[3] = {(uint8_t)k, 0x6Bu, (uint8_t)(k * 7u)};
+        make_data_event(&ev, aa, 0x02u, payload, sizeof(payload), INIT_X);
+        corrupt_crc(&ev, k);
+        TEST_ASSERT(ble_registry_submit(&r, &ev, NULL) == 0);
+    }
+    /* Two packets agree (distinct contents): refused. */
+    TEST_ASSERT(submit_pdu(&r, aa, INIT_X, 1u) == 0);
+    TEST_ASSERT(submit_pdu(&r, aa, INIT_X, 2u) == 0);
+    TEST_ASSERT(confirmed_count(&r) == 0u);
+    ble_registry_stats_t st;
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.busy_deferred == 1u && st.confirmed_busy == 0u);
+    /* A third confirms. */
+    TEST_ASSERT(submit_pdu(&r, aa, INIT_X, 3u) == 1);
+    TEST_ASSERT(confirmed_count(&r) == 1u);
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.confirmed_busy == 1u && st.busy_delay_frames == 1u);
+    ble_registry_free(&r);
+
+    /* Quiet AA: two agreeing packets still confirm. */
+    ble_registry_init(&r, NULL);
+    TEST_ASSERT(submit_pdu(&r, AA_X, INIT_X, 1u) == 0);
+    TEST_ASSERT(submit_pdu(&r, AA_X, INIT_X, 2u) == 1);
+    ble_registry_get_stats(&r, &st);
+    TEST_ASSERT(st.busy_deferred == 0u);
+    ble_registry_free(&r);
+}
+
 /* One central's links often share AA bits (e.g. the same upper half);
  * different CRCInits mean different connections: never merged, even one
  * bit apart. */
@@ -917,6 +957,7 @@ int main(void)
     test_shadow_rejected();
     test_shadow_confirmed_first();
     test_shadow_delta_length_free();
+    test_busy_aa_needs_three();
     test_connect_ind_names_true_aa();
     test_sibling_links_kept();
     test_phy_counts();

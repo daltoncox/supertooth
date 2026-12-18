@@ -71,6 +71,14 @@ extern "C" {
 /** Frames an AA must accumulate before it earns an (unconfirmed) connection
  * slot; two frames agreeing on the CRCInit promote and confirm at once. */
 #define BLE_REGISTRY_PROMOTE_THRESHOLD 3u
+/** An unconfirmed AA that has already carried this many frames without two
+ *  agreeing needs three agreeing packets to confirm instead of two (a
+ *  CONNECT_IND seed still counts as one). Junk AAs read off a periodic
+ *  signal can carry thousands of frames, each compared with up to
+ *  BLE_REGISTRY_MAX_CANDIDATES stored candidates: at 2^-24 per comparison
+ *  two eventually agree by chance and confirm a link that does not exist.
+ *  Real links nearly always agree within their first few packets. */
+#define BLE_BUSY_AA_FRAMES 16u
 /** Junk gate on preamble + AA demodulator quality (ble_frame_t.dev /
  * dev_cv): a data frame whose AA has no confirmed or seeded link is dropped
  * when both exceed these. Noise gives large, erratic phase steps; real
@@ -147,6 +155,9 @@ typedef struct {
     /** Frames rejected as this link's shadow packets, per shadow AA. When
      *  one shadow AA carries clearly more frames than this link accepted,
      *  this link is the shadow (it confirmed first) and is removed. */
+    uint64_t busy_defer_sample;   /**< capture sample of the first two-way
+                                       agreement refused as busy, 0 if none */
+    unsigned long busy_defer_seen;/**< link.packets_seen at that point */
     uint32_t shadow_aa[BLE_CONN_ALIASES];
     unsigned long shadow_hits[BLE_CONN_ALIASES];
     unsigned int shadow_count;
@@ -176,6 +187,13 @@ typedef struct {
     unsigned long shadow_rejected;     /**< frames dropped as a confirmed
                                             link's shadow packets */
     unsigned long shadow_removed;      /**< links removed as shadows */
+    unsigned long busy_deferred;       /**< busy AAs whose two-way agreement
+                                            was refused (BLE_BUSY_AA_FRAMES) */
+    unsigned long confirmed_busy;      /**< of those, later confirmed by a
+                                            third agreeing packet */
+    double busy_delay_sum_s;           /**< refused agreement -> confirm */
+    double busy_delay_max_s;
+    unsigned long busy_delay_frames;   /**< frames seen in that interval */
     double confirm_latency_sum_s;      /**< first sighting -> confirm */
     double confirm_latency_max_s;
     unsigned long confirm_latency_n;
