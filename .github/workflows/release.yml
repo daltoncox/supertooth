@@ -169,6 +169,9 @@ jobs:
 
   release:
     needs: [build-deb, build-macos-arm64]
+    # Manual (workflow_dispatch) runs are dry runs: build and upload the
+    # packages as workflow artifacts, but publish a release only for tags.
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write

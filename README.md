@@ -141,6 +141,38 @@ apply to it (`BREDR Options`, `LE Options`):
 CLI output defaults to `--view summary`. All decode modes also accept
 `--view full|summary|devices`.
 
+### Active Info Collection (BR/EDR)
+
+Once a piconet's address (LAP + UAP) is known, Supertooth can ask its
+central for more information through one of this machine's Bluetooth
+adapters (`--hci hciN`; a bare `--hci` lists them). The GUI has the same
+switches and an adapter dropdown.
+
+```bash
+# names only (no privileges needed)
+./build/src/apps/cli/supertooth bredr --hci hci0 --probe-names on
+# plus LMP version, manufacturer and features (needs CAP_NET_RAW: runs
+# supertooth-hci-helper, which asks via polkit unless you are in the
+# supertooth group)
+./build/src/apps/cli/supertooth bredr --hci hci0 --probe-extended-info on
+# also scan for discoverable devices every 30 s
+./build/src/apps/cli/supertooth bredr --hci hci0 --probe-discoverable on
+```
+
+Devices that only the inquiry scan found are never paged unless you add
+`--page-discoverable on`. Use `--discover-interval 10|30|60|120|300` to
+change the scan interval.
+
+The `.deb` and a root `sudo cmake --install` create a `supertooth` group
+and add you to it. Members can run both privileged helpers (`hci` and
+`radio`) without a password; log out and back in after installing.
+
+### Exporting devices
+
+`--export-devices <file>` writes the device list when the session ends:
+JSON if the name ends in `.json`, otherwise CSV. In the GUI, use
+Export (CSV, JSON or TXT) on the Devices page toolbar (Ctrl+E).
+
 ## Architecture
 
 ### Source layout
