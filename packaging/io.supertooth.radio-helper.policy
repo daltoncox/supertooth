@@ -4,10 +4,11 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!--
   pkexec action for supertooth's BirriaSDR takeover helper (installed by
-  packaging/bundle-deb.sh). The helper only unbinds the Wi-Fi (mt7921u) and
+  CMake from this template). The helper only unbinds the Wi-Fi (mt7921u) and
   Bluetooth (btusb) drivers from one MT7921AU USB dongle for a capture
   session, and binds them again when the session ends. auth_admin_keep: one
-  password per few minutes rather than per session start.
+  password per few minutes rather than per session start. Members of the
+  supertooth group need no password at all (60-supertooth.rules).
 -->
 <policyconfig>
   <vendor>Supertooth</vendor>
@@ -20,6 +21,6 @@
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/opt/supertooth/libexec/supertooth-radio-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">@SUPERTOOTH_HELPER_DIR@/supertooth-radio-helper</annotate>
   </action>
 </policyconfig>

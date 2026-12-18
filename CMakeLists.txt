@@ -142,6 +142,11 @@ endif()
 # Main source directory
 add_subdirectory(src)
 
+# polkit actions/rule + udev rule for the privileged helpers (Linux only).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(packaging)
+endif()
+
 # Unit / integration tests, opt-in via -DBUILD_TESTS=ON. Run with
 # `ctest` once built, or `make tests` (or `ninja tests`).
 if(BUILD_TESTS)

@@ -193,9 +193,12 @@ static int take_over(birria_radio_t *radio, const char *drivers)
     if (rc != 0)
     {
         radio_set_last_error(
-            "[birria] could not start %s%s (%s)", RADIO_HELPER_NAME,
+            "[birria] could not start %s%s (%s)%s", RADIO_HELPER_NAME,
             argv == elevated ? " via pkexec" : "",
-            rc < 0 ? "authorisation refused or helper failed" : strerror(rc));
+            rc < 0 ? "authorisation refused or helper failed" : strerror(rc),
+            argv == elevated ? "; members of the supertooth group need no "
+                               "password (sudo usermod -aG supertooth $USER)"
+                             : "");
         return -1;
     }
     if (hello.status != 0)

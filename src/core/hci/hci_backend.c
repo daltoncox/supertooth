@@ -351,8 +351,9 @@ hci_backend_t *hci_backend_open(int dev_id, int allow_elevation, char *msg,
         b->kind = HCI_BACKEND_NAME_ONLY;
         if (allow_elevation)
             snprintf(msg, msg_len,
-                     "hci%d: no privileges for extended info (%s); run as root, or "
-                     "`sudo setcap cap_net_raw+ep` supertooth or " HCI_HELPER_NAME,
+                     "hci%d: no privileges for extended info (%s); members of the "
+                     "supertooth group need no password (`sudo usermod -aG "
+                     "supertooth $USER`), or run as root",
                      dev_id, why);
         else
             snprintf(msg, msg_len, "hci%d: %s", dev_id,

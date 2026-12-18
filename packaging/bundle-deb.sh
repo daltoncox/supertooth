@@ -15,6 +15,7 @@ Layout:
   /opt/supertooth/libexec/  supertooth-hci-helper (Active Info, run via pkexec)
                             supertooth-radio-helper (BirriaSDR takeover, pkexec)
   /usr/share/polkit-1/actions/io.supertooth.{hci,radio}-helper.policy
+  /usr/share/polkit-1/rules.d/60-supertooth.rules   (supertooth group: no password)
   /usr/lib/udev/rules.d/60-supertooth-birria.rules  (BirriaSDR USB access)
   /opt/supertooth/lib/      bundled shared libraries (Qt, ICU, radio)
   /opt/supertooth/plugins/  Qt platform/imageformat/... plugins
@@ -186,27 +187,40 @@ mv "$STAGING/usr/bin/supertooth-desktop" "$BIN_DIR/supertooth-desktop"
 mv "$STAGING/usr/bin/supertooth" "$BIN_DIR/supertooth"
 
 # Privileged helpers: found by the apps at ../libexec relative to their
-# own directory, and run through pkexec (policies below).
+# own directory, and run through pkexec. cmake --install staged their
+# polkit actions (exec.path = /usr/libexec/supertooth/...), the
+# 60-supertooth.rules polkit rule (supertooth group: no password) and the
+# BirriaSDR udev rule; point each action at the helper's new home.
 #   supertooth-hci-helper    Active Info Collection
 #   supertooth-radio-helper  BirriaSDR dongle takeover (-DENABLE_BIRRIASDR=ON)
 POLKIT_DIR="$STAGING/usr/share/polkit-1/actions"
 for helper in supertooth-hci-helper supertooth-radio-helper; do
     HELPER_SRC="$STAGING/usr/libexec/supertooth/$helper"
-    policy="io.supertooth.${helper#supertooth-}.policy"
+    policy="$POLKIT_DIR/io.supertooth.${helper#supertooth-}.policy"
     if [[ -f "$HELPER_SRC" ]]; then
-        mkdir -p "$OPT_ROOT/libexec" "$POLKIT_DIR"
+        if [[ ! -f "$policy" ]]; then
+            echo "Error: $(basename "$policy") not staged by cmake --install"
+            exit 1
+        fi
+        mkdir -p "$OPT_ROOT/libexec"
         mv "$HELPER_SRC" "$OPT_ROOT/libexec/$helper"
-        install -m 644 "$(dirname "$0")/$policy" "$POLKIT_DIR/"
-    elif [[ "$helper" == supertooth-hci-helper ]]; then
-        echo "Warning: supertooth-hci-helper not staged; Active Info will be names-only"
+        sed -i "s#/usr/libexec/supertooth/$helper#/opt/supertooth/libexec/$helper#" "$policy"
+        if ! grep -q "/opt/supertooth/libexec/$helper<" "$policy"; then
+            echo "Error: could not repoint exec.path in $(basename "$policy")"
+            exit 1
+        fi
+    else
+        rm -f "$policy"
+        if [[ "$helper" == supertooth-hci-helper ]]; then
+            echo "Warning: supertooth-hci-helper not staged; Active Info will be names-only"
+        fi
     fi
 done
 rmdir "$STAGING/usr/libexec/supertooth" "$STAGING/usr/libexec" 2>/dev/null || true
-# BirriaSDR: let plugdev members open the dongle over libusb.
-if [[ -f "$OPT_ROOT/libexec/supertooth-radio-helper" ]]; then
-    UDEV_DIR="$STAGING/usr/lib/udev/rules.d"
-    mkdir -p "$UDEV_DIR"
-    install -m 644 "$(dirname "$0")/60-supertooth-birria.rules" "$UDEV_DIR/"
+# The udev rule (plugdev may open the dongle over libusb) only matters
+# with the BirriaSDR backend.
+if [[ ! -f "$OPT_ROOT/libexec/supertooth-radio-helper" ]]; then
+    rm -f "$STAGING/usr/lib/udev/rules.d/60-supertooth-birria.rules"
 fi
 
 # CLI + GUI: plain symlinks into /usr/bin.
@@ -601,6 +615,22 @@ set -e
 # libraries are private to supertooth and found via RPATH only.
 rm -f /etc/ld.so.conf.d/supertooth.conf
 ldconfig
+# Passwordless BirriaSDR takeover and extended device info: polkit lets
+# members of the supertooth group run the two helpers without a password
+# (60-supertooth.rules). Add the user who ran sudo to it.
+if ! getent group supertooth >/dev/null; then
+    addgroup --system supertooth >/dev/null 2>&1 || groupadd --system supertooth || true
+fi
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
+    if ! id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx supertooth; then
+        usermod -aG supertooth "$SUDO_USER" || true
+        echo "supertooth: added $SUDO_USER to the supertooth group; log out and back in"
+        echo "            for passwordless BirriaSDR capture and extended device info."
+    fi
+else
+    echo "supertooth: for passwordless BirriaSDR capture and extended device info run"
+    echo "            sudo usermod -aG supertooth \$USER   (then log out and back in)"
+fi
 # BirriaSDR udev rule: apply to dongles already plugged in.
 if [ -f /usr/lib/udev/rules.d/60-supertooth-birria.rules ] && command -v udevadm >/dev/null; then
     udevadm control --reload-rules || true

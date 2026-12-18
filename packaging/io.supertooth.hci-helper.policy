@@ -4,10 +4,11 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!--
   pkexec action for supertooth's Active Info Collection helper (installed
-  by packaging/bundle-deb.sh). The helper only runs remote name / version /
+  by CMake from this template). The helper only runs remote name / version /
   feature queries on one local Bluetooth adapter; it needs CAP_NET_RAW to
   open the ACL link those queries ride on. auth_admin_keep: one password
-  per few minutes rather than per session start.
+  per few minutes rather than per session start. Members of the
+  supertooth group need no password at all (60-supertooth.rules).
 -->
 <policyconfig>
   <vendor>Supertooth</vendor>
@@ -20,6 +21,6 @@
       <allow_inactive>auth_admin</allow_inactive>
       <allow_active>auth_admin_keep</allow_active>
     </defaults>
-    <annotate key="org.freedesktop.policykit.exec.path">/opt/supertooth/libexec/supertooth-hci-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.path">@SUPERTOOTH_HELPER_DIR@/supertooth-hci-helper</annotate>
   </action>
 </policyconfig>
