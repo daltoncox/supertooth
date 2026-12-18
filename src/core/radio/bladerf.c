@@ -486,6 +486,10 @@ int bladerf_list_devices(char ***out_identifiers, size_t *out_count)
 
     struct bladerf_devinfo *devs = NULL;
     int n = bladerf_get_device_list(&devs);
+    /* libbladeRF reports "no boards attached" as BLADERF_ERR_NODEV rather
+     * than an empty list; that is a successful listing of zero devices. */
+    if (n == BLADERF_ERR_NODEV)
+        return 0;
     if (n < 0)
         return n;
 

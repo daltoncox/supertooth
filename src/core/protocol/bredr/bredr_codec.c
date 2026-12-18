@@ -49,6 +49,71 @@ const bredr_type_info_t *bredr_type_info(uint8_t type)
     return &s_type_info[type & 0x0Fu];
 }
 
+/* EDR (ptt=1) names and rates per TYPE code; NULL name = always GFSK. */
+static const struct
+{
+    const char *name;
+    receiver_phy_t phy;
+    bredr_payload_family_t family;
+} s_edr_type[16] = {
+    [0x4] = {"2-DH1", RECEIVER_PHY_EDR_2M, BREDR_PAYLOAD_FAMILY_ACL},
+    [0x6] = {"2-EV3", RECEIVER_PHY_EDR_2M, BREDR_PAYLOAD_FAMILY_ESCO},
+    [0x7] = {"3-EV3", RECEIVER_PHY_EDR_3M, BREDR_PAYLOAD_FAMILY_ESCO},
+    [0x8] = {"3-DH1", RECEIVER_PHY_EDR_3M, BREDR_PAYLOAD_FAMILY_ACL},
+    [0xA] = {"2-DH3", RECEIVER_PHY_EDR_2M, BREDR_PAYLOAD_FAMILY_ACL},
+    [0xB] = {"3-DH3", RECEIVER_PHY_EDR_3M, BREDR_PAYLOAD_FAMILY_ACL},
+    [0xC] = {"2-EV5", RECEIVER_PHY_EDR_2M, BREDR_PAYLOAD_FAMILY_ESCO},
+    [0xD] = {"3-EV5", RECEIVER_PHY_EDR_3M, BREDR_PAYLOAD_FAMILY_ESCO},
+    [0xE] = {"2-DH5", RECEIVER_PHY_EDR_2M, BREDR_PAYLOAD_FAMILY_ACL},
+    [0xF] = {"3-DH5", RECEIVER_PHY_EDR_3M, BREDR_PAYLOAD_FAMILY_ACL},
+};
+
+receiver_phy_t bredr_edr_type_phy(uint8_t type)
+{
+    const unsigned int t = type & 0x0Fu;
+    return s_edr_type[t].name ? s_edr_type[t].phy : RECEIVER_PHY_BR;
+}
+
+const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy)
+{
+    const unsigned int t = type & 0x0Fu;
+    if (bredr_phy_is_edr(phy) && s_edr_type[t].name)
+        return s_edr_type[t].name;
+    return bredr_packet_type_name(type);
+}
+
+const char *bredr_packet_key_name(unsigned int key, bool esco_lt)
+{
+    const unsigned int t = key & 0x0Fu;
+    if ((key & 0x10u) && s_edr_type[t].name)
+        return s_edr_type[t].name;
+    if (esco_lt && t == BREDR_PT_HV3)
+        return "EV3";
+    return bredr_packet_type_name((uint8_t)t);
+}
+
+bool bredr_type_fits_signal(uint8_t type, receiver_phy_t phy, uint8_t presence)
+{
+    const uint8_t t = type & 0x0Fu;
+    const bool control = t == BREDR_PT_NULL || t == BREDR_PT_POLL;
+    if (presence == EDR_PAYLOAD_ABSENT && !control)
+        return false;
+    if (presence == EDR_PAYLOAD_PRESENT && control)
+        return false;
+    if (phy == RECEIVER_PHY_EDR_2M || phy == RECEIVER_PHY_EDR_3M)
+        return s_edr_type[t].name && s_edr_type[t].phy == phy;
+    if (phy == RECEIVER_PHY_EDR)
+        return s_edr_type[t].name != NULL;
+    return true;
+}
+
+receiver_phy_t bredr_phy_for_type(receiver_phy_t signal_phy, uint8_t type)
+{
+    if (!bredr_phy_is_edr(signal_phy))
+        return signal_phy;
+    return bredr_edr_type_phy(type);
+}
+
 /* ---------------------------------------------------------------------------
  * Whitening (Core Vol 2 Part B 7.2): a 127-bit sequence whose start position
  * is selected by CLK1-6.
@@ -384,6 +449,7 @@ const char *bredr_decode_limit_desc(bredr_decode_limit_t limit)
     case BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH:     return "ACL length impossible for packet type";
     case BREDR_DECODE_LIMIT_INVALID_ACL_HEADER:        return "invalid ACL payload header";
     case BREDR_DECODE_LIMIT_ESCO_CRC_UNRESOLVED:       return "no valid eSCO CRC-backed payload length found";
+    case BREDR_DECODE_LIMIT_EDR_PAYLOAD:               return "EDR payload (DPSK) is not demodulated";
     default:                                           return "unknown decode limit";
     }
 }
@@ -580,6 +646,15 @@ int bredr_decode_frame(const bredr_frame_t *frame, uint8_t uap, uint8_t clk6,
     const bredr_type_info_t *info = bredr_type_info(type);
     out->family = info->family;
     out->status = BREDR_DECODE_FAMILY_ONLY;
+
+    /* EDR: the payload is DPSK, which the GFSK bits cannot carry. */
+    out->phy = bredr_phy_for_type(frame->phy, type);
+    if (bredr_phy_is_edr(out->phy))
+    {
+        out->family = s_edr_type[type & 0x0Fu].family;
+        out->limit = BREDR_DECODE_LIMIT_EDR_PAYLOAD;
+        return 0;
+    }
 
     uint8_t payload[BREDR_MAX_AIR_PAYLOAD_BYTES];
     bool full;

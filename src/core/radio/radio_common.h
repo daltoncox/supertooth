@@ -13,6 +13,9 @@
 #ifndef HAVE_BLADERF
 #define HAVE_BLADERF 0
 #endif
+#ifndef HAVE_BIRRIASDR
+#define HAVE_BIRRIASDR 0
+#endif
 
 #define RADIO_SUCCESS 0
 #define RADIO_ERROR (-1)
@@ -39,6 +42,23 @@
 #define RADIO_BLADERF_GAIN_MAX 60
 #define RADIO_BLADERF_GAIN_DEFAULT 30
 
+/* BirriaSDR (MT7921AU) raw gain codes, not calibrated dB: LNA index,
+ * filter-stage (LPF) gain index, digital gain index. 5,8,0 clips on nearby
+ * Wi-Fi at 80 Msps. The defaults come from a 60 s hybrid sweep (79 channels,
+ * one indoor site): 3,6,0 led on every decode metric (44.7k packets, 22.7k
+ * confirmed LE frames, 22.1k BR/EDR frames, 96 hop windows solved) against
+ * 2,4,0 / 3,2,0 / 3,4,0 / 4,4,0 (36-41k packets, 31-41 windows), and 4,6,0
+ * fell off again (36.1k packets, 26 windows: overload). */
+#define RADIO_BIRRIA_LNA_MIN 0
+#define RADIO_BIRRIA_LNA_MAX 5
+#define RADIO_BIRRIA_LPF_MIN 0
+#define RADIO_BIRRIA_LPF_MAX 8
+#define RADIO_BIRRIA_DIG_MIN 0
+#define RADIO_BIRRIA_DIG_MAX 12
+#define RADIO_BIRRIA_LNA_DEFAULT 3
+#define RADIO_BIRRIA_LPF_DEFAULT 6
+#define RADIO_BIRRIA_DIG_DEFAULT 0
+
 /* Unified per-radio gain selection, parsed from the shared `-g/--gain`
  * CLI flag (see radio_parse_gain_spec). Only the fields for the selected
  * device type are meaningful; the rest are ignored. `present` is 0 when
@@ -50,6 +70,9 @@ typedef struct
     int hackrf_vga;
     int hackrf_amp;
     int bladerf_gain_db;
+    int birria_lna;
+    int birria_lpf;
+    int birria_dig;
 } radio_gain_spec_t;
 
 typedef struct
@@ -64,6 +87,7 @@ typedef enum
     RADIO_DEVICE_HACKRF = 0,
     RADIO_DEVICE_FILE = 1,
     RADIO_DEVICE_BLADERF = 2,
+    RADIO_DEVICE_BIRRIA = 3,
     RADIO_DEVICE_TYPE_COUNT,
 } radio_device_type_t;
 
@@ -88,6 +112,7 @@ bool radio_device_type_is_live(radio_device_type_t type);
  *
  *   hackrf  : "LNA,VGA[,AMP]" (e.g. "24,18,0"); AMP defaults to 0/off.
  *   bladerf : "GAIN_DB"       (e.g. "30").
+ *   birria  : "LNA,LPF,DIG"   raw codes (e.g. "3,6,0").
  *   file    : gains are meaningless; any value is accepted and ignored.
  *
  * @param err  Optional buffer receiving a human-readable reason on failure.
@@ -156,6 +181,30 @@ void radio_set_replay_mode(radio_device_t *device, int exhaustive);
  */
 int radio_get_max_sample_rate_for_type(radio_device_type_t type,
                                        uint32_t *out_rate_hz);
+
+/**
+ * Whether a device of @p type can run at exactly @p rate_hz. Most radios
+ * take any rate up to their maximum; BirriaSDR only 10/20/40/80 Msps.
+ * False for 0 and for rates above the type's maximum; true for types with
+ * no compiled-in backend (no constraint known, like
+ * session_device_max_rate_hz()).
+ */
+bool radio_rate_supported(radio_device_type_t type, uint32_t rate_hz);
+
+/**
+ * Number of stream discontinuities the radio itself reported (samples lost
+ * inside the device, of unknown length). 0 for radios that cannot report
+ * them. Read after radio_stop_rx() for a final count.
+ */
+uint64_t radio_get_gap_count(radio_device_t *device);
+
+/**
+ * Human-readable reason for the last radio_open/configure/start failure, as
+ * set by the backend (e.g. "BirriaSDR: helper not authorised"), or "" when
+ * the backend gave none. Copied into @p buf; returns @p buf. Cleared by each
+ * radio_open(). Backends also print it to stderr.
+ */
+const char *radio_last_error(char *buf, size_t len);
 
 /**
  * Enumerate available devices of the given type.

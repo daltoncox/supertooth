@@ -197,6 +197,39 @@ static void test_tracked_lock(void)
     free(link);
 }
 
+/* A hop-disabled link (one of our adapters' piconets) collects nothing,
+ * queues no work and never locks, given traffic that locks a normal one. */
+static void test_hop_disabled(void)
+{
+    bredr_link_t *link = malloc(sizeof(*link));
+    TEST_ASSERT(link != NULL);
+    if (!link)
+        return;
+    piconet_t pc;
+    piconet_init(&pc, 0x53, 0x0123400u & BREDR_CLK27_1_MASK & ~63u, 45, 7u);
+    tracked_link_init(link, 0x53);
+    link->hop_disabled = 1;
+    int jobs = 0;
+    for (int i = 0; i < 64 * 12; i++)
+    {
+        bredr_hop_obs_t o = piconet_next(&pc);
+        bredr_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.frame.has_header = 1u;
+        ev.meta.channel_index = o.ch;
+        link->last_slot = o.p;
+        bredr_link_hop_observe(link, &ev, o.p, 1);
+        bredr_hop_job_t job;
+        jobs += bredr_link_hop_take_job(link, &job);
+    }
+    uint32_t clk = 0;
+    CHECK_U64("no observations", (uint64_t)link->hop_nobs, 0u);
+    CHECK_U64("no jobs", (uint64_t)jobs, 0u);
+    CHECK_TRUE("idle", link->hop_state == BREDR_HOP_IDLE);
+    CHECK_TRUE("no full clock", !bredr_link_clk27(link, &clk));
+    free(link);
+}
+
 /* A locked clock that stops predicting the hops is dropped. */
 static void test_lock_loss(void)
 {
@@ -309,6 +342,7 @@ int main(void)
     test_reference_slot();
     test_solver_finds_clock();
     test_tracked_lock();
+    test_hop_disabled();
     test_lock_loss();
     test_uap_tie_break();
     free(scratch);

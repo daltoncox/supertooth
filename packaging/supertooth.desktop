@@ -5,3 +5,4 @@ Exec=supertooth-desktop
 Icon=supertooth-app
 Terminal=false
 Categories=Utility;
+StartupWMClass=supertooth-desktop

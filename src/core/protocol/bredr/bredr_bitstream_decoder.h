@@ -101,6 +101,11 @@ typedef struct
     /** Physical-layer modulation/coding of the captured packet. */
     receiver_phy_t phy;
 
+    /** Payload presence read off the signal (edr_payload_presence_t;
+     *  0 = unknown). With phy, it constrains the header TYPE
+     *  (bredr_type_fits_signal()). */
+    uint8_t payload_presence;
+
     /** LAP extracted from the access-code sync word. */
     uint32_t lap;
 
@@ -185,6 +190,15 @@ void bredr_bitstream_decoder_init(bredr_bitstream_decoder_t *dec,
 /** Push one demodulated bit (only the LSB is used), in reception order. */
 bredr_status_t bredr_bitstream_decoder_push_bit(bredr_bitstream_decoder_t *dec,
                                                 uint8_t bit);
+
+/** True right after the push that completed the 54-bit FEC header of the
+ *  packet being collected: everything after it may be EDR (DPSK), which
+ *  the caller can only classify from the samples (see dsp/edr_detect.h). */
+static inline int bredr_bitstream_decoder_header_complete(const bredr_bitstream_decoder_t *dec)
+{
+    return dec && dec->state == BREDR_DEC_COLLECTING &&
+           dec->body_bits == BREDR_HEADER_FEC_BITS;
+}
 
 /** Copy out the frame signalled by BREDR_VALID_PACKET.
  * @return 0 on success, -1 when no frame is ready. */

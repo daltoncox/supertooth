@@ -75,7 +75,9 @@ const char *device_list_type_label(const device_list_node_t *n,
     case ENTITY_BREDR_CONNECTION:
         return n->inquiry ? "INQUIRY" : "CONN";
     case ENTITY_BREDR_DEVICE:
-        return "LT_ADDR";
+        return n->esco ? "eSCO" : "LT_ADDR";
+    case ENTITY_BREDR_DISCOVERED:
+        return "DISCOVERABLE";
     }
     return "--";
 }
@@ -91,8 +93,10 @@ void device_list_identifier(const device_list_node_t *n, const char *addr,
     case ENTITY_BREDR_DEVICE:
         if (device_list_is_piconet_member(n))
         {
+            /* A named member (a probed central, or a local adapter) shows
+             * its name in place of the label. */
             snprintf(out, cap, "%s%s", n->is_last_child ? "└─ " : "├─ ",
-                     label ? label : "");
+                     name && name[0] ? name : label ? label : "");
             return;
         }
         break;
@@ -100,6 +104,7 @@ void device_list_identifier(const device_list_node_t *n, const char *addr,
         snprintf(out, cap, "%s", has_addr ? addr : "Connection");
         return;
     case ENTITY_BLE_DEVICE:
+    case ENTITY_BREDR_DISCOVERED:
         if (name && name[0])
         {
             snprintf(out, cap, "%s", name);

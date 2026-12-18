@@ -85,6 +85,16 @@ static void test_value_parsers(void)
     CHECK_TRUE("NULL is on", cli_parse_on_off(NULL, &b) == 0 && b);
     CHECK_TRUE("bad on/off", cli_parse_on_off("maybe", &b) != 0);
 
+    unsigned int phys = 0u;
+    CHECK_TRUE("le-phy 1m", cli_parse_le_phys("1m", &phys) == 0 && phys == LE_PHY_MASK_1M);
+    CHECK_TRUE("le-phy list", cli_parse_le_phys("1M,coded", &phys) == 0 &&
+                                  phys == (LE_PHY_MASK_1M | LE_PHY_MASK_CODED));
+    CHECK_TRUE("le-phy all", cli_parse_le_phys("all", &phys) == 0 && phys == LE_PHY_MASK_ALL);
+    CHECK_TRUE("le-phy 2m", cli_parse_le_phys("2m", &phys) == 0 && phys == LE_PHY_MASK_2M);
+    CHECK_TRUE("le-phy bad", cli_parse_le_phys("3m", &phys) != 0);
+    CHECK_TRUE("le-phy empty", cli_parse_le_phys("", &phys) != 0);
+    CHECK_TRUE("le-phy trailing comma", cli_parse_le_phys("1m,", &phys) != 0);
+
     CHECK_TRUE("view names", strcmp(cli_view_name(APP_OUTPUT_MODE_FULL), "full") == 0 &&
                                  strcmp(cli_view_name(APP_OUTPUT_MODE_DEVICES), "devices") == 0);
 }
@@ -95,6 +105,7 @@ static void test_defaults(void)
     cli_opts_defaults(&k_le, &o);
     CHECK_TRUE("default view summary", o.view == APP_OUTPUT_MODE_SUMMARY);
     CHECK_TRUE("default crc on", o.enforce_crc);
+    CHECK_TRUE("default le phys all", o.le_phys == LE_PHY_MASK_ALL);
     CHECK_TRUE("le default bottom 37", o.bottom == 37u);
     CHECK_TRUE("le default count", o.channels >= 1u && o.channels <= 40u);
     cli_opts_defaults(&k_bredr, &o);
@@ -102,6 +113,12 @@ static void test_defaults(void)
     CHECK_TRUE("bredr default count", o.channels >= 2u && o.channels <= 79u);
     CHECK_TRUE("default no lap", !o.lap_filter_enabled);
     CHECK_TRUE("default full clock solving on", o.full_clock_solving);
+    CHECK_TRUE("default probes off", !o.probe_names && !o.probe_extended &&
+                                         !o.probe_discoverable);
+    CHECK_TRUE("default discover interval", o.discover_interval_s == 30u);
+    CHECK_TRUE("default page discoverable off", !o.page_discoverable);
+    CHECK_TRUE("default hci0", o.hci_dev == 0 && !o.list_hci);
+    CHECK_TRUE("default no device export", o.export_devices == NULL);
 }
 
 static void test_parse_le(void)
@@ -173,8 +190,61 @@ static void test_parse_bredr(void)
     CHECK_TRUE("bredr full clock bad value",
                parse(&k_bredr, &o, 3, fcs_bad) == CLI_PARSE_EXIT_FAIL);
 
+    const char *pn[] = {"bredr", "--probe-names", "on"};
+    CHECK_TRUE("probe names only", parse(&k_bredr, &o, 3, pn) == CLI_PARSE_OK &&
+                                       o.probe_names && !o.probe_extended);
+    const char *pe[] = {"bredr", "--probe-extended-info", "on"};
+    CHECK_TRUE("probe extended only", parse(&k_bredr, &o, 3, pe) == CLI_PARSE_OK &&
+                                          !o.probe_names && o.probe_extended);
+    const char *pboth[] = {"bredr", "--probe-names", "on", "--probe-extended-info", "1"};
+    CHECK_TRUE("probe both", parse(&k_bredr, &o, 5, pboth) == CLI_PARSE_OK &&
+                                 o.probe_names && o.probe_extended);
+    const char *pd[] = {"bredr", "--probe-discoverable", "on", "--discover-interval", "120"};
+    CHECK_TRUE("probe discoverable", parse(&k_bredr, &o, 5, pd) == CLI_PARSE_OK &&
+                                         o.probe_discoverable && !o.probe_names &&
+                                         o.discover_interval_s == 120u);
+    const char *pdx[] = {"bredr", "--page-discoverable", "on"};
+    CHECK_TRUE("probe discoverable extended", parse(&k_bredr, &o, 3, pdx) == CLI_PARSE_OK &&
+                                                  o.page_discoverable);
+    const char *pdx_bad[] = {"bredr", "--page-discoverable", "maybe"};
+    CHECK_TRUE("probe discoverable extended bad value",
+               parse(&k_bredr, &o, 3, pdx_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_bad[] = {"bredr", "--discover-interval", "45"};
+    CHECK_TRUE("discover interval outside the set",
+               parse(&k_bredr, &o, 3, pd_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_junk[] = {"bredr", "--discover-interval", "30s"};
+    CHECK_TRUE("discover interval junk",
+               parse(&k_bredr, &o, 3, pd_junk) == CLI_PARSE_EXIT_FAIL);
+    const char *pd_le[] = {"le", "--probe-discoverable", "on"};
+    CHECK_TRUE("le --probe-discoverable rejected",
+               parse(&k_le, &o, 3, pd_le) == CLI_PARSE_EXIT_FAIL);
+    const char *ai_bad[] = {"bredr", "--probe-names", "yes please"};
+    CHECK_TRUE("probe names bad value",
+               parse(&k_bredr, &o, 3, ai_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *old_flag[] = {"bredr", "--active-info", "on"};
+    CHECK_TRUE("--active-info gone",
+               parse(&k_bredr, &o, 3, old_flag) == CLI_PARSE_EXIT_FAIL);
+    const char *hci_eq[] = {"bredr", "--hci=hci1"};
+    CHECK_TRUE("--hci=hci1", parse(&k_bredr, &o, 2, hci_eq) == CLI_PARSE_OK &&
+                                 o.hci_dev == 1 && !o.list_hci);
+    const char *hci_sp[] = {"bredr", "--hci", "2", "--probe-names", "on"};
+    CHECK_TRUE("--hci 2 spaced", parse(&k_bredr, &o, 5, hci_sp) == CLI_PARSE_OK &&
+                                     o.hci_dev == 2 && o.probe_names);
+    const char *hci_bare[] = {"bredr", "--hci"};
+    CHECK_TRUE("bare --hci lists", parse(&k_bredr, &o, 2, hci_bare) == CLI_PARSE_OK &&
+                                       o.list_hci);
+    const char *hci_bare_opt[] = {"bredr", "--hci", "--debug"};
+    CHECK_TRUE("bare --hci before option lists",
+               parse(&k_bredr, &o, 3, hci_bare_opt) == CLI_PARSE_OK && o.list_hci && o.debug);
+    const char *hci_bad[] = {"bredr", "--hci", "usb0"};
+    CHECK_TRUE("--hci bad", parse(&k_bredr, &o, 3, hci_bad) == CLI_PARSE_EXIT_FAIL);
+    const char *ai_le[] = {"le", "--probe-names", "on"};
+    CHECK_TRUE("le --probe-names rejected", parse(&k_le, &o, 3, ai_le) == CLI_PARSE_EXIT_FAIL);
+
     const char *crc[] = {"bredr", "--enforce-crc", "off"};
     CHECK_TRUE("bredr --enforce-crc rejected", parse(&k_bredr, &o, 3, crc) == CLI_PARSE_EXIT_FAIL);
+    const char *lephy[] = {"bredr", "--le-phy", "1m"};
+    CHECK_TRUE("bredr --le-phy rejected", parse(&k_bredr, &o, 3, lephy) == CLI_PARSE_EXIT_FAIL);
     const char *odd_count[] = {"bredr", "-c", "21"};
     CHECK_TRUE("bredr odd -c flagged", parse(&k_bredr, &o, 3, odd_count) == CLI_PARSE_OK &&
                                        o.channels_invalid &&
@@ -185,6 +255,12 @@ static void test_parse_bredr(void)
     CHECK_TRUE("bad view rejected", parse(&k_bredr, &o, 3, bad_view) == CLI_PARSE_EXIT_FAIL);
     const char *pfb[] = {"bredr", "--pfb-threads", "0"};
     CHECK_TRUE("pfb 0 rejected", parse(&k_bredr, &o, 3, pfb) == CLI_PARSE_EXIT_FAIL);
+    const char *exp[] = {"bredr", "--export-devices", "out.json"};
+    CHECK_TRUE("export parse ok", parse(&k_bredr, &o, 3, exp) == CLI_PARSE_OK &&
+                                      o.export_devices &&
+                                      strcmp(o.export_devices, "out.json") == 0);
+    const char *exp_empty[] = {"le", "--export-devices", ""};
+    CHECK_TRUE("empty export rejected", parse(&k_le, &o, 3, exp_empty) == CLI_PARSE_EXIT_FAIL);
 }
 
 static void test_parse_record(void)
@@ -197,6 +273,9 @@ static void test_parse_record(void)
     CHECK_TRUE("record -v rejected", parse(&k_record, &o, 3, view) == CLI_PARSE_EXIT_FAIL);
     const char *exh[] = {"record", "--exhaustive"};
     CHECK_TRUE("record --exhaustive rejected", parse(&k_record, &o, 2, exh) == CLI_PARSE_EXIT_FAIL);
+    const char *exp[] = {"record", "--export-devices", "out.csv"};
+    CHECK_TRUE("record --export-devices rejected",
+               parse(&k_record, &o, 3, exp) == CLI_PARSE_EXIT_FAIL);
 
     FILE *saved = stdout;
     stdout = fopen("/dev/null", "w");

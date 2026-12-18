@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "ble_codec.h"
+#include "ble_display.h"
 #include "bt_bits.h"
 #include "test_assert.h"
 
@@ -254,14 +255,14 @@ static void test_scan_req_and_direct_ind(void)
 static void test_reserved_pdu_type(void)
 {
     const uint8_t ch = 37u;
-    /* Reserved type 0x07 with a 3-byte payload. */
-    const uint8_t pdu[5] = {0x07u, 0x03u, 0xAAu, 0xBBu, 0xCCu};
+    /* Reserved type 0x09 with a 3-byte payload. */
+    const uint8_t pdu[5] = {0x09u, 0x03u, 0xAAu, 0xBBu, 0xCCu};
     ble_frame_t frame;
     make_frame(&frame, BLE_FRAME_ADVERTISING, BLE_ADVERTISING_AA,
                pdu, sizeof(pdu), ch, BLE_CRC_INIT_ADV, 0u);
     ble_packet_t pkt;
     TEST_ASSERT(ble_decode_frame(&frame, ch, &pkt) == 0);
-    TEST_ASSERT(pkt.pdu.adv.pdu_type == 0x07u);
+    TEST_ASSERT(pkt.pdu.adv.pdu_type == 0x09u);
     TEST_ASSERT(pkt.pdu.adv.payload_len == 3u);
     TEST_ASSERT(pkt.pdu.adv.payload.unknown.payload_len == 3u);
     TEST_ASSERT(memcmp(pkt.pdu.adv.payload.unknown.payload,
@@ -379,8 +380,111 @@ static void test_name_manuf_parse(void)
     TEST_ASSERT(name[0] == '\0' && manuf[0] == '\0');
 }
 
+/* ADV_EXT_IND on a primary channel: AdvA left to the aux packet, ADI +
+ * AuxPtr only; then its AUX_ADV_IND on a secondary channel with AdvA, ADI,
+ * TxPower and AdvData (a name), which the advertiser helpers expose. */
+static void test_extended_advertising(void)
+{
+    const uint8_t ch = 37u;
+    /* ExtHdrLen 6: flags, ADI(2), AuxPtr(3). AdvMode 1 (connectable). */
+    const uint8_t ext[2 + 7] = {
+        0x07u, 7u,
+        (uint8_t)(0x40u | 6u),
+        BLE_EXT_HDR_ADI | BLE_EXT_HDR_AUXPTR,
+        0x34u, 0x52u,                 /* DID 0x234, SID 5 */
+        0x80u | 21u,                  /* ch 21, 300 us units */
+        0x0Au, (uint8_t)(2u << 5),    /* offset 10, Coded */
+    };
+    ble_frame_t frame;
+    ble_packet_t pkt;
+    make_frame(&frame, BLE_FRAME_ADVERTISING, BLE_ADVERTISING_AA, ext,
+               sizeof(ext), ch, BLE_CRC_INIT_ADV, 0u);
+    TEST_ASSERT(ble_decode_frame(&frame, ch, &pkt) == 0);
+    TEST_ASSERT(pkt.crc_ok == 1u);
+    const ble_adv_ext_t *e = &pkt.pdu.adv.payload.ext;
+    TEST_ASSERT(pkt.pdu.adv.pdu_type == BLE_PDU_ADV_EXT_IND);
+    TEST_ASSERT(e->adv_mode == 1u);
+    TEST_ASSERT(e->flags == (BLE_EXT_HDR_ADI | BLE_EXT_HDR_AUXPTR));
+    TEST_ASSERT(e->adi_did == 0x234u && e->adi_sid == 5u);
+    TEST_ASSERT(e->aux_channel == 21u && e->aux_phy == 2u);
+    TEST_ASSERT(e->aux_offset_us == 3000u);
+    TEST_ASSERT(e->adv_data_len == 0u);
+    TEST_ASSERT(ble_advertiser_addr(&pkt.pdu.adv) == NULL);
+
+    const uint8_t aux_ch = 21u;
+    uint8_t aux[2 + 1 + 10 + 6];
+    unsigned int n = 0u;
+    aux[n++] = 0x47u;              /* ADV_EXT_IND type, TxAdd random */
+    aux[n++] = 0u;                 /* length, below */
+    aux[n++] = (uint8_t)(0x40u | 10u);
+    aux[n++] = BLE_EXT_HDR_ADVA | BLE_EXT_HDR_ADI | BLE_EXT_HDR_TXPOWER;
+    for (unsigned int i = 0; i < 6u; i++)
+        aux[n++] = (uint8_t)(0x10u + i);
+    aux[n++] = 0x34u;
+    aux[n++] = 0x52u;
+    aux[n++] = 0xF6u;              /* -10 dBm */
+    const uint8_t ad[6] = {0x05u, 0x09u, 'T', 'e', 's', 't'};
+    memcpy(&aux[n], ad, sizeof(ad));
+    n += sizeof(ad);
+    aux[1] = (uint8_t)(n - 2u);
+    make_frame(&frame, BLE_FRAME_ADVERTISING, BLE_ADVERTISING_AA, aux, n,
+               aux_ch, BLE_CRC_INIT_ADV, 0u);
+    TEST_ASSERT(ble_decode_frame(&frame, aux_ch, &pkt) == 0);
+    TEST_ASSERT(pkt.crc_ok == 1u);
+    TEST_ASSERT(e->flags == (BLE_EXT_HDR_ADVA | BLE_EXT_HDR_ADI |
+                             BLE_EXT_HDR_TXPOWER));
+    TEST_ASSERT(e->tx_power == -10);
+    const ble_address_t *a = ble_advertiser_addr(&pkt.pdu.adv);
+    TEST_ASSERT(a != NULL && a->kind == BLE_ADDR_RANDOM &&
+                a->addr[0] == 0x10u && a->addr[5] == 0x15u);
+    unsigned int len = 0u;
+    const uint8_t *data = ble_adv_data_bytes(&pkt.pdu.adv, &len);
+    TEST_ASSERT(len == sizeof(ad) && memcmp(data, ad, sizeof(ad)) == 0);
+    char name[32] = "", manuf[32] = "";
+    ble_adv_parse_name_manuf(data, len, name, sizeof(name), manuf,
+                             sizeof(manuf));
+    TEST_ASSERT(strcmp(name, "Test") == 0);
+    TEST_ASSERT(strcmp(ble_pdu_type_name(pkt.pdu.adv.pdu_type),
+                       "ADV_EXT_IND") == 0);
+
+    /* Extended header claiming more fields than it holds: kept raw. */
+    const uint8_t bad[2 + 3] = {0x07u, 3u, 2u, BLE_EXT_HDR_ADVA, 0x00u};
+    make_frame(&frame, BLE_FRAME_ADVERTISING, BLE_ADVERTISING_AA, bad,
+               sizeof(bad), ch, BLE_CRC_INIT_ADV, 0u);
+    TEST_ASSERT(ble_decode_frame(&frame, ch, &pkt) == 0);
+    TEST_ASSERT(pkt.pdu.adv.payload.unknown.payload_len == 3u);
+    TEST_ASSERT(ble_advertiser_addr(&pkt.pdu.adv) == NULL);
+}
+
+/* AUX_CONNECT_REQ is a CONNECT_IND (type 5, same layout) sent on a
+ * secondary channel: the existing path seeds its connection. */
+static void test_aux_connect_req(void)
+{
+    const uint8_t ch = 9u;
+    uint8_t pdu[2 + 34] = {0x05u, 34u};
+    uint8_t *ll = &pdu[14];
+    ll[0] = 0x78u; ll[1] = 0x56u; ll[2] = 0x34u; ll[3] = 0x12u;
+    ll[4] = 0xCCu; ll[5] = 0xBBu; ll[6] = 0xAAu;
+    ll[21] = 0x2Bu;   /* hop 11, sca 1 */
+    ble_frame_t frame;
+    make_frame(&frame, BLE_FRAME_ADVERTISING, BLE_ADVERTISING_AA, pdu,
+               sizeof(pdu), ch, BLE_CRC_INIT_ADV, 0u);
+    frame.phy = RECEIVER_PHY_LE_CODED_S8;
+    ble_packet_t pkt;
+    TEST_ASSERT(ble_decode_frame(&frame, ch, &pkt) == 0);
+    TEST_ASSERT(pkt.crc_ok == 1u && pkt.phy == RECEIVER_PHY_LE_CODED_S8);
+    TEST_ASSERT(pkt.pdu.adv.pdu_type == BLE_PDU_CONNECT_IND);
+    ble_connect_ind_params_t p;
+    TEST_ASSERT(ble_connect_ind_parse(pkt.pdu.adv.payload.connect_ind.ll_data,
+                                      &p) == 0);
+    TEST_ASSERT(p.access_address == 0x12345678u && p.crc_init == 0xAABBCCu);
+    TEST_ASSERT(p.hop_increment == 11u && p.sleep_clock_accuracy == 1u);
+}
+
 int main(void)
 {
+    test_extended_advertising();
+    test_aux_connect_req();
     test_data_pdu_decode();
     test_data_empty_pdu_decode();
     test_adv_pdu_regression();

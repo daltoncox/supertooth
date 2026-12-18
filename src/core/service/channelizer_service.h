@@ -93,6 +93,9 @@ typedef struct
     unsigned int workers;        /**< slice workers (0 = auto from Fs and cores) */
     int          debug;
     int          exhaustive;     /**< backpressure instead of drops (file replay) */
+    /** 2 MHz grid only: hand BLE readers every frame (4 Msps, 2 samples
+     *  per LE 2M symbol) instead of every 2nd (2 Msps). */
+    int          ble_full_rate;
     _Atomic unsigned int *shutdown; /**< stop flag (e.g. the session's); raised by stop() */
 } channelizer_service_config_t;
 

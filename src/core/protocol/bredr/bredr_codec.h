@@ -117,6 +117,63 @@ static inline const char *bredr_packet_type_name(uint8_t type)
     return bredr_type_info(type)->name;
 }
 
+/**
+ * @brief PHY a TYPE code is sent with on an EDR (LMP ptt=1) link.
+ *
+ * Core Vol 2 Part B 6.5: NULL, POLL, FHS, DM1, HV1 and AUX1 (0x0-0x3, 0x5,
+ * 0x9) are always GFSK (RECEIVER_PHY_BR); every other code names an EDR
+ * packet whose number gives the rate (0x4 2-DH1, 0x6 2-EV3, 0x7 3-EV3,
+ * 0x8 3-DH1, 0xA 2-DH3, 0xB 3-DH3, 0xC 2-EV5, 0xD 3-EV5, 0xE 2-DH5,
+ * 0xF 3-DH5). On a basic-rate (ptt=0) link the same codes are DH1, HV2...
+ */
+receiver_phy_t bredr_edr_type_phy(uint8_t type);
+
+/**
+ * @brief TYPE name under @p phy: the EDR name ("2-DH5") when @p phy is an
+ *        EDR PHY and the code has one, else the basic-rate name ("DH5").
+ */
+const char *bredr_packet_type_name_phy(uint8_t type, receiver_phy_t phy);
+
+/**
+ * @brief Name of packet-type key @p key (bredr_link_t.type_counts): TYPE
+ *        code @p key & 0xF, read as its EDR packet when bit 4 is set.
+ *
+ * On an eSCO LT_ADDR (@p esco_lt) the basic-rate 0x7 is EV3, not HV3.
+ */
+const char *bredr_packet_key_name(unsigned int key, bool esco_lt);
+
+/**
+ * @brief Reconcile the signal's PHY verdict with a decoded header TYPE.
+ *
+ * The signal tells GFSK from DPSK robustly, its rate less so; the
+ * HEC-protected TYPE then fixes the EDR rate (an EDR verdict of any rate,
+ * including RECEIVER_PHY_EDR, becomes EDR_2M or EDR_3M). A TYPE that is
+ * always GFSK overrides an EDR verdict. BR and UNKNOWN verdicts are kept.
+ */
+receiver_phy_t bredr_phy_for_type(receiver_phy_t signal_phy, uint8_t type);
+
+/**
+ * @brief Whether header TYPE @p type is possible for a packet whose payload
+ *        the signal read as @p phy / @p presence (edr_payload_presence_t).
+ *
+ * The signal is independent of the header, so this is evidence against a
+ * UAP/CLK1-6 candidate that dewhitens the header to @p type:
+ *  - payload ABSENT  => NULL or POLL; PRESENT => neither;
+ *  - an EDR verdict  => an EDR-capable code (never NULL/POLL/FHS/DM1/HV1/
+ *                       AUX1), of the verdict's rate when it names one.
+ * BR and UNKNOWN verdicts constrain nothing (on a ptt=0 link every code is
+ * a basic-rate packet). Single verdicts can be wrong (collisions): callers
+ * must not act on one contradiction alone.
+ */
+bool bredr_type_fits_signal(uint8_t type, receiver_phy_t phy, uint8_t presence);
+
+/** EDR of any (or unknown) rate. */
+static inline bool bredr_phy_is_edr(receiver_phy_t phy)
+{
+    return phy == RECEIVER_PHY_EDR_2M || phy == RECEIVER_PHY_EDR_3M ||
+           phy == RECEIVER_PHY_EDR;
+}
+
 /* ---------------------------------------------------------------------------
  * Decoded packet
  * ---------------------------------------------------------------------------*/
@@ -141,6 +198,8 @@ typedef enum
     BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH,
     BREDR_DECODE_LIMIT_INVALID_ACL_HEADER,
     BREDR_DECODE_LIMIT_ESCO_CRC_UNRESOLVED,
+    /** EDR packet: the payload is DPSK, not demodulated. */
+    BREDR_DECODE_LIMIT_EDR_PAYLOAD,
 } bredr_decode_limit_t;
 
 typedef struct

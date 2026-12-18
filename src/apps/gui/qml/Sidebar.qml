@@ -6,6 +6,11 @@ Rectangle {
 
     property int selectedIndex: 2
     property bool playing: false
+    // Starting or stopping: the radio is opening (a takeover / slow device
+    // open) or being torn down. The button shows a spinner meanwhile; it
+    // can still cancel a start, but a stop in progress cannot be undone.
+    property bool busy: false
+    property bool stopping: false
     signal itemSelected(int index)
     signal playPauseToggled()
 
@@ -35,12 +40,22 @@ Rectangle {
             rightInset: 0
             width: 48
             height: 48
+            enabled: !sidebar.stopping
 
             Image {
                 anchors.centerIn: parent
+                visible: !sidebar.busy
                 source: sidebar.playing ? "/assets/images/stop.svg" : "/assets/images/play.svg"
                 width: 30
                 height: 30
+            }
+
+            BusyIndicator {
+                anchors.centerIn: parent
+                visible: sidebar.busy
+                running: sidebar.busy
+                width: 36
+                height: 36
             }
 
             onClicked: {

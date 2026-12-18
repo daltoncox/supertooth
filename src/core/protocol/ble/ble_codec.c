@@ -85,6 +85,76 @@ static void ble_decode_adv_connect_ind(ble_adv_connect_ind_t *out,
     out->ll_data_len = (uint8_t)ll_data_len;
 }
 
+/* Common Extended Advertising Payload: ExtHdrLen | AdvMode, the extended
+ * header (flags, then the flagged fields in order, then ACAD), AdvData.
+ * Returns -1 when the declared fields do not fit (the PDU then decodes as
+ * an unknown payload). */
+static int ble_decode_adv_ext(ble_adv_ext_t *out, const uint8_t *payload,
+                              unsigned int payload_len,
+                              ble_addr_kind_t tx_kind, ble_addr_kind_t rx_kind)
+{
+    memset(out, 0, sizeof(*out));
+    if (payload_len < 1u)
+        return -1;
+    const unsigned int hdr_len = payload[0] & 0x3Fu;
+    out->adv_mode = (uint8_t)(payload[0] >> 6u);
+    if (1u + hdr_len > payload_len)
+        return -1;
+    if (hdr_len > 0u)
+    {
+        const uint8_t *h = &payload[1];
+        const uint8_t flags = h[0];
+        unsigned int pos = 1u;
+        static const struct { uint8_t flag; uint8_t len; } fields[] = {
+            {BLE_EXT_HDR_ADVA, 6u}, {BLE_EXT_HDR_TARGETA, 6u},
+            {BLE_EXT_HDR_CTEINFO, 1u}, {BLE_EXT_HDR_ADI, 2u},
+            {BLE_EXT_HDR_AUXPTR, 3u}, {BLE_EXT_HDR_SYNCINFO, 18u},
+            {BLE_EXT_HDR_TXPOWER, 1u},
+        };
+        for (unsigned int i = 0u; i < sizeof(fields) / sizeof(fields[0]); i++)
+        {
+            if (!(flags & fields[i].flag))
+                continue;
+            if (pos + fields[i].len > hdr_len)
+                return -1;
+            const uint8_t *f = &h[pos];
+            switch (fields[i].flag)
+            {
+            case BLE_EXT_HDR_ADVA:
+                memcpy(out->adv_addr.addr, f, BLE_ADDR_LEN);
+                out->adv_addr.kind = tx_kind;
+                break;
+            case BLE_EXT_HDR_TARGETA:
+                memcpy(out->target_addr.addr, f, BLE_ADDR_LEN);
+                out->target_addr.kind = rx_kind;
+                break;
+            case BLE_EXT_HDR_ADI:
+                out->adi_did = (uint16_t)(f[0] | ((f[1] & 0x0Fu) << 8u));
+                out->adi_sid = (uint8_t)(f[1] >> 4u);
+                break;
+            case BLE_EXT_HDR_AUXPTR:
+                out->aux_channel = f[0] & 0x3Fu;
+                out->aux_offset_us =
+                    (uint32_t)(f[1] | ((f[2] & 0x1Fu) << 8u)) *
+                    ((f[0] & 0x80u) ? 300u : 30u);
+                out->aux_phy = (uint8_t)(f[2] >> 5u);
+                break;
+            case BLE_EXT_HDR_TXPOWER:
+                out->tx_power = (int8_t)f[0];
+                break;
+            default:
+                break;
+            }
+            pos += fields[i].len;
+        }
+        out->flags = flags & 0x7Fu;
+    }
+    const unsigned int data_len = payload_len - 1u - hdr_len;
+    memcpy(out->adv_data, &payload[1u + hdr_len], data_len);
+    out->adv_data_len = (uint8_t)data_len;
+    return 0;
+}
+
 static void ble_decode_adv_unknown(ble_adv_unknown_t *out,
                                    const uint8_t *payload,
                                    unsigned int payload_len)
@@ -248,6 +318,30 @@ uint32_t ble_crc_reverse_init_len2(const uint8_t header[2], uint32_t rx_crc)
     return init;
 }
 
+uint32_t ble_crc_reverse_init(const uint8_t *pdu, unsigned int len, uint32_t rx_crc)
+{
+    if (!pdu && len)
+        return 0u;
+
+    /* Unwind ble_crc_calc() one bit at a time, last bit first. The forward
+     * step is crc' = (crc << 1) ^ (fb ? POLY : 0) with fb = crc[23] ^ d.
+     * POLY has bit 0 set and the shift clears bit 0, so fb = crc'[0];
+     * then crc[22:0] = (crc' ^ fb*POLY) >> 1 and crc[23] = fb ^ d. */
+    uint32_t crc = rx_crc & BLE_CRC_MASK;
+    for (unsigned int i = len; i-- > 0u;)
+    {
+        for (unsigned int bit = 8u; bit-- > 0u;)
+        {
+            uint32_t d = (uint32_t)((pdu[i] >> bit) & 1u);
+            uint32_t fb = crc & 1u;
+            if (fb)
+                crc ^= BLE_CRC_POLY;
+            crc = (crc >> 1u) | ((fb ^ d) << 23u);
+        }
+    }
+    return crc & BLE_CRC_MASK;
+}
+
 int ble_connect_ind_parse(const uint8_t ll_data[BLE_CONNECT_IND_DATA_MAX_BYTES],
                           ble_connect_ind_params_t *out)
 {
@@ -350,6 +444,16 @@ int ble_decode_frame(const ble_frame_t *frame,
         ble_decode_adv_data(&out->pdu.adv.payload.adv_scan_ind, payload,
                             payload_len, out->pdu.adv.tx_addr_kind);
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+        if (ble_decode_adv_ext(&out->pdu.adv.payload.ext, payload, payload_len,
+                               out->pdu.adv.tx_addr_kind,
+                               out->pdu.adv.rx_addr_kind) == 0)
+            break;
+        /* malformed extended header: keep the raw payload */
+        out->pdu.adv.pdu_type = (uint8_t)0x0Fu;
+        ble_decode_adv_unknown(&out->pdu.adv.payload.unknown, payload, payload_len);
+        break;
     default:
         ble_decode_adv_unknown(&out->pdu.adv.payload.unknown, payload, payload_len);
         break;
@@ -408,6 +512,10 @@ const ble_address_t *ble_advertiser_addr(const ble_adv_pdu_t *adv)
         case BLE_PDU_ADV_DIRECT_IND:  return &adv->payload.adv_direct_ind.adv_addr;
         case BLE_PDU_SCAN_REQ:        return &adv->payload.scan_req.adv_addr;
         case BLE_PDU_CONNECT_IND:     return &adv->payload.connect_ind.adv_addr;
+        case BLE_PDU_ADV_EXT_IND:
+        case BLE_PDU_AUX_CONNECT_RSP:
+            return (adv->payload.ext.flags & BLE_EXT_HDR_ADVA)
+                       ? &adv->payload.ext.adv_addr : NULL;
         default:                      return NULL;
     }
 }
@@ -421,6 +529,7 @@ const uint8_t *ble_adv_data_bytes(const ble_adv_pdu_t *adv, unsigned int *len_ou
         case BLE_PDU_ADV_NONCONN_IND: *len_out = adv->payload.adv_nonconn_ind.adv_data_len; return adv->payload.adv_nonconn_ind.adv_data;
         case BLE_PDU_ADV_SCAN_IND:    *len_out = adv->payload.adv_scan_ind.adv_data_len; return adv->payload.adv_scan_ind.adv_data;
         case BLE_PDU_SCAN_RSP:        *len_out = adv->payload.scan_rsp.adv_data_len; return adv->payload.scan_rsp.adv_data;
+        case BLE_PDU_ADV_EXT_IND:     *len_out = adv->payload.ext.adv_data_len; return adv->payload.ext.adv_data;
         default:                      *len_out = 0; return NULL;
     }
 }

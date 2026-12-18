@@ -1,6 +1,7 @@
 #include "device_list_model.h"
 
 #include <QDateTime>
+#include <QStringList>
 #include <QVariant>
 #include <QVariantMap>
 
@@ -32,6 +33,19 @@ QHash<int, QByteArray> DeviceListModel::roleNames() const
         {PacketsSeenRole, "packetsSeen"},
         {PacketRateRole,  "packetRate"},
         {DeviceIdRole,    "deviceId"},
+        {DiscoverableRole, "discoverable"},
+        {AddressRole,     "address"},
+        {VendorRole,      "vendor"},
+        {DisplayNameRole, "displayName"},
+        {ManufacturerRole, "manufacturer"},
+        {ServicesRole,    "services"},
+        {AddrTypeRole,    "addrType"},
+        {TxPowerRole,     "txPower"},
+        {DeviceClassRole, "deviceClass"},
+        {CrcInitRole,     "crcInit"},
+        {ClockRole,       "clock"},
+        {PhyMixRole,      "phyMix"},
+        {LmpVersionRole,  "lmpVersion"},
     };
 }
 
@@ -64,7 +78,42 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
     case PacketsSeenRole: return QVariant::fromValue(r.packetsSeen);
     case PacketRateRole:  return QVariant::fromValue(r.lastRate);
     case DeviceIdRole:    return r.id;
+    case DiscoverableRole:
+        return r.discoverable != 0 && r.node.kind == BACKEND_KIND_BREDR_DEVICE &&
+               r.node.lt_slot == BACKEND_LT_SLOT_CENTRAL;
+    default:
+        break;
     }
+    if (role >= AddressRole && role <= LmpVersionRole)
+        return optionalText(r, QString::fromUtf8(roleNames().value(role)));
+    return {};
+}
+
+QString DeviceListModel::optionalText(const Row &r, const QString &n)
+{
+    const auto known = [](const QString &v) {
+        return (v == QStringLiteral("--")) ? QString() : v;
+    };
+    if (n == QStringLiteral("address"))
+        return !r.bdaddr.isEmpty() ? r.bdaddr : r.addr;
+    if (n == QStringLiteral("vendor"))       return r.oui;
+    if (n == QStringLiteral("displayName"))  return r.displayName;
+    if (n == QStringLiteral("manufacturer")) return r.manufacturer;
+    if (n == QStringLiteral("services"))     return r.services;
+    if (n == QStringLiteral("addrType"))     return r.addrType;
+    if (n == QStringLiteral("txPower"))
+        return r.txPowerValid ? QString::number(r.txPower) + QStringLiteral(" dBm")
+                              : QString();
+    if (n == QStringLiteral("deviceClass"))  return r.deviceClass;
+    if (n == QStringLiteral("crcInit"))
+        return (r.proto == QStringLiteral("LE") &&
+                r.device == QStringLiteral("connection") && r.crcInitConfirmed)
+                   ? QStringLiteral("0x") +
+                         QStringLiteral("%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper()
+                   : QString();
+    if (n == QStringLiteral("clock"))        return known(r.bredrClock);
+    if (n == QStringLiteral("phyMix"))       return known(r.phyMix);
+    if (n == QStringLiteral("lmpVersion"))   return r.lmpVersion;
     return {};
 }
 
@@ -75,6 +124,8 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.proto = m.value(QStringLiteral("proto")).toString();
     r.device = m.value(QStringLiteral("device")).toString();
     r.addr = m.value(QStringLiteral("addr")).toString();
+    r.bdaddr = m.value(QStringLiteral("bdaddr")).toString();
+    r.oui = m.value(QStringLiteral("oui")).toString();
     r.addrType = m.value(QStringLiteral("addrType")).toString();
     r.displayName = m.value(QStringLiteral("displayName")).toString();
     r.manufacturer = m.value(QStringLiteral("manufacturer")).toString();
@@ -82,6 +133,9 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.appearance = m.value(QStringLiteral("appearance")).toString();
     r.flags = m.value(QStringLiteral("flags")).toString();
     r.deviceClass = m.value(QStringLiteral("deviceClass")).toString();
+    r.codMajor = m.value(QStringLiteral("codMajor")).toString();
+    r.codMinor = m.value(QStringLiteral("codMinor")).toString();
+    r.codServices = m.value(QStringLiteral("codServices")).toString();
     const QVariant txp = m.value(QStringLiteral("txPower"));
     r.txPowerValid = txp.isValid() ? 1 : 0;
     r.txPower = txp.isValid() ? txp.toInt() : 0;
@@ -103,11 +157,20 @@ DeviceListModel::Row DeviceListModel::parseRow(const QVariantMap &m)
     r.afhMap = m.value(QStringLiteral("afhMap")).toString();
     r.afhUsed = m.value(QStringLiteral("afhUsed")).toInt();
     r.afhUnused = m.value(QStringLiteral("afhUnused")).toInt();
+    r.phyMix = m.value(QStringLiteral("phyMix")).toString();
+    r.pktTypes = m.value(QStringLiteral("pktTypes")).toList();
+    r.escoState = m.value(QStringLiteral("escoState")).toInt();
+    r.escoInterval = m.value(QStringLiteral("escoInterval")).toInt();
+    r.discoverable = m.value(QStringLiteral("discoverable")).toBool() ? 1 : 0;
+    r.activeStatus = m.value(QStringLiteral("activeStatus")).toString();
+    r.lmpVersion = m.value(QStringLiteral("lmpVersion")).toString();
+    r.lmpFeatures = m.value(QStringLiteral("lmpFeatures")).toList();
     r.node.kind = m.value(QStringLiteral("kind")).toInt();
     r.node.id = (uint64_t)r.id;
     r.node.group_id = m.value(QStringLiteral("groupId")).toULongLong();
     r.node.lt_slot = m.value(QStringLiteral("ltSlot"), -1).toInt();
     r.node.inquiry = m.value(QStringLiteral("inquiry")).toBool() ? 1 : 0;
+    r.node.esco = r.escoState == BACKEND_ESCO_YES ? 1 : 0;
     return r;
 }
 
@@ -116,7 +179,7 @@ QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &row
     /* Rows are rebuilt from scratch each poll: carry each entity's RSSI
      * history forward by stable id. */
     QHash<qint64, QVector<QPointF>> oldSeries;
-    for (const Row &r : m_rows)
+    for (const Row &r : m_all)
         oldSeries.insert(r.id, r.avgSeries);
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
@@ -144,7 +207,6 @@ QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &row
     if (!m_sortRoleName.isEmpty() && next.size() >= 2)
         std::stable_sort(next.begin(), next.end(),
                          [this](const Row &a, const Row &b) { return lessThan(a, b); });
-    assignTreeFlags(next);
     return next;
 }
 
@@ -155,7 +217,11 @@ void DeviceListModel::emitAllRowsChanged()
     emit dataChanged(index(0, 0), index(m_rows.size() - 1, 0),
                      {RssiRole, ProtoRole, TypeRole, AddrRole, DeviceRole,
                       IdentifierRole, FirstSeenRole, LastSeenRole,
-                      PacketsSeenRole, PacketRateRole, DeviceIdRole});
+                      PacketsSeenRole, PacketRateRole, DeviceIdRole,
+                      DiscoverableRole, AddressRole, VendorRole,
+                      DisplayNameRole, ManufacturerRole, ServicesRole,
+                      AddrTypeRole, TxPowerRole, DeviceClassRole, CrcInitRole,
+                      ClockRole, PhyMixRole, LmpVersionRole});
 }
 
 bool DeviceListModel::hasSameIds(const QVector<Row> &next) const
@@ -279,7 +345,17 @@ void DeviceListModel::applyMembershipChange(const QVector<Row> &next)
 
 void DeviceListModel::setRows(const QVariantList &rows)
 {
-    const QVector<Row> next = buildRows(rows);
+    const int oldTotal = m_all.size();
+    m_all = buildRows(rows);
+    if (m_all.size() != oldTotal)
+        emit totalCountChanged();
+    if (!m_paused)
+        publish();
+}
+
+void DeviceListModel::publish()
+{
+    const QVector<Row> next = visibleRows(m_paused ? m_pausedAll : m_all);
 
     /* Emit the lightest signal that is correct:
      *   - same ids, same order  -> dataChanged    (delegates untouched)
@@ -296,6 +372,18 @@ void DeviceListModel::setRows(const QVariantList &rows)
 
 void DeviceListModel::clear()
 {
+    // A new capture starts live.
+    if (m_paused)
+    {
+        m_paused = false;
+        emit pausedChanged();
+    }
+    m_pausedAll.clear();
+    if (!m_all.isEmpty())
+    {
+        m_all.clear();
+        emit totalCountChanged();
+    }
     if (m_rows.isEmpty())
         return;
     beginResetModel();
@@ -305,6 +393,196 @@ void DeviceListModel::clear()
     emit countChanged();
 }
 
+bool DeviceListModel::categoryShown(const Row &r) const
+{
+    switch (r.node.kind)
+    {
+    case BACKEND_KIND_BLE_DEVICE:
+        return m_showLeAdv;
+    case BACKEND_KIND_BLE_CONNECTION:
+        return m_showLeConn;
+    case BACKEND_KIND_BREDR_DISCOVERED:
+        return m_showBredrDisc;
+    case BACKEND_KIND_BREDR_DEVICE:
+    case BACKEND_KIND_BREDR_CONNECTION:
+    default:
+        return m_showBredrConn;
+    }
+}
+
+bool DeviceListModel::textMatches(const Row &r) const
+{
+    if (m_filterText.isEmpty())
+        return true;
+    const auto has = [this](const QString &s) {
+        return !s.isEmpty() && s.contains(m_filterText, Qt::CaseInsensitive);
+    };
+    return has(r.addr) || has(r.bdaddr) || has(r.displayName) || has(r.oui) ||
+           has(r.manufacturer) || has(r.device) || has(identifierLabelFor(r));
+}
+
+QVector<DeviceListModel::Row> DeviceListModel::visibleRows(const QVector<Row> &src) const
+{
+    qint64 newest = 0;
+    if (m_staleSeconds > 0)
+        for (const Row &r : src)
+            newest = qMax(newest, r.lastSeenMs);
+    const qint64 cutoff = newest - qint64(m_staleSeconds) * 1000;
+    const auto fresh = [&](const Row &r) {
+        return m_staleSeconds <= 0 || r.lastSeenMs >= cutoff;
+    };
+
+    /* Piconets stay whole: a connection is keyed by both its group id and
+     * its own id (members may carry either, see assign_tree_flags). A
+     * search hit on any member keeps the connection; a shown connection
+     * shows its (fresh) members whatever the search. */
+    QSet<quint64> connKeys, memberHits, shownConn;
+    for (const Row &r : src)
+    {
+        if (isPiconetConnection(r))
+        {
+            connKeys.insert(r.node.group_id);
+            connKeys.insert(r.node.id);
+        }
+        else if (isPiconetMember(r) && textMatches(r))
+            memberHits.insert(r.node.group_id);
+    }
+    for (const Row &r : src)
+    {
+        if (!isPiconetConnection(r) || !categoryShown(r) || !fresh(r))
+            continue;
+        if (textMatches(r) || memberHits.contains(r.node.group_id) ||
+            memberHits.contains(r.node.id))
+        {
+            shownConn.insert(r.node.group_id);
+            shownConn.insert(r.node.id);
+        }
+    }
+
+    QVector<Row> out;
+    out.reserve(src.size());
+    for (const Row &r : src)
+    {
+        bool show;
+        if (isPiconetConnection(r))
+            show = shownConn.contains(r.node.group_id);
+        else if (isPiconetMember(r) && connKeys.contains(r.node.group_id))
+            show = shownConn.contains(r.node.group_id) && fresh(r);
+        else
+            show = categoryShown(r) && fresh(r) && textMatches(r);
+        if (show)
+            out.append(r);
+    }
+    assignTreeFlags(out);
+    return out;
+}
+
+void DeviceListModel::setFilterFlag(bool &flag, bool on)
+{
+    if (flag == on)
+        return;
+    flag = on;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setFilterText(const QString &t)
+{
+    const QString v = t.trimmed();
+    if (v == m_filterText)
+        return;
+    m_filterText = v;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setShowLeAdvertisers(bool on) { setFilterFlag(m_showLeAdv, on); }
+void DeviceListModel::setShowLeConnections(bool on) { setFilterFlag(m_showLeConn, on); }
+void DeviceListModel::setShowBredrConnections(bool on) { setFilterFlag(m_showBredrConn, on); }
+void DeviceListModel::setShowBredrDiscoverable(bool on) { setFilterFlag(m_showBredrDisc, on); }
+
+void DeviceListModel::setStaleSeconds(int sec)
+{
+    sec = qMax(0, sec);
+    if (sec == m_staleSeconds)
+        return;
+    m_staleSeconds = sec;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setPaused(bool on)
+{
+    if (on == m_paused)
+        return;
+    m_paused = on;
+    if (on)
+        m_pausedAll = m_all;
+    else
+        m_pausedAll.clear();
+    emit pausedChanged();
+    if (!on)
+        publish();
+}
+
+namespace
+{
+
+/* Split a ", "-joined display list into items, ignoring separators nested
+ * inside (), [] or <> (e.g. "3 custom 128-bit [uuid, ...]"). */
+QStringList splitDisplayList(const QString &s)
+{
+    QStringList out;
+    int depth = 0;
+    int start = 0;
+    for (int i = 0; i < s.size(); i++)
+    {
+        const QChar c = s.at(i);
+        if (c == u'(' || c == u'[' || c == u'<')
+            depth++;
+        else if ((c == u')' || c == u']' || c == u'>') && depth > 0)
+            depth--;
+        else if (depth == 0 && c == u',' && i + 1 < s.size() && s.at(i + 1) == u' ')
+        {
+            const QString item = s.mid(start, i - start).trimmed();
+            if (!item.isEmpty())
+                out.append(item);
+            start = i + 2;
+            i++;
+        }
+    }
+    const QString tail = s.mid(start).trimmed();
+    if (!tail.isEmpty())
+        out.append(tail);
+    return out;
+}
+
+/* bt_lmp_features_format() output: "<name> <name> ...". */
+QStringList splitFeatureNames(const QString &s)
+{
+    QStringList out;
+    int pos = 0;
+    while (true)
+    {
+        const int open = s.indexOf(u'<', pos);
+        if (open < 0)
+            break;
+        const int close = s.indexOf(u'>', open + 1);
+        if (close < 0)
+            break;
+        out.append(s.mid(open + 1, close - open - 1));
+        pos = close + 1;
+    }
+    return out;
+}
+
+} // namespace
+
+/* Each detail item: {section, field, value, kind, sub, list}.
+ *   kind "text"  - value shown as wrapped text
+ *   kind "chips" - list shown as wrapping tags (after sub, when set);
+ *                  value stays the plain joined text used for copying
+ *   kind "afh"   - value is the 79-char '#'/'.'/'?' AFH map, drawn as a grid */
 QVariantList DeviceListModel::detailFor(int index) const
 {
     if (index < 0 || index >= m_rows.size())
@@ -312,74 +590,230 @@ QVariantList DeviceListModel::detailFor(int index) const
 
     const Row &r = m_rows.at(index);
     QVariantList out;
+    QString section;
 
-    auto add = [&out](const QString &field, const QVariant &value)
+    auto addItem = [&out, &section](const QString &field, const QVariant &value,
+                                    const QString &kind, const QString &sub,
+                                    const QStringList &list)
     {
         QVariantMap m;
+        m.insert(QStringLiteral("section"), section);
         m.insert(QStringLiteral("field"), field);
-        m.insert(QStringLiteral("value"), value);
+        m.insert(QStringLiteral("value"), value.toString());
+        m.insert(QStringLiteral("kind"), kind);
+        m.insert(QStringLiteral("sub"), sub);
+        m.insert(QStringLiteral("list"), list);
         out.append(m);
     };
+    auto add = [&addItem](const QString &field, const QVariant &value)
+    {
+        addItem(field, value, QStringLiteral("text"), QString(), {});
+    };
+    auto addList = [&addItem, &add](const QString &field, const QString &joined)
+    {
+        const QStringList items = splitDisplayList(joined);
+        if (items.size() <= 1)
+            add(field, joined);
+        else
+            addItem(field, joined, QStringLiteral("chips"), QString(), items);
+    };
 
+    section = QStringLiteral("Identity");
     add(QStringLiteral("Protocol"), r.proto);
-    add(QStringLiteral("Address"), r.addr);
     if (isPiconetMember(r))
+    {
+        /* Members: the piconet (UAP+LAP), and for the central its full
+         * address; a peripheral's address is never on air. */
         add(QStringLiteral("Piconet"), r.addr);
+        if (!r.bdaddr.isEmpty())
+            add(QStringLiteral("Address"), r.bdaddr);
+    }
+    else
+    {
+        add(QStringLiteral("Address"), r.addr);
+    }
+    if (!r.oui.isEmpty())
+        add(QStringLiteral("OUI"), r.oui);
     add(QStringLiteral("Device"), r.device);
     if (!r.displayName.isEmpty())
         add(QStringLiteral("Device Name"), r.displayName);
     if (!r.manufacturer.isEmpty())
         add(QStringLiteral("Manufacturer"), r.manufacturer);
+    if (r.discoverable)
+        add(QStringLiteral("Discoverable"),
+            QStringLiteral("yes (answered an inquiry from the local adapter)"));
+
+    section = QStringLiteral("Classification");
     if (!r.services.isEmpty())
-        add(QStringLiteral("Services"), r.services);
+        addList(QStringLiteral("Services"), r.services);
     if (!r.appearance.isEmpty())
         add(QStringLiteral("Appearance"), r.appearance);
     if (!r.flags.isEmpty())
-        add(QStringLiteral("Flags"), r.flags);
-    if (!r.deviceClass.isEmpty())
+        addList(QStringLiteral("Flags"), r.flags);
+    if (!r.codMajor.isEmpty())
+    {
+        add(QStringLiteral("Major Class"), r.codMajor);
+        add(QStringLiteral("Minor Class"), r.codMinor);
+        if (!r.codServices.isEmpty())
+            addList(QStringLiteral("Service Classes"), r.codServices);
+    }
+    else if (!r.deviceClass.isEmpty())
+    {
         add(QStringLiteral("Class of Device"), r.deviceClass);
+    }
     if (r.txPowerValid)
         add(QStringLiteral("Tx Power"),
             QString::number(r.txPower) + QStringLiteral(" dBm"));
-    add(QStringLiteral("RSSI (1s avg)"),
+
+    section = QStringLiteral("Activity");
+    const bool inquiryRow = r.node.kind == BACKEND_KIND_BREDR_DISCOVERED;
+    add(inquiryRow ? QStringLiteral("RSSI (adapter)") : QStringLiteral("RSSI (1s avg)"),
         r.rssiValid ? QString::number(r.rssiDb, 'f', 1) + QStringLiteral(" dBm")
                     : QStringLiteral("--"));
-    add(QStringLiteral("Packets seen"), QVariant::fromValue(r.packetsSeen));
-    add(QStringLiteral("Packet rate"),
-        QString::number(r.lastRate) + QStringLiteral("/s"));
+    if (inquiryRow)
+    {
+        add(QStringLiteral("Inquiry responses"), QVariant::fromValue(r.packetsSeen));
+    }
+    else
+    {
+        add(QStringLiteral("Packets seen"), QVariant::fromValue(r.packetsSeen));
+        add(QStringLiteral("Packet rate"),
+            QString::number(r.lastRate) + QStringLiteral("/s"));
+    }
     add(QStringLiteral("First seen"), formatLastSeen(r.firstSeenMs));
     add(QStringLiteral("Last seen"),  formatLastSeen(r.lastSeenMs));
 
+    /* Probe results (Central and discoverable rows). */
+    if (!r.activeStatus.isEmpty())
+    {
+        section = QStringLiteral("Active Info");
+        add(QStringLiteral("Status"), r.activeStatus);
+        if (!r.lmpVersion.isEmpty())
+            add(QStringLiteral("LMP Version"), r.lmpVersion);
+        for (const QVariant &v : r.lmpFeatures)
+        {
+            const QVariantMap page = v.toMap();
+            const int p = page.value(QStringLiteral("page")).toInt();
+            const QString hex = page.value(QStringLiteral("hex")).toString();
+            const QStringList names =
+                splitFeatureNames(page.value(QStringLiteral("names")).toString());
+            const QString field = QStringLiteral("Features p%1").arg(p);
+            if (names.isEmpty())
+                add(field, hex);
+            else
+                addItem(field, hex + QStringLiteral(" (") + names.join(QStringLiteral(", "))
+                                   + QStringLiteral(")"),
+                        QStringLiteral("chips"), hex, names);
+        }
+    }
+
+    if (isPiconetMember(r) && r.node.lt_slot != BACKEND_LT_SLOT_CENTRAL &&
+        r.escoState != BACKEND_ESCO_NONE)
+    {
+        section = QStringLiteral("Logical Transport");
+        if (r.escoState == BACKEND_ESCO_YES)
+        {
+            add(QStringLiteral("Transport"), QStringLiteral("eSCO (synchronous, own LT_ADDR)"));
+            add(QStringLiteral("Interval"),
+                r.escoInterval > 0
+                    ? QStringLiteral("\u2248 %1 slots (%2 ms)")
+                          .arg(r.escoInterval)
+                          .arg(r.escoInterval * 0.625, 0, 'f', 2)
+                    : QStringLiteral("--"));
+            add(QStringLiteral("Same device"),
+                QStringLiteral("also has an ACL LT_ADDR in this piconet (not identified)"));
+        }
+        else
+        {
+            add(QStringLiteral("Transport"),
+                QStringLiteral("HV3 or EV3 (SCO/eSCO undetermined)"));
+        }
+    }
+
     if (isPiconetConnection(r))
     {
+        section = QStringLiteral("Link");
         add(QStringLiteral("Piconet CLK"),
             r.bredrClock.isEmpty() ? QStringLiteral("--") : r.bredrClock);
         if (r.bredrUapFromHop)
             add(QStringLiteral("UAP source"), QStringLiteral("hop sequence"));
+        add(QStringLiteral("PHYs"),
+            r.phyMix.isEmpty() ? QStringLiteral("--") : r.phyMix);
         if (r.bredrClockValid)
         {
             add(QStringLiteral("AFH channels"),
                 QStringLiteral("%1 used, %2 unused, %3 unknown")
                     .arg(r.afhUsed).arg(r.afhUnused)
                     .arg(79 - r.afhUsed - r.afhUnused));
-            /* Rows of 20 channels so the map fits the detail pane. */
-            for (int ch = 0; ch < r.afhMap.size(); ch += 20)
-                add(QStringLiteral("AFH ch %1-%2").arg(ch).arg(qMin(ch + 19, 78)),
-                    r.afhMap.mid(ch, 20));
+            if (!r.afhMap.isEmpty())
+                addItem(QStringLiteral("AFH map"), r.afhMap, QStringLiteral("afh"),
+                        QString(), {});
         }
     }
 
     if (r.proto == QStringLiteral("LE") && r.device == QStringLiteral("connection"))
     {
+        section = QStringLiteral("Link");
         if (r.crcInitConfirmed)
             add(QStringLiteral("CRC Init"),
-                QStringLiteral("0x%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper());
+                QStringLiteral("0x")
+                    + QStringLiteral("%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper());
         else
             add(QStringLiteral("CRC Init candidates"),
                 QVariant::fromValue(r.crcInitCandidates));
+        add(QStringLiteral("PHYs"),
+            r.phyMix.isEmpty() ? QStringLiteral("--") : r.phyMix);
     }
 
     return out;
+}
+
+QVariantList DeviceListModel::packetTypesFor(int index, int direction) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return {};
+    struct Slice { QString name; qulonglong count; };
+    QVector<Slice> slices;
+    for (const QVariant &v : m_rows.at(index).pktTypes)
+    {
+        const QVariantMap t = v.toMap();
+        const qulonglong from = t.value(QStringLiteral("fromCentral")).toULongLong();
+        const qulonglong to = t.value(QStringLiteral("toCentral")).toULongLong();
+        const qulonglong und = t.value(QStringLiteral("undirected")).toULongLong();
+        const qulonglong n = direction == 1 ? from : direction == 2 ? to : from + to + und;
+        if (n == 0)
+            continue;
+        slices.append({t.value(QStringLiteral("name")).toString(), n});
+    }
+    std::sort(slices.begin(), slices.end(),
+              [](const Slice &a, const Slice &b) {
+                  return a.count != b.count ? a.count > b.count : a.name < b.name;
+              });
+    QVariantList out;
+    for (const Slice &s : slices)
+    {
+        QVariantMap m;
+        m.insert(QStringLiteral("name"), s.name);
+        m.insert(QStringLiteral("count"), s.count);
+        out.append(m);
+    }
+    return out;
+}
+
+bool DeviceListModel::isLtAddrRow(int index) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return false;
+    const Row &r = m_rows.at(index);
+    return isPiconetMember(r) && r.node.lt_slot != BACKEND_LT_SLOT_CENTRAL;
+}
+
+bool DeviceListModel::isCentralRow(int index) const
+{
+    if (index < 0 || index >= m_rows.size())
+        return false;
+    const Row &r = m_rows.at(index);
+    return isPiconetMember(r) && r.node.lt_slot == BACKEND_LT_SLOT_CENTRAL;
 }
 
 QVariantList DeviceListModel::rssiSeriesFor(int index) const
@@ -587,14 +1021,31 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
         return cmpInt(a.lastSeenMs, b.lastSeenMs);
     if (m_sortRoleName == QStringLiteral("firstSeen"))
         return cmpInt(a.firstSeenMs, b.firstSeenMs);
+    if (m_sortRoleName == QStringLiteral("packetsSeen"))
+        return cmpInt(qint64(a.packetsSeen), qint64(b.packetsSeen));
     if (m_sortRoleName == QStringLiteral("packetRate"))
         return cmpInt(a.lastRate, b.lastRate);
+    if (m_sortRoleName == QStringLiteral("txPower"))
+    {
+        if (a.txPowerValid != b.txPowerValid)
+            return a.txPowerValid != 0;   // unknown last either way
+        return cmpInt(a.txPower, b.txPower);
+    }
 
-    return false;
+    // Optional text columns: case-insensitive, empty values last.
+    const QString ta = optionalText(a, m_sortRoleName);
+    const QString tb = optionalText(b, m_sortRoleName);
+    if (ta.isEmpty() != tb.isEmpty())
+        return !ta.isEmpty();
+    const int c = QString::compare(ta, tb, Qt::CaseInsensitive);
+    return asc ? c < 0 : c > 0;
 }
 
 void DeviceListModel::maybeResort()
 {
+    const auto byColumn = [this](const Row &a, const Row &b) { return lessThan(a, b); };
+    std::stable_sort(m_all.begin(), m_all.end(), byColumn);
+    std::stable_sort(m_pausedAll.begin(), m_pausedAll.end(), byColumn);
     if (m_rows.size() < 2)
         return;
 

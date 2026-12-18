@@ -52,6 +52,12 @@ void bredr_format_afh_map(const bredr_connection_snapshot_t *conn, char *out,
 void bredr_format_clock(const bredr_connection_snapshot_t *conn, char *out,
                         size_t cap);
 
+/** Header packets per PHY, e.g. "BR 120, EDR 2M 4, EDR 3M 845" (+ "EDR n"
+ *  for EDR of unknown rate, "? n" for unclassified); "--" before any
+ *  header packet. */
+void bredr_format_phy_mix(const bredr_connection_snapshot_t *conn, char *out,
+                          size_t cap);
+
 /** Print the multi-line packet report used by the CLI full view. */
 void bredr_print_packet_details(const bredr_frame_t *frame,
                                 const bredr_connection_snapshot_t *conn,

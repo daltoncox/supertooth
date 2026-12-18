@@ -9,6 +9,12 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 add_compile_definitions($<$<COMPILE_LANGUAGE:C>:_DEFAULT_SOURCE>)
 
+# Installed binaries keep the RPATH entries for libraries linked from outside
+# the system dirs (/opt/birriasdr/lib, /opt/bladerf/lib, ...): cmake --install
+# otherwise strips them and the binary fails with "libbirriasdr.so.0: cannot
+# open shared object file". The .deb bundle rewrites RPATH with patchelf.
+set(CMAKE_INSTALL_RPATH_USE_LINK_PATH ON)
+
 # Default to an optimized build when the user doesn't specify one explicitly
 # (e.g. plain `cmake ..` previously meant unoptimized -O0). Single-config
 # generators only; multi-config generators (Visual Studio, Xcode) and explicit
@@ -21,6 +27,7 @@ option(BUILD_TESTS "Build the unit and integration test suite" OFF)
 option(BUILD_GUI "Build the Qt graphical interface" OFF)
 option(ENABLE_HACKRF "Enable HackRF radio backend" ON)
 option(ENABLE_BLADERF "Enable bladeRF radio backend" OFF)
+option(ENABLE_BIRRIASDR "Enable BirriaSDR (MT7921AU Wi-Fi dongle) radio backend" OFF)
 option(SUPERTOOTH_PORTABLE "Portable binary: vendored liquid-dsp without AVX512/AMX codegen (keeps AVX2 and below). CI release enables this." OFF)
 option(SUPERTOOTH_USE_SYSTEM_LIQUID "Link system liquid-dsp instead of the FetchContent-vendored static build" OFF)
 
@@ -134,6 +141,11 @@ endif()
 
 # Main source directory
 add_subdirectory(src)
+
+# polkit actions/rule + udev rule for the privileged helpers (Linux only).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_subdirectory(packaging)
+endif()
 
 # Unit / integration tests, opt-in via -DBUILD_TESTS=ON. Run with
 # `ctest` once built, or `make tests` (or `ninja tests`).

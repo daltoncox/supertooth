@@ -63,7 +63,14 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
 
+    // Settings (column layouts) live under this name: QSettings needs one.
+    app.setOrganizationName(QStringLiteral("Supertooth"));
+    app.setOrganizationDomain(QStringLiteral("supertooth.io"));
     app.setApplicationVersion(QString::fromUtf8(backend_version()));
+    // Wayland app_id = this name; docks (GNOME Shell) match it against the
+    // installed supertooth.desktop to show its icon. Without it Qt sends
+    // io.supertooth.supertooth-desktop and the window gets a generic icon.
+    app.setDesktopFileName(QStringLiteral("supertooth"));
     app.setWindowIcon(QIcon(":/assets/icons/Supertooth_Squircle_1024x1024.png"));
     QPalette darkPalette;
     darkPalette.setColor(QPalette::Window, QColor(45, 45, 45));

@@ -29,13 +29,17 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "app_active_info.h"
 #include "app_common.h"
 #include "app_device_view.h"
 #include "app_summary_view.h"
 #include "ble_bitstream_decoder.h"
 #include "ble_display.h"
 #include "bredr_display.h"
+#include "bt_assigned_numbers.h"
 #include "cli_options.h"
+#include "device_export.h"
+#include "device_records.h"
 #include "file.h"
 #include "session.h"
 #include "version.h"
@@ -70,6 +74,7 @@ static bool mode_decodes_bredr(const cli_mode_t *m)
     return (m->features & CLI_F_BREDR) != 0u;
 }
 
+
 static bool mode_le_window(const cli_mode_t *m)
 {
     return (m->features & CLI_F_LE_WINDOW) != 0u;
@@ -95,6 +100,21 @@ typedef struct
  * -------------------------------------------------------------------------*/
 
 static cli_opts_t g_opts;
+
+/* "LE PHYs     : 1M, 2M, Coded" */
+static void print_le_phys(const cli_mode_t *mode)
+{
+    (void)mode;
+    unsigned int phys = g_opts.le_phys;
+    printf("LE PHYs     :");
+    const char *sep = " ";
+    if (phys & LE_PHY_MASK_1M) { printf("%s1M", sep); sep = ", "; }
+    if (phys & LE_PHY_MASK_2M) { printf("%s2M", sep); sep = ", "; }
+    if (phys & LE_PHY_MASK_CODED) { printf("%sCoded", sep); sep = ", "; }
+    if (sep[0] == ' ')
+        printf(" none");
+    printf("\n");
+}
 /* Packets accepted for display (same filters in every view; the devices
  * view counts them without printing). Collector threads of both protocols
  * bump it; printing views do so under the output lock so numbers follow
@@ -153,6 +173,41 @@ static void handle_ble_packet(const ble_event_t *event, void *user)
             printf("[BLE Decode Error]\n");
         fputs(PACKET_RULE, stdout);
     }
+    fflush(stdout);
+    app_output_unlock();
+}
+
+/* New active info for a central: shown inline in the packet views (the
+ * devices view table shows the name on the Central row instead). */
+static void handle_remote_info(uint32_t lap, uint8_t uap,
+                               const bredr_remote_info_t *info, void *user)
+{
+    (void)user;
+    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+        return;
+    app_output_lock();
+    if (app_active_info_report(stdout, lap, uap, info))
+        fflush(stdout);
+    app_output_unlock();
+}
+
+static void handle_discovered(const bredr_discovered_t *d, void *user)
+{
+    (void)user;
+    if (g_opts.view == APP_OUTPUT_MODE_DEVICES)
+        return;
+    char cod[DEVICE_COD_MAX] = "";
+    if (d->cod)
+        bt_cod_format(d->cod, cod, sizeof(cod));
+    char rssi[16] = "";
+    if (d->rssi_valid)
+        snprintf(rssi, sizeof(rssi), "  %d dBm", d->rssi);
+    app_output_lock();
+    printf("[discoverable] %02X:%02X:%02X:%02X:%02X:%02X%s%s%s%s%s%s\n",
+           (unsigned)(d->nap >> 8), (unsigned)(d->nap & 0xFFu), d->uap,
+           (unsigned)((d->lap >> 16) & 0xFFu), (unsigned)((d->lap >> 8) & 0xFFu),
+           (unsigned)(d->lap & 0xFFu), d->name[0] ? "  \"" : "", d->name,
+           d->name[0] ? "\"" : "", cod[0] ? "  " : "", cod, rssi);
     fflush(stdout);
     app_output_unlock();
 }
@@ -245,6 +300,11 @@ static void print_layout_error(session_layout_status_t rc,
     case SESSION_LAYOUT_NO_LANE_SPLIT:
         fprintf(stderr, "Invalid --channels %u: not a supported width.\n",
                 g_opts.channels);
+        print_valid_counts(dtype, ref);
+        break;
+    case SESSION_LAYOUT_RATE_UNSUPPORTED:
+        fprintf(stderr, "Invalid --channels %u: %s has no sample rate for that width.\n",
+                g_opts.channels, session_device_type_name(dtype));
         print_valid_counts(dtype, ref);
         break;
     case SESSION_LAYOUT_BAD_RANGE:
@@ -352,6 +412,9 @@ static cli_parse_result_t cli_prepare(const cli_mode_t *mode, int argc,
     pr = cli_parse_args(mode, argc, argv, &g_opts);
     if (pr != CLI_PARSE_OK)
         return pr;
+    if (g_opts.list_hci)
+        return app_print_hci_adapters() == EXIT_SUCCESS ? CLI_PARSE_EXIT_OK
+                                                        : CLI_PARSE_EXIT_FAIL;
 
     rc = resolve_device(mode, prog, &plan->device);
     if (rc != 0)
@@ -373,6 +436,15 @@ static cli_parse_result_t cli_prepare(const cli_mode_t *mode, int argc,
     if (app_resolve_gain_spec(prog, plan->device.type, g_opts.gain_raw,
                               &plan->gain) != 0)
         return CLI_PARSE_EXIT_FAIL;
+    if ((g_opts.probe_names || g_opts.probe_extended || g_opts.probe_discoverable) &&
+        session_device_owns_hci(plan->device.type, plan->device.id, g_opts.hci_dev))
+    {
+        fprintf(stderr,
+                "hci%d is the %s receiver's own Bluetooth controller, which the "
+                "session takes over; pick another adapter with --hci (list: --hci).\n",
+                g_opts.hci_dev, session_device_type_name(plan->device.type));
+        return CLI_PARSE_EXIT_FAIL;
+    }
     return CLI_PARSE_OK;
 }
 
@@ -485,17 +557,45 @@ static void print_banner(const cli_mode_t *mode, const cli_plan_t *plan)
     if (mode->features & CLI_F_LAP)
         print_lap_filter("LAP filter  : ");
     if (mode_decodes_le(mode))
+    {
         printf("Enforce CRC : %s\n", on_off(g_opts.enforce_crc));
+        print_le_phys(mode);
+    }
     if (mode_decodes_bredr(mode))
+    {
         printf("AC errors   : %u\n", g_opts.ac_errors);
+        if (g_opts.probe_names || g_opts.probe_extended || g_opts.probe_discoverable)
+        {
+            char what[96] = "";
+            if (g_opts.probe_names)
+                snprintf(what, sizeof(what), "names");
+            if (g_opts.probe_extended)
+                snprintf(what + strlen(what), sizeof(what) - strlen(what), "%sextended info",
+                         what[0] ? " + " : "");
+            if (g_opts.probe_discoverable)
+                snprintf(what + strlen(what), sizeof(what) - strlen(what),
+                         "%sdiscoverable (every %u s, %s)", what[0] ? " + " : "",
+                         g_opts.discover_interval_s,
+                         g_opts.page_discoverable && (g_opts.probe_names ||
+                                                         g_opts.probe_extended)
+                             ? "probed too" : "inquiry only");
+            printf("Probing     : %s (hci%d)\n", what, g_opts.hci_dev);
+        }
+        else
+            printf("Probing     : off\n");
+    }
     printf("Device      : %s:%s\n",
            session_device_type_name(plan->device.type), plan->device.id);
     app_print_gain_summary(plan->device.type, &plan->gain);
+    if (plan->device.type == RADIO_DEVICE_BIRRIA)
+        printf("Takeover    : the dongle's Wi-Fi/Bluetooth pause until exit "
+               "(may ask for an admin password)\n");
     if (plan->is_file)
         print_replay_banner(plan);
     printf("Debug       : %s\n", enabled_disabled(g_opts.debug));
     printf("Press Ctrl+C to stop.\n\n");
 }
+
 
 static void print_debug_summary(session_t *session, bool want_ble,
                                 bool want_bredr)
@@ -512,6 +612,34 @@ static void print_debug_summary(session_t *session, bool want_ble,
         session_ble_frame_counts(session, &emitted, &confirmed);
         printf("  BLE frames emitted   : %lu\n", emitted);
         printf("  BLE frames confirmed : %lu\n", confirmed);
+        ble_registry_stats_t st;
+        session_ble_discovery_stats(session, &st);
+        printf("  BLE connection discovery:\n");
+        printf("    junk gated          : %lu   (noise-like preamble/AA, unknown AA)\n",
+               st.junk_gated);
+        printf("    new AAs seen        : %lu   (first-sight table inserts; mostly junk)\n",
+               st.pending_inserts);
+        printf("    AAs forgotten       : %lu   (evicted before a second sighting)\n",
+               st.pending_evictions);
+        printf("    promoted            : %lu\n", st.promoted);
+        printf("    confirmed (2 pkts)  : %lu\n", st.confirmed_vote);
+        printf("    confirmed (CONNECT) : %lu\n", st.confirmed_seed);
+        printf("    AA bit-error merges : %lu   (frames folded into their link)\n",
+               st.ghost_aa_merged);
+        printf("    shadow frames       : %lu   (bit-error copies of a link, dropped)\n",
+               st.shadow_rejected);
+        printf("    shadow links removed: %lu\n", st.shadow_removed);
+        printf("    busy AAs deferred   : %lu   (2 agreeing packets refused, %lu later confirmed by a 3rd)\n",
+               st.busy_deferred, st.confirmed_busy);
+        if (st.confirmed_busy)
+            printf("    busy confirm delay  : mean %.3f s / %.1f frames, max %.3f s\n",
+                   st.busy_delay_sum_s / (double)st.confirmed_busy,
+                   (double)st.busy_delay_frames / (double)st.confirmed_busy,
+                   st.busy_delay_max_s);
+        if (st.confirm_latency_n)
+            printf("    time to confirm     : mean %.2f s, max %.2f s\n",
+                   st.confirm_latency_sum_s / (double)st.confirm_latency_n,
+                   st.confirm_latency_max_s);
     }
     if (want_bredr)
     {
@@ -553,6 +681,34 @@ static void print_session_summary(const cli_mode_t *mode,
  * Decode modes
  * -------------------------------------------------------------------------*/
 
+/* --export-devices: the device list as the session ended, taken in
+ * teardown (session_run() frees the registries before it returns). */
+static device_record_t *g_export_recs;
+static size_t g_export_count;
+
+static void export_snapshot(const session_t *session, void *user)
+{
+    (void)user;
+    free(g_export_recs);
+    g_export_recs = device_records_snapshot(session, &g_export_count);
+}
+
+static void export_devices(const char *path)
+{
+    device_export_format_t fmt = device_export_format_for_path(path);
+    char err[512];
+    size_t n = g_export_count;
+    if (device_export_to_path(path, fmt, g_export_recs, n, supertooth_get_version(),
+                              err, sizeof(err)) == 0)
+        printf("Exported %zu device%s to %s (%s)\n", n, n == 1u ? "" : "s", path,
+               fmt == DEVICE_EXPORT_JSON ? "JSON" : "CSV");
+    else
+        fprintf(stderr, "Device export failed: %s\n", err);
+    free(g_export_recs);
+    g_export_recs = NULL;
+    g_export_count = 0u;
+}
+
 /* Open, run and tear down the session for a resolved plan. */
 static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
 {
@@ -576,6 +732,8 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
     }
     /* Ctrl+C / SIGTERM stop the capture loop once the session exists. */
     app_install_sigint_handler(session);
+    if (g_opts.export_devices)
+        session_set_teardown_cb(session, export_snapshot, NULL);
 
     if (mode_decodes_bredr(mode))
     {
@@ -586,11 +744,41 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
         };
         session_enable_bredr(session, &bredr_cfg, handle_bredr_packet, NULL);
         session_set_bredr_full_clock_solving(session, g_opts.full_clock_solving);
+        const unsigned int probes =
+            (g_opts.probe_names ? SESSION_PROBE_NAMES : 0u) |
+            (g_opts.probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
+            (g_opts.probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
+            (g_opts.page_discoverable ? SESSION_PROBE_DISCOVERABLE_PAGE : 0u);
+        if (g_opts.page_discoverable &&
+            !(g_opts.probe_discoverable && (g_opts.probe_names || g_opts.probe_extended)))
+            fprintf(stderr, "Warning: --page-discoverable needs --probe-discoverable "
+                            "on and --probe-names or --probe-extended-info on; "
+                            "ignored\n");
+        if (probes)
+        {
+            session_set_bredr_discover_interval(session, g_opts.discover_interval_s);
+            session_set_bredr_remote_info_cb(session, handle_remote_info, NULL);
+            session_set_bredr_discovered_cb(session, handle_discovered, NULL);
+            /* Extended info may show a polkit prompt (pkexec) before
+             * capture starts. */
+            char msg[320];
+            fflush(stdout);
+            int rc = session_enable_bredr_active_info(session, g_opts.hci_dev,
+                                                      probes, msg, sizeof(msg));
+            if (rc == 0)
+                printf("Probing     : %s\n\n", msg);
+            else if (rc > 0)
+                fprintf(stderr, "Warning: extended info disabled, other probes "
+                                "go on: %s\n\n", msg);
+            else
+                fprintf(stderr, "Warning: probing disabled: %s\n\n", msg);
+        }
     }
     if (mode_decodes_le(mode))
     {
         const session_ble_config_t ble_cfg = {
             .enforce_crc = g_opts.enforce_crc ? 1u : 0u,
+            .phys = g_opts.le_phys,
         };
         session_enable_ble(session, &ble_cfg, handle_ble_packet, NULL);
     }
@@ -614,6 +802,8 @@ static int run_decode_session(const cli_mode_t *mode, const cli_plan_t *plan)
         if (result != 0)
             fprintf(stderr, "%s receiver failed.\n", mode->title);
         print_session_summary(mode, plan, session);
+        if (g_opts.export_devices)
+            export_devices(g_opts.export_devices);
     }
 
     /* Detach the signal handler before the session goes away. */

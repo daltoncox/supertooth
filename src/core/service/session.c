@@ -1,4 +1,7 @@
 #include "session.h"
+#if HAVE_BIRRIASDR
+#include "birria_sysfs.h"
+#endif
 #include "flag_util.h"
 #include "time_util.h"
 
@@ -39,6 +42,14 @@ static void session_signal_readers(session_t *session)
         channelizer_service_signal(session->chan_svc);
 }
 
+/* Exhaustive replay solves hop windows inline, so results land at the same
+ * packet on every run; live sessions keep the background thread. */
+static bredr_hop_solver_t session_hop_solver_on(const session_t *session)
+{
+    return session->config.file_exhaustive ? BREDR_HOP_SOLVER_INLINE
+                                            : BREDR_HOP_SOLVER_THREAD;
+}
+
 int session_init(session_t *session, const session_config_t *cfg)
 {
     if (!session || !cfg) return -1;
@@ -57,6 +68,9 @@ int session_init(session_t *session, const session_config_t *cfg)
 
     ble_registry_init(&session->ble_registry, NULL);
     bredr_registry_init(&session->bredr_registry, NULL);
+    if (session->config.file_exhaustive)
+        bredr_registry_set_hop_solver(&session->bredr_registry,
+                                      session_hop_solver_on(session));
 
     /* Collector queues: drained by dedicated per-protocol threads spawned in
      * session_run(). Bounded at SESSION_COLLECTOR_DEPTH events;
@@ -91,13 +105,246 @@ void session_enable_ble(session_t *session,
     session->ble_cb   = cb;
     session->ble_user = user;
     session->ble_enabled = 1;
+    session->ble_phys = (cfg && cfg->phys) ? cfg->phys : LE_PHY_MASK_ALL;
 }
 
 void session_set_bredr_full_clock_solving(session_t *session, bool on)
 {
     if (!session) return;
     bredr_registry_set_hop_solver(&session->bredr_registry,
-                                  on ? BREDR_HOP_SOLVER_THREAD : BREDR_HOP_SOLVER_OFF);
+                                  on ? session_hop_solver_on(session)
+                                     : BREDR_HOP_SOLVER_OFF);
+}
+
+static uint32_t session_active_query(void *ctx, uint32_t lap, uint8_t uap,
+                                     uint32_t want, hci_remote_info_t *info)
+{
+    /* Paging uses only LAP+UAP: the NAP is unknown and sent as 0. */
+    hci_bdaddr_t addr = hci_bdaddr_make(lap, uap, 0u);
+    return hci_backend_query((hci_backend_t *)ctx, &addr, want, info);
+}
+
+static void session_active_idle(void *ctx)
+{
+    hci_backend_keepalive((hci_backend_t *)ctx);
+}
+
+static void session_active_cancel(void *ctx)
+{
+    hci_backend_cancel((hci_backend_t *)ctx);
+}
+
+static void session_active_sink(void *ctx, uint32_t lap, uint8_t uap,
+                                const bredr_remote_info_t *info)
+{
+    session_t *session = (session_t *)ctx;
+    /* Refused when the link has moved to another UAP: stale, not shown. */
+    if (bredr_registry_set_remote_info(&session->bredr_registry, lap, uap, info) == 0 &&
+        session->remote_info_cb)
+        session->remote_info_cb(lap, uap, info, session->remote_info_user);
+}
+
+static int session_nap_known(void *ctx, uint32_t lap, uint8_t uap)
+{
+    return bredr_registry_nap_known((bredr_registry_t *)ctx, lap, uap);
+}
+
+void session_set_bredr_remote_info_cb(session_t *session,
+                                      session_bredr_remote_info_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->remote_info_cb = cb;
+    session->remote_info_user = user;
+}
+
+void session_set_started_cb(session_t *session, session_started_fn cb,
+                            void *user)
+{
+    if (!session)
+        return;
+    session->started_cb = cb;
+    session->started_user = user;
+}
+
+void session_set_bredr_discovered_cb(session_t *session,
+                                     session_bredr_discovered_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->discovered_cb = cb;
+    session->discovered_user = user;
+}
+
+static bool session_lap_is_local(const session_t *session, uint32_t lap)
+{
+    for (size_t i = 0; i < session->local_lap_count; i++)
+        if (session->local_laps[i] == lap)
+            return true;
+    return false;
+}
+
+/* Register this machine's adapters with the registry (UAP seeding, central
+ * labels) and remember their LAPs so they are never probed. */
+static void session_register_local_adapters(session_t *session)
+{
+    hci_adapter_t ads[HCI_MAX_ADAPTERS];
+    bredr_local_adapter_t local[BREDR_REGISTRY_MAX_LOCAL];
+    int n = hci_list_adapters(ads, HCI_MAX_ADAPTERS);
+    size_t k = 0u;
+    for (int i = 0; i < n && k < BREDR_REGISTRY_MAX_LOCAL; i++)
+    {
+        const hci_bdaddr_t *a = &ads[i].bdaddr;
+        uint32_t lap = (uint32_t)a->b[0] | ((uint32_t)a->b[1] << 8) |
+                       ((uint32_t)a->b[2] << 16);
+        if (lap == 0u && a->b[3] == 0u)
+            continue; /* no address yet */
+        bredr_local_adapter_t *l = &local[k++];
+        memset(l, 0, sizeof(*l));
+        l->lap = lap;
+        l->uap = a->b[3];
+        l->nap = (uint16_t)(a->b[4] | (a->b[5] << 8));
+        l->dev_id = ads[i].dev_id;
+        if (ads[i].up)
+            hci_read_local_name(ads[i].dev_id, l->name, sizeof(l->name));
+        session->local_laps[session->local_lap_count++] = lap;
+    }
+    bredr_registry_set_local_adapters(&session->bredr_registry, local, k);
+}
+
+bool session_discover_interval_valid(unsigned int seconds)
+{
+    static const unsigned int allowed[] = SESSION_DISCOVER_INTERVALS;
+    for (size_t i = 0; i < sizeof(allowed) / sizeof(allowed[0]); i++)
+        if (allowed[i] == seconds)
+            return true;
+    return false;
+}
+
+void session_set_bredr_discover_interval(session_t *session, unsigned int seconds)
+{
+    if (session)
+        session->discover_interval_s =
+            session_discover_interval_valid(seconds) ? seconds : 0u;
+}
+
+static uint8_t session_active_discover(void *ctx, uint8_t length,
+                                       int (*preempt)(void *), void *preempt_ctx,
+                                       bredr_active_discover_result_fn on_result,
+                                       void *result_ctx, int *preempted)
+{
+    hci_backend_t *b = (hci_backend_t *)ctx;
+    const uint8_t st = hci_backend_inquiry(b, length, preempt, preempt_ctx, on_result,
+                                           result_ctx, preempted);
+    char note[320];
+    if (hci_backend_take_inquiry_note(b, note, sizeof(note)))
+        fprintf(stderr, "[active] %s\n", note);
+    return st;
+}
+
+/* An inquiry response: into the registry; queue it for the probes unless
+ * it is one of this machine's adapters. */
+static int session_discover_sink(void *ctx, const hci_inquiry_result_t *r)
+{
+    session_t *session = (session_t *)ctx;
+    bredr_discovered_t d;
+    memset(&d, 0, sizeof(d));
+    d.lap = (uint32_t)r->bdaddr.b[0] | ((uint32_t)r->bdaddr.b[1] << 8) |
+            ((uint32_t)r->bdaddr.b[2] << 16);
+    d.uap = r->bdaddr.b[3];
+    d.nap = (uint16_t)(r->bdaddr.b[4] | (r->bdaddr.b[5] << 8));
+    d.cod = r->cod;
+    d.rssi = r->rssi;
+    d.rssi_valid = r->rssi_valid;
+    d.tx_power = r->tx_power;
+    d.tx_power_valid = r->tx_power_valid;
+    if (r->name_valid)
+    {
+        /* UTF-8-safe truncation to the registry's name size. */
+        hci_remote_info_t tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        memcpy(tmp.name, r->name, sizeof(tmp.name));
+        bredr_remote_info_t ri;
+        bredr_active_info_to_remote(&tmp, 0, 0u, &ri);
+        snprintf(d.name, sizeof(d.name), "%s", ri.name);
+        d.name_complete = r->name_complete;
+    }
+    if (bredr_registry_note_discovered(&session->bredr_registry, &d) == 1 &&
+        session->discovered_cb)
+        session->discovered_cb(&d, session->discovered_user);
+    return !session_lap_is_local(session, d.lap);
+}
+
+static void session_active_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    fprintf(stderr, "[active] %s\n", line);
+}
+
+int session_enable_bredr_active_info(session_t *session, int hci_dev,
+                                     unsigned int probes, char *msg,
+                                     size_t msg_len)
+{
+    if (msg && msg_len)
+        msg[0] = '\0';
+    probes &= SESSION_PROBE_NAMES | SESSION_PROBE_EXTENDED | SESSION_PROBE_DISCOVERABLE |
+              SESSION_PROBE_DISCOVERABLE_PAGE;
+    if (!session || session->active_info ||
+        (probes & ~SESSION_PROBE_DISCOVERABLE_PAGE) == 0u)
+        return -1;
+    const uint32_t wanted = ((probes & SESSION_PROBE_NAMES) ? HCI_INFO_NAME : 0u) |
+                            ((probes & SESSION_PROBE_EXTENDED) ? HCI_INFO_PRIVILEGED_STEPS : 0u);
+    const bool discover = (probes & SESSION_PROBE_DISCOVERABLE) != 0u;
+    hci_backend_t *b = hci_backend_open(hci_dev, (probes & SESSION_PROBE_EXTENDED) != 0u,
+                                        msg, msg_len);
+    if (!b)
+        return -1;
+    const uint32_t allowed = wanted & hci_backend_allowed_steps(b);
+    if (allowed == 0u && !discover)
+    {
+        /* Extended info only, and no privileges for it. */
+        hci_backend_close(b);
+        return -1;
+    }
+    bredr_active_info_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.query = session_active_query;
+    cfg.cancel = session_active_cancel;
+    cfg.idle = session_active_idle;
+    cfg.query_ctx = b;
+    cfg.allowed_steps = allowed;
+    cfg.sink = session_active_sink;
+    cfg.sink_ctx = session;
+    cfg.nap_known = session_nap_known;
+    cfg.nap_known_ctx = &session->bredr_registry;
+    if (discover)
+    {
+        cfg.discover = session_active_discover;
+        cfg.discover_sink = session_discover_sink;
+        cfg.discover_sink_ctx = session;
+        cfg.discover_interval_ms =
+            1000.0 * (session->discover_interval_s ? session->discover_interval_s
+                                                   : SESSION_DISCOVER_INTERVAL_DEFAULT_S);
+        cfg.discover_length = HCI_INQUIRY_DEFAULT_LENGTH;
+        /* Paging found devices off: no step that pages them. */
+        if (!(probes & SESSION_PROBE_DISCOVERABLE_PAGE))
+        {
+            cfg.discovered_exclude_steps = HCI_INFO_ALL | HCI_INFO_ROLE_SWITCH;
+            session->protect_discoverable = 1;
+        }
+    }
+    if (session->config.debug)
+        cfg.log = session_active_log;
+    session->active_info = bredr_active_info_create(&cfg);
+    if (!session->active_info)
+    {
+        hci_backend_close(b);
+        if (msg && msg_len)
+            snprintf(msg, msg_len, "active info: cannot start worker thread");
+        return -1;
+    }
+    session->hci_backend = b;
+    return allowed == wanted ? 0 : 1;
 }
 
 void session_enable_bredr(session_t *session,
@@ -109,6 +356,8 @@ void session_enable_bredr(session_t *session,
     session->bredr_cb   = cb;
     session->bredr_user = user;
     session->bredr_enabled = 1;
+    session->local_lap_count = 0u;
+    session_register_local_adapters(session);
 }
 
 /* Shared layout core behind session_tune() and session_validate_layout()
@@ -196,6 +445,10 @@ static session_layout_status_t session_layout_check(
      * (HackRF stays at 20 Msps). */
     if (sample_rate_hz > session_device_max_rate_hz(device_type))
         return SESSION_LAYOUT_RATE_EXCEEDED;
+    /* Radios with a fixed rate set (BirriaSDR: 10/20/40/80 Msps) only take
+     * windows whose span is exactly one of them. */
+    if (!radio_rate_supported(device_type, sample_rate_hz))
+        return SESSION_LAYOUT_RATE_UNSUPPORTED;
     return SESSION_LAYOUT_OK;
 }
 
@@ -289,6 +542,20 @@ size_t session_supported_counts(radio_device_type_t device_type,
     return n;
 }
 
+bool session_device_owns_hci(radio_device_type_t device_type,
+                             const char *device_id, int hci_dev)
+{
+#if HAVE_BIRRIASDR && defined(__linux__)
+    if (device_type == RADIO_DEVICE_BIRRIA && device_id)
+        return birria_port_owns_hci(NULL, device_id, hci_dev);
+#else
+    (void)device_type;
+    (void)device_id;
+    (void)hci_dev;
+#endif
+    return false;
+}
+
 unsigned int session_snap_bredr_count(unsigned int count)
 {
     return channelizer_service_snap_bredr_count(count);
@@ -300,7 +567,14 @@ unsigned int session_default_bredr_count(radio_device_type_t device_type)
 
     if (max_rate_hz < 1000000u)
         return 2u;
-    return channelizer_service_snap_bredr_count(max_rate_hz / 1000000u);
+    unsigned int count = channelizer_service_snap_bredr_count(max_rate_hz / 1000000u);
+    /* Radios with a fixed rate set (BirriaSDR) need a width that lands on
+     * one of their rates: step down to the next valid one. */
+    while (count > 2u &&
+           session_validate_layout(device_type, 0, 1, SESSION_REF_BREDR,
+                                   0u, count) != SESSION_LAYOUT_OK)
+        count = channelizer_service_snap_bredr_count(count - 1u);
+    return count;
 }
 
 /* Default LE window for a device: as many 2 MHz RF channels as the radio
@@ -395,6 +669,7 @@ static int session_create_channels(session_t *session)
     svc_cfg.workers        = session->config.pfb_workers;
     svc_cfg.exhaustive     = session->config.file_exhaustive;
     svc_cfg.shutdown       = &session->shutdown_requested;
+    svc_cfg.ble_full_rate  = ble_only && (session->ble_phys & LE_PHY_MASK_2M);
 
     session->chan_svc = channelizer_service_create(session->dispatcher, &svc_cfg);
     if (!session->chan_svc)
@@ -430,6 +705,7 @@ static int session_create_channels(session_t *session)
                 sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
+            proc->rx.source = (uint32_t)session->bredr_channel_count;
             session->bredr_channel_count++;
         }
         if (session->bredr_channel_count == 0u)
@@ -463,11 +739,13 @@ static int session_create_channels(session_t *session)
                                                     &proc->rx.reader) != 0)
                 continue;
             if (ble_channel_processor_init(proc, rf, &session->ble_collector,
-                                           session->config.debug) != 0)
+                                           session->config.debug,
+                                           session->ble_phys) != 0)
             {
                 sample_reader_destroy(&proc->rx.reader);
                 continue;
             }
+            proc->rx.source = (uint32_t)session->ble_channel_count;
             session->ble_channel_count++;
         }
         if (session->ble_channel_count == 0u)
@@ -475,6 +753,17 @@ static int session_create_channels(session_t *session)
     }
 
     if (session->ble_channel_count == 0u && session->bredr_channel_count == 0u)
+        return -1;
+
+    /* Exhaustive replay must decode identically on every run, so the
+     * collectors hand events to the registries in block order rather than
+     * in whatever order the channel threads finish them (live mode keeps
+     * the unordered, lower-latency path). */
+    if (session->config.file_exhaustive &&
+        (collector_set_ordered(&session->bredr_collector,
+                               session->bredr_channel_count) != 0 ||
+         collector_set_ordered(&session->ble_collector,
+                               session->ble_channel_count) != 0))
         return -1;
     if (debug)
     {
@@ -533,8 +822,10 @@ static void *session_channel_group_worker(void *arg)
                 if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
+                p->rx.epoch = base;
                 bredr_channel_processor_process_stream(p, samples, count, base);
                 sample_reader_release_held(&p->rx.reader);
+                collector_source_done(p->rx.out, p->rx.source, base);
             }
             else
             {
@@ -542,8 +833,10 @@ static void *session_channel_group_worker(void *arg)
                 if (sample_reader_next(&p->rx.reader, shutdown,
                                        &samples, &count, &base) != 0)
                     return NULL;
+                p->rx.epoch = base;
                 ble_channel_processor_process_stream(p, samples, count, base);
                 sample_reader_release_held(&p->rx.reader);
+                collector_source_done(p->rx.out, p->rx.source, base);
             }
         }
     }
@@ -729,8 +1022,15 @@ int session_run(session_t *session)
         session_destroy(session);
         return result;
     }
+    if (session->started_cb)
+        session->started_cb(session->started_user);
 
     session_wait_for_end(session);
+    /* Only file replay finishes by itself; a live radio that does has
+     * failed (its backend recorded why: radio_last_error()). */
+    const int radio_failed = !flag_is_set(&session->shutdown_requested) &&
+                             radio_device_type_is_live(session->config.device_type) &&
+                             radio_is_finished(session->device);
 
     /* Exhaustive file replay only (never realtime/live): the radio is done
      * but blocks/events may still be in flight. Drain every stage before the
@@ -741,7 +1041,7 @@ int session_run(session_t *session)
         radio_is_finished(session->device))
         session_drain_exhaustive(session);
     session_destroy(session);
-    return 0;
+    return radio_failed ? RADIO_ERROR : 0;
 }
 
 void session_request_stop(session_t *session)
@@ -792,6 +1092,14 @@ static void service_accumulate_breakdown(const channelizer_service_t *svc,
                           &out->out_consumer_full);
 }
 
+void session_set_teardown_cb(session_t *session, session_teardown_fn cb, void *user)
+{
+    if (!session)
+        return;
+    session->teardown_cb = cb;
+    session->teardown_user = user;
+}
+
 int session_destroy(session_t *session)
 {
     if (!session) return -1;
@@ -838,6 +1146,8 @@ int session_destroy(session_t *session)
     if (session->device)
     {
         radio_stop_rx(session->device);
+        session->dropped_breakdown.radio_gaps =
+            (unsigned long)radio_get_gap_count(session->device);
         radio_close(session->device);
         session->device = NULL;
     }
@@ -869,8 +1179,21 @@ int session_destroy(session_t *session)
     session->chan_svc_running = 0;
     atomic_store_explicit(&session->shutdown_requested, 0u, memory_order_release);
 
+    /* The active-info worker writes into the registry: stop it first. */
+    bredr_active_info_free(session->active_info);
+    session->active_info = NULL;
+    session->protect_discoverable = 0;
+    hci_backend_close(session->hci_backend);
+    session->hci_backend = NULL;
+
+    /* Capture and probes are done: the registries are final. */
+    if (session->teardown_cb)
+        session->teardown_cb(session, session->teardown_user);
+
     bredr_registry_hop_stats(&session->bredr_registry, &session->bredr_hop_jobs,
                              &session->bredr_hop_ms);
+    ble_registry_get_stats(&session->ble_registry,
+                           &session->ble_discovery_stats);
     ble_registry_free(&session->ble_registry);
     bredr_registry_free(&session->bredr_registry);
     session->ble_collector_dropped =
@@ -889,6 +1212,16 @@ int session_destroy(session_t *session)
 
 /* --- BLE device/connection correlation: owned by the BLE registry --- */
 
+/* SUPERTOOTH_LE_FEATURES=1: log every LE frame's signal-quality features
+ * to stderr (junk-gate tuning). */
+static int le_features_debug(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = getenv("SUPERTOOTH_LE_FEATURES") != NULL;
+    return on;
+}
+
 static void session_process_ble_event(session_t *session, ble_event_t *event)
 {
     if (!session || !event) return;
@@ -899,9 +1232,23 @@ static void session_process_ble_event(session_t *session, ble_event_t *event)
      * is surfaced to presentation layers (advertising, or a CRC-valid data
      * frame); pure correlation frames are consumed silently. */
     session->ble_frames_emitted++;
+    const uint32_t rx_aa = event->frame.access_address;
     int surface = ble_registry_submit(&session->ble_registry, event, NULL);
     if (surface)
         session->ble_frames_confirmed++;
+    if (le_features_debug())
+    {
+        /* One line per frame for gate tuning: kind, AA as received, channel,
+         * PHY, PDU+CRC bytes, preamble+AA quality (valid, dev, dev_cv),
+         * and whether the registry accepted it (CRC-valid). */
+        const ble_frame_t *f = &event->frame;
+        fprintf(stderr,
+                "LEQ %c %08X %2u %d %3u %d %.3f %.3f %d\n",
+                f->kind == BLE_FRAME_DATA ? 'D' : 'A', (unsigned)rx_aa,
+                (unsigned)event->meta.channel_index, (int)f->phy,
+                (unsigned)f->raw_pdu_bytes, (int)f->quality_valid,
+                (double)f->dev, (double)f->dev_cv, surface);
+    }
     if (surface && session->ble_cb)
         session->ble_cb(event, session->ble_user);
 }
@@ -930,6 +1277,19 @@ static void session_process_bredr_event(session_t *session, const bredr_event_t 
             snapshot.clk27_valid = 0;
         }
         snapshot_ptr = &snapshot;
+        if (session->active_info && !session_lap_is_local(session, snapshot.lap))
+        {
+            /* A found device's UAP is seeded from its address, so any packet
+             * on its LAP makes it "valid", even a page train (someone, maybe
+             * a phone, paging it) with no piconet. With paging them off, it
+             * becomes a probe target only once its piconet is clock-tracked. */
+            int heard = snapshot.uap_valid;
+            if (heard && snapshot.discovered && session->protect_discoverable &&
+                !(snapshot.clk_known && snapshot.tracking_state > 0))
+                heard = 0;
+            bredr_active_info_observe(session->active_info, snapshot.lap,
+                                      snapshot.uap, heard);
+        }
     }
 
     if (session->bredr_cb)
@@ -941,6 +1301,13 @@ size_t session_get_bredr_devices(const session_t *session,
 {
     if (!session) return 0u;
     return bredr_registry_get_devices(&session->bredr_registry, out, max);
+}
+
+size_t session_get_bredr_discovered(const session_t *session,
+                                    bredr_discovered_snapshot_t *out, size_t max)
+{
+    if (!session) return 0u;
+    return bredr_registry_get_discovered(&session->bredr_registry, out, max);
 }
 
 size_t session_get_bredr_connections(const session_t *session,
@@ -996,6 +1363,35 @@ void session_ble_frame_counts(const session_t *session,
 {
     if (emitted) *emitted = session ? session->ble_frames_emitted : 0ul;
     if (confirmed) *confirmed = session ? session->ble_frames_confirmed : 0ul;
+}
+
+unsigned int session_ble_phys(const session_t *session)
+{
+    if (!session || !session->ble_enabled)
+        return 0u;
+    unsigned int phys = session->ble_phys;
+    if (session->ble_channel_count > 0u && session->ble_channels &&
+        !session->ble_channels[0].lane_2m.enabled)
+        phys &= ~LE_PHY_MASK_2M;
+    return phys;
+}
+
+void session_ble_discovery_stats(const session_t *session,
+                                 ble_registry_stats_t *out)
+{
+    if (!out)
+        return;
+    if (!session)
+    {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
+    if (session->torn_down)
+    {
+        *out = session->ble_discovery_stats;
+        return;
+    }
+    ble_registry_get_stats(&session->ble_registry, out);
 }
 
 unsigned long session_bredr_frame_count(const session_t *session)

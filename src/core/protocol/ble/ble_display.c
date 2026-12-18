@@ -34,9 +34,34 @@ const char *ble_pdu_type_desc(uint8_t pdu_type)
         return "Connect Request";
     case BLE_PDU_ADV_SCAN_IND:
         return "Scannable Undirected Advertising";
+    case BLE_PDU_ADV_EXT_IND:
+        return "Extended Advertising";
+    case BLE_PDU_AUX_CONNECT_RSP:
+        return "Aux Connect Response";
     default:
         return "Reserved/Unknown";
     }
+}
+
+void ble_format_phy_mix(const unsigned long phy_packets[4], char *out,
+                        size_t cap)
+{
+    if (!out || cap == 0u)
+        return;
+    static const char *const names[4] = {"1M", "2M", "Coded S=8", "Coded S=2"};
+    size_t len = 0u;
+    out[0] = '\0';
+    for (unsigned int i = 0u; phy_packets && i < 4u; i++)
+    {
+        if (!phy_packets[i] || len >= cap)
+            continue;
+        int w = snprintf(out + len, cap - len, "%s%s %lu", len ? ", " : "",
+                         names[i], phy_packets[i]);
+        if (w > 0)
+            len += (size_t)w;
+    }
+    if (!len)
+        snprintf(out, cap, "--");
 }
 
 const char *ble_llid_name(uint8_t llid)
@@ -191,6 +216,10 @@ const char *ble_pdu_type_name(uint8_t pdu_type)
         return "CONNECT_IND";
     case BLE_PDU_ADV_SCAN_IND:
         return "ADV_SCAN_IND";
+    case BLE_PDU_ADV_EXT_IND:
+        return "ADV_EXT_IND";
+    case BLE_PDU_AUX_CONNECT_RSP:
+        return "AUX_CONNECT_RSP";
     default:
         return "RESERVED";
     }
@@ -262,6 +291,39 @@ static void ble_print_adv_pdu(const ble_packet_t *pkt)
         print_adv_data(adv->payload.adv_scan_ind.adv_data,
                        adv->payload.adv_scan_ind.adv_data_len);
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+    {
+        const ble_adv_ext_t *e = &adv->payload.ext;
+        static const char *modes[] = {"non-connectable", "connectable",
+                                      "scannable", "reserved"};
+        printf("AdvMode  : %s\n", modes[e->adv_mode & 3u]);
+        if (e->flags & BLE_EXT_HDR_ADVA)
+        {
+            printf("AdvA     : ");
+            print_ble_addr(&e->adv_addr);
+            printf("\n");
+        }
+        if (e->flags & BLE_EXT_HDR_TARGETA)
+        {
+            printf("TargetA  : ");
+            print_ble_addr(&e->target_addr);
+            printf("\n");
+        }
+        if (e->flags & BLE_EXT_HDR_ADI)
+            printf("ADI      : SID %u, DID 0x%03X\n", e->adi_sid, e->adi_did);
+        if (e->flags & BLE_EXT_HDR_AUXPTR)
+        {
+            static const char *phys[] = {"1M", "2M", "Coded", "reserved"};
+            printf("AuxPtr   : channel %u, LE %s, +%u us\n", e->aux_channel,
+                   e->aux_phy < 3u ? phys[e->aux_phy] : phys[3], e->aux_offset_us);
+        }
+        if (e->flags & BLE_EXT_HDR_TXPOWER)
+            printf("TxPower  : %d dBm\n", e->tx_power);
+        if (e->adv_data_len)
+            print_adv_data(e->adv_data, e->adv_data_len);
+        break;
+    }
     default:
         printf("Payload  :");
         print_hex(adv->payload.unknown.payload, adv->payload.unknown.payload_len);

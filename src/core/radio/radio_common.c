@@ -4,6 +4,8 @@
 #include "radio_backend.h"
 #include "flag_util.h"
 
+#include <pthread.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,6 +21,9 @@ static const radio_backend_ops_t *const radio_backends[RADIO_DEVICE_TYPE_COUNT] 
     [RADIO_DEVICE_FILE] = &file_backend_ops,
 #if HAVE_BLADERF
     [RADIO_DEVICE_BLADERF] = &bladerf_backend_ops,
+#endif
+#if HAVE_BIRRIASDR
+    [RADIO_DEVICE_BIRRIA] = &birriasdr_backend_ops,
 #endif
 };
 
@@ -61,6 +66,9 @@ void radio_gain_default(radio_gain_spec_t *out)
         .hackrf_vga = RADIO_HACKRF_VGA_DEFAULT,
         .hackrf_amp = 0,
         .bladerf_gain_db = RADIO_BLADERF_GAIN_DEFAULT,
+        .birria_lna = RADIO_BIRRIA_LNA_DEFAULT,
+        .birria_lpf = RADIO_BIRRIA_LPF_DEFAULT,
+        .birria_dig = RADIO_BIRRIA_DIG_DEFAULT,
     };
 }
 
@@ -163,6 +171,44 @@ int radio_parse_gain_spec(radio_device_type_t type, const char *str,
         *out = tmp;
         return 0;
     }
+    case RADIO_DEVICE_BIRRIA:
+    {
+        /* "LNA,LPF,DIG": exactly three strict integers. */
+        long v[3] = {0, 0, 0};
+        const char *p = str;
+        static const char *const names[3] = {"LNA", "LPF", "DIG"};
+        static const long lo[3] = {RADIO_BIRRIA_LNA_MIN, RADIO_BIRRIA_LPF_MIN,
+                                   RADIO_BIRRIA_DIG_MIN};
+        static const long hi[3] = {RADIO_BIRRIA_LNA_MAX, RADIO_BIRRIA_LPF_MAX,
+                                   RADIO_BIRRIA_DIG_MAX};
+
+        for (int i = 0; i < 3; i++)
+        {
+            const char *comma = strchr(p, ',');
+            char part[32];
+            size_t len = comma ? (size_t)(comma - p) : strlen(p);
+
+            if ((i < 2 && !comma) || (i == 2 && comma))
+                GAIN_FAIL("expected LNA,LPF,DIG (e.g. %d,%d,%d)",
+                          RADIO_BIRRIA_LNA_DEFAULT, RADIO_BIRRIA_LPF_DEFAULT,
+                          RADIO_BIRRIA_DIG_DEFAULT);
+            if (len == 0u || len >= sizeof(part))
+                GAIN_FAIL("bad %s value", names[i]);
+            memcpy(part, p, len);
+            part[len] = '\0';
+            if (parse_int_strict(part, &v[i]) != 0)
+                GAIN_FAIL("bad %s value '%s'", names[i], part);
+            if (v[i] < lo[i] || v[i] > hi[i])
+                GAIN_FAIL("%s %ld out of range (%ld-%ld)", names[i], v[i], lo[i], hi[i]);
+            p = comma ? comma + 1 : p + len;
+        }
+        tmp.present = 1;
+        tmp.birria_lna = (int)v[0];
+        tmp.birria_lpf = (int)v[1];
+        tmp.birria_dig = (int)v[2];
+        *out = tmp;
+        return 0;
+    }
     case RADIO_DEVICE_FILE:
         /* Gains are meaningless for replay; accept anything, ignore it. */
         tmp.present = 1;
@@ -176,7 +222,7 @@ int radio_parse_gain_spec(radio_device_type_t type, const char *str,
 
 void radio_print_gain_usage(void)
 {
-    fprintf(stderr, "  %-30s RX gain: hackrf LNA,VGA[,AMP] | bladerf GAIN_DB (default: unset = device default)\n",
+    fprintf(stderr, "  %-30s RX gain: hackrf LNA,VGA[,AMP] | bladerf GAIN_DB | birria LNA,LPF,DIG (default: unset = device default)\n",
             "-g, --gain SPEC");
 }
 
@@ -202,6 +248,18 @@ void radio_print_gain_help(radio_device_type_t type)
                 RADIO_BLADERF_GAIN_MIN, RADIO_BLADERF_GAIN_MAX,
                 RADIO_BLADERF_GAIN_DEFAULT);
         break;
+    case RADIO_DEVICE_BIRRIA:
+        fprintf(stderr,
+                "BirriaSDR gain (-g LNA,LPF,DIG), raw codes, not dB:\n"
+                "  LNA  %d-%d (default %d)\n"
+                "  LPF  %d-%d filter-stage gain (default %d)\n"
+                "  DIG  %d-%d digital gain (default %d)\n"
+                "  Example: -g %d,%d,%d\n",
+                RADIO_BIRRIA_LNA_MIN, RADIO_BIRRIA_LNA_MAX, RADIO_BIRRIA_LNA_DEFAULT,
+                RADIO_BIRRIA_LPF_MIN, RADIO_BIRRIA_LPF_MAX, RADIO_BIRRIA_LPF_DEFAULT,
+                RADIO_BIRRIA_DIG_MIN, RADIO_BIRRIA_DIG_MAX, RADIO_BIRRIA_DIG_DEFAULT,
+                RADIO_BIRRIA_LNA_DEFAULT, RADIO_BIRRIA_LPF_DEFAULT, RADIO_BIRRIA_DIG_DEFAULT);
+        break;
     case RADIO_DEVICE_FILE:
         fprintf(stderr,
                 "File replay ignores -g (gains are meaningless for a capture).\n");
@@ -210,6 +268,32 @@ void radio_print_gain_help(radio_device_type_t type)
         fprintf(stderr, "Unknown device type for -g.\n");
         break;
     }
+}
+
+static pthread_mutex_t g_last_error_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_last_error[256];
+
+void radio_set_last_error(const char *fmt, ...)
+{
+    char msg[sizeof(g_last_error)];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "%s\n", msg);
+    pthread_mutex_lock(&g_last_error_lock);
+    memcpy(g_last_error, msg, sizeof(g_last_error));
+    pthread_mutex_unlock(&g_last_error_lock);
+}
+
+const char *radio_last_error(char *buf, size_t len)
+{
+    if (!buf || len == 0u)
+        return "";
+    pthread_mutex_lock(&g_last_error_lock);
+    snprintf(buf, len, "%s", g_last_error);
+    pthread_mutex_unlock(&g_last_error_lock);
+    return buf;
 }
 
 int radio_open(radio_device_t **out_device,
@@ -223,6 +307,9 @@ int radio_open(radio_device_t **out_device,
     if (!out_device || !dispatcher || !ops)
         return RADIO_ERROR;
     *out_device = NULL;
+    pthread_mutex_lock(&g_last_error_lock);
+    g_last_error[0] = '\0';
+    pthread_mutex_unlock(&g_last_error_lock);
 
     radio_device_t *device = (radio_device_t *)calloc(1, sizeof(*device));
     if (!device)
@@ -291,6 +378,25 @@ int radio_get_max_sample_rate_for_type(radio_device_type_t type,
         return RADIO_ERROR;
     *out_rate_hz = ops->max_rate_hz;
     return RADIO_SUCCESS;
+}
+
+bool radio_rate_supported(radio_device_type_t type, uint32_t rate_hz)
+{
+    const radio_backend_ops_t *ops = radio_backend(type);
+    if (rate_hz == 0u)
+        return false;
+    if (!ops)
+        return rate_hz <= RADIO_MAX_SAMPLE_RATE_HZ;
+    if (rate_hz > ops->max_rate_hz)
+        return false;
+    return ops->rate_supported ? ops->rate_supported(rate_hz) : true;
+}
+
+uint64_t radio_get_gap_count(radio_device_t *device)
+{
+    if (!device || !device->ops->gap_count)
+        return 0u;
+    return device->ops->gap_count(device->impl);
 }
 
 int radio_list_devices(radio_device_type_t device_type,
@@ -397,6 +503,12 @@ static int device_entry_cmp(const void *a, const void *b)
 {
     const radio_device_entry_t *ea = (const radio_device_entry_t *)a;
     const radio_device_entry_t *eb = (const radio_device_entry_t *)b;
+    /* A BirriaSDR dongle is the host's Wi-Fi/Bluetooth card until a session
+     * takes it over: list it last so it is never picked by default while a
+     * dedicated SDR is attached. */
+    int ra = ea->type == RADIO_DEVICE_BIRRIA, rb = eb->type == RADIO_DEVICE_BIRRIA;
+    if (ra != rb)
+        return ra - rb;
     const char *na = radio_device_type_name(ea->type);
     const char *nb = radio_device_type_name(eb->type);
     int name_cmp = strcmp(na ? na : "", nb ? nb : "");

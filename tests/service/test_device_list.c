@@ -30,10 +30,25 @@ static void test_type_labels(void)
     device_list_node_t mem = node(ENTITY_BREDR_DEVICE, 5, 1, 1);
     device_list_node_t adv = node(ENTITY_BLE_DEVICE, 7, 0, DEVICE_LIST_LT_NONE);
     device_list_node_t lec = node(ENTITY_BLE_CONNECTION, 8, 0, DEVICE_LIST_LT_NONE);
+    device_list_node_t disc = node(ENTITY_BREDR_DISCOVERED, 9, 0, DEVICE_LIST_LT_NONE);
+
+    check_label("discoverable", device_list_type_label(&disc, NULL), "DISCOVERABLE");
+    CHECK_TRUE("discoverable not in a piconet", !device_list_is_piconet_member(&disc) &&
+                                                    !device_list_is_piconet_connection(&disc));
+    char buf[64];
+    device_list_identifier(&disc, "AA:BB:CC:DD:EE:FF", "Discoverable", "Speaker", buf,
+                           sizeof(buf));
+    check_label("discoverable by name", buf, "Speaker");
+    device_list_identifier(&disc, "AA:BB:CC:DD:EE:FF", "Discoverable", "", buf, sizeof(buf));
+    check_label("discoverable by address", buf, "AA:BB:CC:DD:EE:FF");
 
     check_label("bredr conn", device_list_type_label(&conn, NULL), "CONN");
     check_label("inquiry", device_list_type_label(&inq, NULL), "INQUIRY");
     check_label("member", device_list_type_label(&mem, NULL), "LT_ADDR");
+    device_list_node_t esco = mem;
+    esco.esco = true;
+    check_label("esco member", device_list_type_label(&esco, NULL), "eSCO");
+    CHECK_TRUE("esco is a member", device_list_is_piconet_member(&esco));
     check_label("le adv subtype", device_list_type_label(&adv, "PUBLIC"), "PUBLIC");
     check_label("le adv unknown", device_list_type_label(&adv, ""), "ADV_ADDR");
     check_label("le conn", device_list_type_label(&lec, "PUBLIC"), "CONN");
@@ -75,6 +90,9 @@ static void test_tree(void)
     check_label("conn identifier", buf, "0x151FC475");
     device_list_identifier(&rows[1], "0x151FC475", "Central", NULL, buf, sizeof(buf));
     check_label("central identifier", buf, "├─ Central");
+    device_list_identifier(&rows[1], "0x151FC475", "Central", "Dalton's iPhone", buf,
+                           sizeof(buf));
+    check_label("named central identifier", buf, "├─ Dalton's iPhone");
     device_list_identifier(&rows[2], "0x151FC475", "LT_ADDR 1", NULL, buf, sizeof(buf));
     check_label("last member identifier", buf, "└─ LT_ADDR 1");
     device_list_identifier(&rows[4], "AA:BB:CC:DD:EE:FF", "Advertiser", "Watch", buf, sizeof(buf));

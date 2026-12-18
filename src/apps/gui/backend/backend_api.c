@@ -5,6 +5,7 @@
  */
 #include "backend_api.h"
 
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -20,11 +21,22 @@
 #include "bredr_bitstream_decoder.h"
 #include "bredr_codec.h"
 #include "bredr_display.h"
+#include "bredr_fhs.h"
 #include "bt_assigned_numbers.h"
 #include "bt_bits.h"
+#include "bt_lmp.h"
+#include "bt_oui.h"
+#include "hci_raw.h"
+#include "device_export.h"
 #include "device_list.h"
+#include "device_records.h"
 #include "radio_common.h"
 #include "version.h"
+
+_Static_assert(BACKEND_KIND_BREDR_DEVICE == (int)ENTITY_BREDR_DEVICE &&
+               BACKEND_KIND_BREDR_DISCOVERED == (int)ENTITY_BREDR_DISCOVERED &&
+               BACKEND_LT_SLOT_CENTRAL == (int)BREDR_DEVICE_LT_CENTRAL,
+               "backend kind constants must match the core");
 
 struct backend_session
 {
@@ -35,6 +47,24 @@ struct backend_session
     int                 enforce_crc;   /* drop BLE frames whose CRC fails */
     uint8_t             max_ac_errors; /* BR/EDR access-code bit errors accepted */
     int                 full_clock_solving; /* hop-sequence CLK27 / AFH map */
+    unsigned int        le_phys;       /* LE_PHY_MASK_*, 0 = all */
+    unsigned int        probes;             /* SESSION_PROBE_* */
+    unsigned int        discover_interval_s;
+    int                 hci_dev;
+    char                hci_addr[18];  /* preferred: follows index changes */
+    backend_status_fn   status_cb;
+    void               *status_user;
+    backend_started_fn  started_cb;
+    void               *started_user;
+
+    /* Device list: read live while the session runs (live = 1), else the
+     * copy taken at teardown, just before the registries are freed
+     * (session_run() frees them before it returns). The lock keeps a live
+     * read from overlapping that teardown. */
+    pthread_mutex_t     records_lock;
+    int                 live;
+    device_record_t    *final_recs;
+    size_t              final_count;
 };
 
 /* GUI-wide backend debug flag; set via backend_set_debug() (driven by the
@@ -52,6 +82,10 @@ static radio_device_type_t backend_device_for_input(int input_type)
     if (input_type == BACKEND_INPUT_BLADERF)
         return RADIO_DEVICE_BLADERF;
 #endif
+#if HAVE_BIRRIASDR
+    if (input_type == BACKEND_INPUT_BIRRIA)
+        return RADIO_DEVICE_BIRRIA;
+#endif
 #if HAVE_HACKRF
     if (input_type == BACKEND_INPUT_HACKRF)
         return RADIO_DEVICE_HACKRF;
@@ -59,6 +93,8 @@ static radio_device_type_t backend_device_for_input(int input_type)
     return RADIO_DEVICE_HACKRF;
 #elif HAVE_BLADERF
     return RADIO_DEVICE_BLADERF;
+#elif HAVE_BIRRIASDR
+    return RADIO_DEVICE_BIRRIA;
 #else
     return RADIO_DEVICE_FILE;
 #endif
@@ -76,6 +112,11 @@ void backend_set_debug(int on)
  * snapped down to an 8 dB step in 0..40, VGA is snapped down to an even
  * value in 0..62, AMP is normalized to 0/1, bladeRF gain is clamped to
  * 0..60 dB. Only the fields for the selected input type are read. */
+static int clamp_int(int v, int lo, int hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
 static void backend_resolve_gain(int input_type, const backend_gain_t *gui,
                                  radio_gain_spec_t *out)
 {
@@ -111,6 +152,38 @@ static void backend_resolve_gain(int input_type, const backend_gain_t *gui,
             g = RADIO_BLADERF_GAIN_MAX;
         out->bladerf_gain_db = g;
     }
+    else if (dev == RADIO_DEVICE_BIRRIA)
+    {
+        out->birria_lna = clamp_int(gui->birria_lna, RADIO_BIRRIA_LNA_MIN,
+                                    RADIO_BIRRIA_LNA_MAX);
+        out->birria_lpf = clamp_int(gui->birria_lpf, RADIO_BIRRIA_LPF_MIN,
+                                    RADIO_BIRRIA_LPF_MAX);
+        out->birria_dig = clamp_int(gui->birria_dig, RADIO_BIRRIA_DIG_MIN,
+                                    RADIO_BIRRIA_DIG_MAX);
+    }
+}
+
+void backend_birria_default_gain(int *lna, int *lpf, int *dig)
+{
+    if (lna)
+        *lna = RADIO_BIRRIA_LNA_DEFAULT;
+    if (lpf)
+        *lpf = RADIO_BIRRIA_LPF_DEFAULT;
+    if (dig)
+        *dig = RADIO_BIRRIA_DIG_DEFAULT;
+}
+
+int backend_input_owns_hci(int input_type, const char *device_id, int hci_dev)
+{
+    if (input_type == BACKEND_INPUT_FILE)
+        return 0;
+    return session_device_owns_hci(backend_device_for_input(input_type),
+                                   device_id, hci_dev) ? 1 : 0;
+}
+
+void backend_last_radio_error(char *out, size_t out_len)
+{
+    radio_last_error(out, out_len);
 }
 
 /* Inverse of backend_device_for_input(): BACKEND_INPUT_* for a live radio
@@ -126,6 +199,10 @@ static int backend_input_for_device(radio_device_type_t type)
 #if HAVE_BLADERF
     case RADIO_DEVICE_BLADERF:
         return BACKEND_INPUT_BLADERF;
+#endif
+#if HAVE_BIRRIASDR
+    case RADIO_DEVICE_BIRRIA:
+        return BACKEND_INPUT_BIRRIA;
 #endif
     default:
         return -1;
@@ -164,6 +241,9 @@ int backend_input_type_label(int input_type, char *out, size_t out_len)
         break;
     case BACKEND_INPUT_BLADERF:
         label = "bladeRF";
+        break;
+    case BACKEND_INPUT_BIRRIA:
+        label = "BirriaSDR";
         break;
     case BACKEND_INPUT_FILE:
         label = "File";
@@ -304,6 +384,15 @@ static void set_src_dst(backend_row_t *row, const ble_adv_pdu_t *adv)
         src = &adv->payload.connect_ind.init_addr;
         dst = &adv->payload.connect_ind.adv_addr;
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+        if (adv->payload.ext.flags & BLE_EXT_HDR_ADVA)
+            src = &adv->payload.ext.adv_addr;
+        if (adv->payload.ext.flags & BLE_EXT_HDR_TARGETA)
+            dst = &adv->payload.ext.target_addr;
+        else if (adv->pdu_type == BLE_PDU_ADV_EXT_IND)
+            dst_text = "Broadcast";
+        break;
     default:
         break;
     }
@@ -321,10 +410,11 @@ static void set_src_dst(backend_row_t *row, const ble_adv_pdu_t *adv)
 
 static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...)
 {
-    if (row->detail_count >= BACKEND_DETAIL_MAX)
+    if (row->detail_count + row->detail_reserve >= BACKEND_DETAIL_MAX)
         return;
     unsigned int i = row->detail_count++;
     snprintf(row->detail_keys[i], BACKEND_DETAIL_KEY_LEN, "%s", key);
+    snprintf(row->detail_sects[i], BACKEND_DETAIL_SECT_LEN, "%s", row->detail_cur_sect);
 
     va_list ap;
     va_start(ap, fmt);
@@ -332,14 +422,58 @@ static void add_detail(backend_row_t *row, const char *key, const char *fmt, ...
     va_end(ap);
 }
 
-/* Detail rows for one AD structure: the raw TLV, then decoded fields. */
-static void add_ad_details(backend_row_t *row, const ble_ad_struct_t *ad)
+/* Start a Frame Info section: following add_detail() rows belong to it.
+ * Every frame uses the same order: Capture, Access Code, Header,
+ * Addresses, Payload, AD #n, FHS, Integrity, Piconet State. */
+static void detail_section(backend_row_t *row, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(row->detail_cur_sect, sizeof(row->detail_cur_sect), fmt, ap);
+    va_end(ap);
+}
+
+/* Capture section, identical for every frame (row->no/time already set).
+ * LE channel_index is the LE channel number; BR/EDR's is the RF channel. */
+static void add_capture_details(backend_row_t *row, const rx_metadata_t *m,
+                                receiver_phy_t phy, bool is_le)
+{
+    detail_section(row, "Capture");
+    add_detail(row, "Frame", "%lu", row->no);
+    add_detail(row, "Time", "%s", row->time);
+    add_detail(row, "Channel", "%u", m->channel_index);
+    unsigned int mhz = 0u;
+    if (is_le)
+    {
+        unsigned int rf = ble_rf_for_channel_number(m->channel_index);
+        if (rf < BLE_RF_CHANNEL_COUNT)
+            mhz = ble_rf_channel_freq_hz(rf) / 1000000u;
+    }
+    else if (m->channel_index < 79u)
+    {
+        mhz = 2402u + m->channel_index;
+    }
+    if (mhz)
+        add_detail(row, "Frequency", "%u MHz", mhz);
+    else
+        add_detail(row, "Frequency", "--");
+    add_detail(row, "PHY", "%s", receiver_phy_name(phy));
+    add_detail(row, "RSSI", "%.1f dBr", m->rssi_dbr);
+}
+
+static const char *ble_addr_kind_text(ble_addr_kind_t k)
+{
+    return k == BLE_ADDR_RANDOM ? "random" : "public";
+}
+
+/* One "AD #n · <type>" section: the raw TLV, then decoded fields. */
+static void add_ad_details(backend_row_t *row, unsigned int n, const ble_ad_struct_t *ad)
 {
     const uint8_t *d = ad->data;
     char hex[BACKEND_DETAIL_VAL_LEN];
     fmt_hex(hex, sizeof(hex), d, ad->len);
-    add_detail(row, "AD Structure", "type=0x%02X (%s) len=%u data=%s",
-               ad->type, bt_assigned_ad_type_name(ad->type), ad->len + 1u, hex);
+    detail_section(row, "AD #%u · %s", n, bt_assigned_ad_type_name(ad->type));
+    add_detail(row, "Raw", "type=0x%02X len=%u data=%s", ad->type, ad->len + 1u, hex);
 
     /* Service UUID lists: resolve each UUID to its assigned name. */
     unsigned int width = ble_ad_uuid_list_width(ad->type);
@@ -439,78 +573,128 @@ static void build_detail(backend_row_t *row, const ble_packet_t *pkt,
     const uint8_t t = (uint8_t)(adv->pdu_type & BLE_ADV_HDR_TYPE_MASK);
     char buf[64];
 
+    add_capture_details(row, meta, frame->phy, true);
+
+    detail_section(row, "Access Code");
+    add_detail(row, "Access Address", "0x%08" PRIX32 " (advertising)",
+               frame->access_address);
+
+    detail_section(row, "Header");
     add_detail(row, "PDU Type", "%s (%s)",
                ble_pdu_type_name(adv->pdu_type), ble_pdu_type_desc(adv->pdu_type));
-    snprintf(buf, sizeof(buf), "%u", meta->channel_index);
-    add_detail(row, "Channel", "%s", buf);
-    snprintf(buf, sizeof(buf), "0x%08" PRIX32, frame->access_address);
-    add_detail(row, "Access Address", "%s", buf);
+    add_detail(row, "TxAdd", "%u (%s)", (unsigned int)adv->tx_addr_kind,
+               ble_addr_kind_text(adv->tx_addr_kind));
+    add_detail(row, "RxAdd", "%u (%s)", (unsigned int)adv->rx_addr_kind,
+               ble_addr_kind_text(adv->rx_addr_kind));
+    add_detail(row, "Length", "%u", (unsigned int)adv->payload_len);
 
-    /* Addresses by PDU type. */
+    /* Addresses by PDU type; only the ones that PDU carries. */
+    detail_section(row, "Addresses");
+    const char *len_key = "AdvData Length";
+    int data_len = -1;
     switch (t)
     {
     case BLE_PDU_ADV_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_ind.adv_data_len);
+        data_len = adv->payload.adv_ind.adv_data_len;
         break;
     case BLE_PDU_ADV_DIRECT_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_direct_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_direct_ind.target_addr);
         add_detail(row, "TargetA", "%s", buf);
-        add_detail(row, "AdvData Length", "0");
+        data_len = 0;
         break;
     case BLE_PDU_ADV_NONCONN_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_nonconn_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_nonconn_ind.adv_data_len);
+        data_len = adv->payload.adv_nonconn_ind.adv_data_len;
         break;
     case BLE_PDU_SCAN_REQ:
-        fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.scanner_addr);
-        add_detail(row, "ScanA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "AdvData Length", "0");
+        fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_req.scanner_addr);
+        add_detail(row, "ScanA", "%s", buf);
+        data_len = 0;
         break;
     case BLE_PDU_SCAN_RSP:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.scan_rsp.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "ScanA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.scan_rsp.adv_data_len);
+        data_len = adv->payload.scan_rsp.adv_data_len;
         break;
     case BLE_PDU_CONNECT_IND:
-        fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.init_addr);
-        add_detail(row, "InitA", "%s", buf);
         fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "LLData Length", "%u", adv->payload.connect_ind.ll_data_len);
+        fmt_addr_field(buf, sizeof(buf), &adv->payload.connect_ind.init_addr);
+        add_detail(row, "InitA", "%s", buf);
+        len_key = "LLData Length";
+        data_len = adv->payload.connect_ind.ll_data_len;
         break;
     case BLE_PDU_ADV_SCAN_IND:
         fmt_addr_field(buf, sizeof(buf), &adv->payload.adv_scan_ind.adv_addr);
         add_detail(row, "AdvA", "%s", buf);
-        add_detail(row, "TargetA", "--");
-        add_detail(row, "AdvData Length", "%u", adv->payload.adv_scan_ind.adv_data_len);
+        data_len = adv->payload.adv_scan_ind.adv_data_len;
         break;
+    case BLE_PDU_ADV_EXT_IND:
+    case BLE_PDU_AUX_CONNECT_RSP:
+    {
+        const ble_adv_ext_t *e = &adv->payload.ext;
+        static const char *modes[] = {"Non-connectable", "Connectable",
+                                      "Scannable", "Reserved"};
+        static const char *phys[] = {"LE 1M", "LE 2M", "LE Coded", "Reserved"};
+        if (e->flags & BLE_EXT_HDR_ADVA)
+        {
+            fmt_addr_field(buf, sizeof(buf), &e->adv_addr);
+            add_detail(row, "AdvA", "%s", buf);
+        }
+        else
+            add_detail(row, "AdvA", "(in aux packet)");
+        if (e->flags & BLE_EXT_HDR_TARGETA)
+        {
+            fmt_addr_field(buf, sizeof(buf), &e->target_addr);
+            add_detail(row, "TargetA", "%s", buf);
+        }
+        detail_section(row, "Extended Header");
+        add_detail(row, "AdvMode", "%s", modes[e->adv_mode & 3u]);
+        if (e->flags & BLE_EXT_HDR_ADI)
+            add_detail(row, "ADI", "SID %u, DID 0x%03X", e->adi_sid, e->adi_did);
+        if (e->flags & BLE_EXT_HDR_AUXPTR)
+            add_detail(row, "AuxPtr", "ch %u, %s, +%u us", e->aux_channel,
+                       e->aux_phy < 3u ? phys[e->aux_phy] : phys[3],
+                       e->aux_offset_us);
+        if (e->flags & BLE_EXT_HDR_TXPOWER)
+            add_detail(row, "TxPower", "%d dBm", e->tx_power);
+        data_len = e->adv_data_len;
+        break;
+    }
     default:
-        add_detail(row, "Payload", "(reserved/unknown)");
+        add_detail(row, "AdvA", "--");
         break;
     }
 
-    add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
-               ble_verify_crc(pkt) ? "PASS" : "FAIL");
-    add_detail(row, "RSSI", "%.1f dBr", meta->rssi_dbr);
+    detail_section(row, "Payload");
+    if (data_len >= 0)
+        add_detail(row, len_key, "%d", data_len);
+    else
+        add_detail(row, "Payload", "(reserved/unknown PDU type)");
 
-    /* AdvData TLV breakdown. */
+    /* AdvData TLV breakdown, one section per AD structure; one slot is
+     * held back so the Integrity section always fits. */
     unsigned int ad_len = 0u;
     const uint8_t *ad_data = ble_adv_data_bytes(adv, &ad_len);
     unsigned int pos = 0u;
+    unsigned int n = 0u;
     ble_ad_struct_t ad;
-    while (row->detail_count < BACKEND_DETAIL_MAX &&
+    row->detail_reserve = 1u;
+    while (row->detail_count + row->detail_reserve < BACKEND_DETAIL_MAX &&
            ble_ad_next(ad_data, ad_len, &pos, &ad))
-        add_ad_details(row, &ad);
+        add_ad_details(row, ++n, &ad);
+    row->detail_reserve = 0u;
+
+    detail_section(row, "Integrity");
+    add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
+               ble_verify_crc(pkt) ? "PASS" : "FAIL");
 }
 
 static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
@@ -518,11 +702,14 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
 {
     const ble_data_pdu_t *data = &pkt->pdu.data;
 
-    add_detail(row, "Channel", "%u", meta->channel_index);
+    add_capture_details(row, meta, pkt->phy, true);
+
+    detail_section(row, "Access Code");
     add_detail(row, "Access Address", "0x%08" PRIX32, pkt->access_address);
-    add_detail(row, "PHY", "%s", receiver_phy_name(pkt->phy));
-    add_detail(row, "CRCInit", "0x%06" PRIX32, pkt->crc_init);
-    add_detail(row, "LLID", "%u [%s]", (unsigned int)data->llid,
+    add_detail(row, "CRC Init", "0x%06" PRIX32, pkt->crc_init);
+
+    detail_section(row, "Header");
+    add_detail(row, "LLID", "%u (%s)", (unsigned int)data->llid,
                ble_llid_name(data->llid));
     add_detail(row, "NESN", "%u", (unsigned int)data->nesn);
     add_detail(row, "SN", "%u", (unsigned int)data->sn);
@@ -530,6 +717,7 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
     add_detail(row, "Length", "%u", (unsigned int)data->payload_len);
 
     /* Payload hex, capped so it stays inside the detail value buffer. */
+    detail_section(row, "Payload");
     if (data->payload_len == 0u)
     {
         add_detail(row, "Payload", "(empty)");
@@ -547,9 +735,9 @@ static void build_data_detail(backend_row_t *row, const ble_packet_t *pkt,
             add_detail(row, "Payload", "%s", hex);
     }
 
+    detail_section(row, "Integrity");
     add_detail(row, "CRC", "0x%06" PRIX32 " (%s)", pkt->crc,
                ble_verify_crc(pkt) ? "PASS" : "FAIL");
-    add_detail(row, "RSSI", "%.1f dBr", meta->rssi_dbr);
 }
 
 static void build_raw(backend_row_t *row, const ble_frame_t *frame)
@@ -597,9 +785,10 @@ static void ble_packet_trampoline(const ble_event_t *event, void *user)
         snprintf(row.type, sizeof(row.type), "DECODE_FAIL");
         snprintf(row.info, sizeof(row.info), "CRC %s", "FAIL");
         build_raw(&row, &event->frame);
-        add_detail(&row, "Channel", "%u", m->channel_index);
+        add_capture_details(&row, m, event->frame.phy, true);
+        detail_section(&row, "Access Code");
         add_detail(&row, "Access Address", "0x%08" PRIX32, event->frame.access_address);
-        add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
+        detail_section(&row, "Integrity");
         add_detail(&row, "Decode", "FAILED");
         bs->on_row(&row, bs->user);
         return;
@@ -714,7 +903,7 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
     if (decoded)
     {
         snprintf(row.type, sizeof(row.type), "%s",
-                 bredr_packet_type_name(pkt.header.type));
+                 bredr_packet_type_name_phy(pkt.header.type, pkt.phy));
         bredr_format_direction(&pkt.header, connection->central_clk_1_6,
                                row.src, sizeof(row.src),
                                row.dst, sizeof(row.dst));
@@ -739,17 +928,138 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
 
     bredr_build_raw(&row, frame);
 
-    /* Detail key/value pairs for the Frame Info pane. */
-    add_detail(&row, "Channel", "%u", m->channel_index);
-    add_detail(&row, "LAP", "0x%06" PRIX32, lap);
+    /* FHS payload (inquiry/page responses, role switches): CRC- and
+     * parity-gated, so a mis-decode never yields an address. Inquiry
+     * responses are seeded with the DCI (UAP 0x00) at an unknown clock. */
+    bredr_fhs_t fhs;
+    bool have_fhs = false;
+    if (frame->has_header && frame->air_payload_bits >= 240u)
+    {
+        if (decoded && pkt.header.type == BREDR_PT_FHS && connection->uap_valid)
+            have_fhs = bredr_fhs_extract(frame, connection->uap,
+                                         connection->clk_known
+                                             ? (int)connection->central_clk_1_6 : -1,
+                                         &fhs) == 0;
+        else if (bredr_lap_is_inquiry(lap))
+            have_fhs = bredr_fhs_extract(frame, 0x00u, -1, &fhs) == 0;
+    }
+    if (have_fhs)
+        snprintf(row.type, sizeof(row.type), "FHS");
+
+    /* Frame Info sections (same order as LE; see detail_section()). */
+    /* The decoded header refines the signal's verdict (EDR rate from TYPE). */
+    add_capture_details(&row, m, decoded ? pkt.phy : frame->phy, false);
+
+    detail_section(&row, "Access Code");
+    add_detail(&row, "LAP", "0x%06" PRIX32 "%s", lap,
+               bredr_lap_is_inquiry(lap) ? " (inquiry)" : "");
+    if (connection && connection->uap_valid)
+        add_detail(&row, "UAP", "0x%02X", connection->uap);
+    else
+        add_detail(&row, "UAP", "??");
     add_detail(&row, "AC Errors", "%u", frame->ac_errors);
+
+    detail_section(&row, "Header");
+    if (frame->has_header)
+    {
+        add_detail(&row, "Header (FEC)", "0x%014" PRIX64,
+                   frame->header_raw & BREDR_HEADER_FEC_MASK);
+        if (decoded)
+        {
+            add_detail(&row, "Type", "%u (%s)", pkt.header.type,
+                       bredr_packet_type_name_phy(pkt.header.type, pkt.phy));
+            add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
+            add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
+            add_detail(&row, "ARQN", "%u", pkt.header.arqn & 1u);
+            add_detail(&row, "SEQN", "%u", pkt.header.seqn & 1u);
+        }
+        else
+        {
+            add_detail(&row, "Type", have_fhs ? "2 (FHS)" : "--");
+            add_detail(&row, "LT_ADDR", "--");
+            add_detail(&row, "FLOW", "--");
+            add_detail(&row, "ARQN", "--");
+            add_detail(&row, "SEQN", "--");
+        }
+    }
+    else
+    {
+        add_detail(&row, "Header", "none (shortened access code)");
+    }
+
+    unsigned int pl_bytes = bredr_frame_air_payload_bytes(frame);
+    if (frame->has_header || pl_bytes > 0u)
+    {
+        detail_section(&row, "Payload");
+        if (decoded)
+            add_detail(&row, "Payload Family", "%s", bredr_payload_family_name(pkt.family));
+        else
+            add_detail(&row, "Payload Family", have_fhs ? "FHS" : "--");
+        /* Everything captured after the header, not the packet's payload
+         * length (that needs decoding; NULL/POLL carry none at all). */
+        add_detail(&row, "Captured Bytes", "%u (on air, after header)", pl_bytes);
+        if (pl_bytes > 0u)
+        {
+            char hex[BACKEND_DETAIL_VAL_LEN];
+            fmt_hex(hex, sizeof(hex), frame->air_payload, pl_bytes < 16u ? pl_bytes : 16u);
+            add_detail(&row, "Payload Preview", "%s%s", hex, pl_bytes > 16u ? " ..." : "");
+        }
+        else
+        {
+            add_detail(&row, "Payload Preview", "--");
+        }
+        if (frame->has_header && !decoded && !have_fhs)
+        {
+            if (pkt.limit != BREDR_DECODE_LIMIT_NONE &&
+                pkt.limit != BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH)
+                add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
+            else
+                add_detail(&row, "Decode", "raw packet only");
+        }
+        else if (decoded && pkt.limit == BREDR_DECODE_LIMIT_EDR_PAYLOAD)
+        {
+            add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
+        }
+    }
+
+    if (have_fhs)
+    {
+        detail_section(&row, "FHS");
+        add_detail(&row, "BD_ADDR", "%02X:%02X:%02X:%02X:%02X:%02X",
+                   (unsigned)(fhs.nap >> 8), (unsigned)(fhs.nap & 0xFFu), fhs.uap,
+                   (unsigned)((fhs.lap >> 16) & 0xFFu), (unsigned)((fhs.lap >> 8) & 0xFFu),
+                   (unsigned)(fhs.lap & 0xFFu));
+        uint64_t a = ((uint64_t)fhs.nap << 32) | ((uint64_t)fhs.uap << 24) |
+                     (fhs.lap & 0xFFFFFFu);
+        const char *vendor = bt_oui_lookup(a);
+        add_detail(&row, "OUI", "%s",
+                   vendor ? vendor : bt_oui_available() ? "Unregistered" : "No OUI database");
+        char cod_str[BACKEND_COD_TEXT_LEN];
+        bt_cod_format(fhs.cod, cod_str, sizeof(cod_str));
+        add_detail(&row, "Class of Device", "%s (0x%06" PRIX32 ")", cod_str, fhs.cod);
+        add_detail(&row, "LT_ADDR", "%u", fhs.lt_addr & 0x07u);
+        add_detail(&row, "CLK27-2", "0x%07" PRIX32, fhs.clk27_2);
+    }
+
+    detail_section(&row, "Integrity");
+    if (decoded)
+        add_detail(&row, "HEC", "0x%02X (%s)", pkt.header.hec,
+                   pkt.header.hec_ok ? "PASS" : "FAIL");
+    else if (have_fhs)
+        add_detail(&row, "HEC", "PASS (FHS CRC and parity verified)");
+    else
+        add_detail(&row, "HEC", "--");
+
     if (connection)
     {
-        if (connection->uap_valid)
-            add_detail(&row, "UAP", "0x%02X", connection->uap);
+        detail_section(&row, "Piconet State");
+        if (connection->tracking_state < 0)
+            add_detail(&row, "Tracking", "never locked");
+        else if (connection->tracking_state == 0)
+            add_detail(&row, "Tracking", "lock lost, reacquiring");
         else
-            add_detail(&row, "UAP", "??");
-        add_detail(&row, "Tracking", "%d", connection->tracking_state);
+            add_detail(&row, "Tracking", "locked, confidence %d/%d",
+                       connection->tracking_state, BREDR_TRACKING_MAX);
         if (connection->clk_known)
             add_detail(&row, "CLK1-6", "%u", connection->central_clk_1_6);
         else
@@ -760,48 +1070,12 @@ static void bredr_packet_trampoline(const bredr_event_t *event,
         if (connection->clk27_valid)
             add_detail(&row, "AFH Channels", "%d used, %d unused",
                        connection->afh_used, connection->afh_unused);
-        add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
-    }
-    add_detail(&row, "RSSI", "%.1f dBr", m->rssi_dbr);
-    if (frame->has_header)
-    {
-        add_detail(&row, "Header (FEC)", "0x%014" PRIX64,
-                   frame->header_raw & BREDR_HEADER_FEC_MASK);
-        if (decoded)
-        {
-            add_detail(&row, "HEC", "0x%02X (%s)", pkt.header.hec,
-                       pkt.header.hec_ok ? "PASS" : "FAIL");
-            add_detail(&row, "TYPE", "%u (%s)", pkt.header.type,
-                       bredr_packet_type_name(pkt.header.type));
-            add_detail(&row, "LT_ADDR", "%u", pkt.header.lt_addr & 0x07u);
-            add_detail(&row, "FLOW", "%u", pkt.header.flow & 1u);
-            add_detail(&row, "ARQN", "%u", pkt.header.arqn & 1u);
-            add_detail(&row, "SEQN", "%u", pkt.header.seqn & 1u);
-            add_detail(&row, "Payload Family", "%s",
-                       bredr_payload_family_name(pkt.family));
-        }
-        else if (pkt.limit != BREDR_DECODE_LIMIT_NONE &&
-                 pkt.limit != BREDR_DECODE_LIMIT_IMPOSSIBLE_ACL_LENGTH)
-        {
-            add_detail(&row, "Decode", "%s", bredr_decode_limit_desc(pkt.limit));
-        }
         else
-        {
-            add_detail(&row, "Decode", "raw packet only");
-        }
-    }
-    else
-    {
-        add_detail(&row, "Header", "(none - shortened access code)");
-    }
-
-    /* Payload preview (first bytes). */
-    unsigned int pl_bytes = bredr_frame_air_payload_bytes(frame);
-    if (pl_bytes > 0u)
-    {
-        char hex[BACKEND_DETAIL_VAL_LEN];
-        fmt_hex(hex, sizeof(hex), frame->air_payload, pl_bytes < 16u ? pl_bytes : 16u);
-        add_detail(&row, "Payload Preview", "%s", hex);
+            add_detail(&row, "AFH Channels", "--");
+        add_detail(&row, "Connection Packets", "%lu", connection->total_packets);
+        char mix[BACKEND_PHY_TEXT_LEN];
+        bredr_format_phy_mix(connection, mix, sizeof(mix));
+        add_detail(&row, "Connection PHYs", "%s", mix);
     }
 
     bs->on_row(&row, bs->user);
@@ -823,6 +1097,7 @@ backend_session_t *backend_session_create(void)
         return NULL;
     }
     bs->full_clock_solving = 1;
+    pthread_mutex_init(&bs->records_lock, NULL);
     return bs;
 }
 
@@ -830,6 +1105,109 @@ void backend_session_set_full_clock_solving(backend_session_t *session, int on)
 {
     if (session)
         session->full_clock_solving = on ? 1 : 0;
+}
+
+_Static_assert(BACKEND_LE_PHY_1M == LE_PHY_MASK_1M &&
+                   BACKEND_LE_PHY_2M == LE_PHY_MASK_2M &&
+                   BACKEND_LE_PHY_CODED == LE_PHY_MASK_CODED,
+               "backend LE PHY mask mirrors LE_PHY_MASK_*");
+
+void backend_session_set_le_phys(backend_session_t *session, unsigned int mask)
+{
+    if (session)
+        session->le_phys = mask & LE_PHY_MASK_ALL;
+}
+
+void backend_session_set_active_info(backend_session_t *session, int probe_names,
+                                     int probe_extended, int probe_discoverable,
+                                     int page_discoverable,
+                                     int discover_interval_s, int hci_dev,
+                                     const char *hci_addr)
+{
+    if (!session)
+        return;
+    session->probes = (probe_names ? SESSION_PROBE_NAMES : 0u) |
+                      (probe_extended ? SESSION_PROBE_EXTENDED : 0u) |
+                      (probe_discoverable ? SESSION_PROBE_DISCOVERABLE : 0u) |
+                      (page_discoverable ? SESSION_PROBE_DISCOVERABLE_PAGE : 0u);
+    session->discover_interval_s =
+        discover_interval_s > 0 ? (unsigned int)discover_interval_s : 0u;
+    session->hci_dev = hci_dev < 0 ? 0 : hci_dev;
+    snprintf(session->hci_addr, sizeof(session->hci_addr), "%s", hci_addr ? hci_addr : "");
+}
+
+/* "AA:BB:CC:DD:EE:FF" -> the adapter's current index, or -1. */
+static int backend_hci_dev_for_addr(const char *s)
+{
+    unsigned int v[6];
+    if (!s || sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x", &v[0], &v[1], &v[2], &v[3], &v[4],
+                     &v[5]) != 6)
+        return -1;
+    hci_bdaddr_t a;
+    for (int i = 0; i < 6; i++)
+        a.b[5 - i] = (uint8_t)v[i]; /* printed MSB first, stored LSB first */
+    return hci_find_adapter(&a);
+}
+
+void backend_session_set_started_cb(backend_session_t *session,
+                                    backend_started_fn fn, void *user)
+{
+    if (!session)
+        return;
+    session->started_cb = fn;
+    session->started_user = user;
+}
+
+void backend_session_set_status_cb(backend_session_t *session,
+                                   backend_status_fn fn, void *user)
+{
+    if (!session)
+        return;
+    session->status_cb = fn;
+    session->status_user = user;
+}
+
+/* Open the active-info adapter for a BR/EDR / hybrid run (if enabled) and
+ * report the outcome. */
+static void backend_enable_active_info(backend_session_t *bs)
+{
+    if (!bs->probes)
+        return;
+    char msg[640];
+    /* Index from the address at start: a USB adapter reset by the kernel
+     * (or replugged) re-registers under a new hciN. */
+    int dev = backend_hci_dev_for_addr(bs->hci_addr);
+    if (dev >= 0)
+        bs->hci_dev = dev;
+    session_set_bredr_discover_interval(bs->session, bs->discover_interval_s);
+    int rc = session_enable_bredr_active_info(bs->session, bs->hci_dev, bs->probes,
+                                              msg, sizeof(msg));
+    if (bs->status_cb)
+        bs->status_cb(rc == 0 ? 1 : rc > 0 ? 2 : 0, msg, bs->status_user);
+}
+
+size_t backend_list_hci_adapters(backend_hci_adapter_t *out, size_t max)
+{
+    hci_adapter_t ads[HCI_MAX_ADAPTERS];
+    int n = hci_list_adapters(ads, HCI_MAX_ADAPTERS);
+    size_t k = 0u;
+    for (int i = 0; i < n && out && k < max; i++, k++)
+    {
+        memset(&out[k], 0, sizeof(out[k]));
+        out[k].dev_id = ads[i].dev_id;
+        snprintf(out[k].name, sizeof(out[k].name), "hci%d", ads[i].dev_id);
+        hci_bdaddr_format(&ads[i].bdaddr, out[k].addr, sizeof(out[k].addr));
+        out[k].up = ads[i].up;
+    }
+    return k;
+}
+
+size_t backend_lmp_features_text(int page, const uint8_t bytes[8], char *out,
+                                 size_t cap)
+{
+    if (page < 0)
+        return 0u;
+    return bt_lmp_features_format((unsigned int)page, bytes, out, cap);
 }
 
 void backend_session_set_ac_errors(backend_session_t *session,
@@ -846,7 +1224,44 @@ void backend_session_destroy(backend_session_t *session)
     if (session->session)
         session_destroy(session->session);
     free(session->session);
+    free(session->final_recs);
+    pthread_mutex_destroy(&session->records_lock);
     free(session);
+}
+
+/* Teardown hook: keep the final device list before the registries go. */
+static void backend_session_teardown(const session_t *session, void *user)
+{
+    backend_session_t *bs = (backend_session_t *)user;
+    size_t n = 0u;
+    pthread_mutex_lock(&bs->records_lock);
+    device_record_t *recs = device_records_snapshot(session, &n);
+    free(bs->final_recs);
+    bs->final_recs = recs;
+    bs->final_count = n;
+    bs->live = 0;
+    pthread_mutex_unlock(&bs->records_lock);
+}
+
+/* The device list now (live), or as the last run ended; NULL when none. */
+static device_record_t *backend_session_records(backend_session_t *bs, size_t *n)
+{
+    *n = 0u;
+    device_record_t *recs = NULL;
+    pthread_mutex_lock(&bs->records_lock);
+    if (bs->live)
+        recs = device_records_snapshot(bs->session, n);
+    else if (bs->final_count > 0u)
+    {
+        recs = malloc(bs->final_count * sizeof(*recs));
+        if (recs)
+        {
+            memcpy(recs, bs->final_recs, bs->final_count * sizeof(*recs));
+            *n = bs->final_count;
+        }
+    }
+    pthread_mutex_unlock(&bs->records_lock);
+    return recs;
 }
 
 /* Reset per-run state and initialise the core session for @p input_type.
@@ -869,7 +1284,21 @@ static int backend_session_begin(backend_session_t *bs, int input_type,
         .debug = g_gui_debug,
     };
     backend_resolve_gain(input_type, gain, &cfg.gain);
-    return session_init(bs->session, &cfg) == 0 ? 0 : -1;
+    pthread_mutex_lock(&bs->records_lock);
+    free(bs->final_recs);
+    bs->final_recs = NULL;
+    bs->final_count = 0u;
+    bs->live = 0;
+    pthread_mutex_unlock(&bs->records_lock);
+    if (session_init(bs->session, &cfg) != 0)
+        return -1;
+    /* session_init() clears the session: set the hooks after it. */
+    session_set_started_cb(bs->session, bs->started_cb, bs->started_user);
+    session_set_teardown_cb(bs->session, backend_session_teardown, bs);
+    pthread_mutex_lock(&bs->records_lock);
+    bs->live = 1;
+    pthread_mutex_unlock(&bs->records_lock);
+    return 0;
 }
 
 /* Tune and run until stopped. */
@@ -928,7 +1357,8 @@ int backend_session_run_ble(backend_session_t *session,
     if (bottom_le_rf + le_channel_count > BLE_RF_CHANNEL_COUNT)
         le_channel_count = BLE_RF_CHANNEL_COUNT - bottom_le_rf;
 
-    session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
+    session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc,
+                                     .phys = session->le_phys };
     session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
     return backend_session_tune_and_run(session, SESSION_REF_BLE, bottom_le_rf,
                                         le_channel_count);
@@ -951,6 +1381,7 @@ int backend_session_run_bredr(backend_session_t *session,
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
     session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    backend_enable_active_info(session);
     return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
                                         channel_count);
 }
@@ -976,9 +1407,11 @@ int backend_session_run_hybrid(backend_session_t *session,
     session_bredr_config_t bredr_cfg = { .max_ac_errors = session->max_ac_errors };
     session_enable_bredr(session->session, &bredr_cfg, bredr_packet_trampoline, session);
     session_set_bredr_full_clock_solving(session->session, session->full_clock_solving != 0);
+    backend_enable_active_info(session);
     if (enable_ble)
     {
-        session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc };
+        session_ble_config_t ble_cfg = { .enforce_crc = session->enforce_crc,
+                                     .phys = session->le_phys };
         session_enable_ble(session->session, &ble_cfg, ble_packet_trampoline, session);
     }
     return backend_session_tune_and_run(session, SESSION_REF_BREDR, bottom_channel,
@@ -1014,10 +1447,79 @@ int backend_get_default_device(char *out_type_name, size_t type_len,
     return 0;
 }
 
-/* See BACKEND_ID_NS_*: protocol namespace in the high word; 0 stays "none". */
-static uint64_t entity_id(unsigned int ns, uint64_t core_id)
+_Static_assert(BACKEND_ID_NS_BREDR == DEVICE_RECORD_NS_BREDR &&
+                   BACKEND_ID_NS_LE == DEVICE_RECORD_NS_LE,
+               "backend entity ids are device record ids");
+_Static_assert(BACKEND_LT_SLOT_CENTRAL == DEVICE_RECORD_LT_CENTRAL,
+               "backend Central slot is the record's");
+_Static_assert(BACKEND_ESCO_YES == BREDR_ESCO_YES &&
+                   BACKEND_ESCO_SCO_OR_ESCO == BREDR_ESCO_SCO_OR_ESCO,
+               "backend eSCO states are the link's");
+
+#define COPY_STR(dst, src) snprintf((dst), sizeof(dst), "%s", (src))
+
+/* One device record as the GUI table's row. */
+static void entity_from_record(backend_entity_t *e, const device_record_t *r)
 {
-    return core_id ? ((uint64_t)ns << 32) | (core_id & 0xFFFFFFFFu) : 0u;
+    memset(e, 0, sizeof(*e));
+    e->id = r->id;
+    e->kind = (int)r->kind;
+    COPY_STR(e->proto, r->proto);
+    COPY_STR(e->addr, r->addr);
+    if (r->bdaddr[0])
+        snprintf(e->bdaddr, sizeof(e->bdaddr), "%s%s", r->bdaddr,
+                 r->nap_known ? "" : " (NAP unknown)");
+    COPY_STR(e->oui, r->oui);
+    COPY_STR(e->device, r->label);
+    COPY_STR(e->addr_type, r->addr_type);
+    COPY_STR(e->name, r->name);
+    COPY_STR(e->manufacturer, r->manufacturer);
+    COPY_STR(e->services, r->services);
+    COPY_STR(e->appearance, r->appearance);
+    COPY_STR(e->flags, r->flags);
+    COPY_STR(e->device_class, r->device_class);
+    COPY_STR(e->cod_major, r->cod_major);
+    COPY_STR(e->cod_minor, r->cod_minor);
+    COPY_STR(e->cod_services, r->cod_services);
+    e->tx_power = r->tx_power;
+    e->tx_power_valid = r->tx_power_valid;
+    e->rssi_db = r->rssi_db;
+    e->rssi_valid = r->rssi_valid;
+    e->first_seen_ms = r->first_seen_ms;
+    e->last_seen_ms = r->last_seen_ms;
+    e->total_packets = r->total_packets;
+    e->packet_rate = r->packet_rate;
+    e->crc_init = r->crc_init;
+    e->crc_init_confirmed = r->crc_init_confirmed;
+    e->crc_init_candidates = r->crc_init_candidates;
+    e->group_id = r->group_id;
+    e->lt_slot = r->lt_slot;
+    e->inquiry = r->inquiry;
+    COPY_STR(e->bredr_clock, r->bredr_clock);
+    e->bredr_clock_valid = r->clock_locked;
+    e->bredr_uap_from_hop = r->uap_from_hop;
+    COPY_STR(e->afh_map, r->afh_map);
+    e->afh_used = r->afh_used;
+    e->afh_unused = r->afh_unused;
+    COPY_STR(e->phy_mix, r->phy_mix);
+    e->active_state = r->active_state;
+    COPY_STR(e->active_status, r->active_status);
+    COPY_STR(e->lmp_version, r->lmp_version);
+    memcpy(e->lmp_features, r->lmp_features, sizeof(e->lmp_features));
+    e->lmp_pages_valid = (int)r->lmp_pages_valid;
+    /* Piconet rows were flagged discoverable only for the export (their
+     * LAP was found by an inquiry); the table marks the Central. */
+    e->discoverable = r->kind != ENTITY_BREDR_CONNECTION && r->discoverable;
+    for (unsigned int i = 0; i < r->pkt_type_count && e->pkt_type_count < BACKEND_PKT_TYPE_MAX; i++)
+    {
+        backend_pkt_type_t *t = &e->pkt_types[e->pkt_type_count++];
+        COPY_STR(t->name, r->pkt_types[i].name);
+        t->from_central = r->pkt_types[i].from_central;
+        t->to_central = r->pkt_types[i].to_central;
+        t->undirected = r->pkt_types[i].undirected;
+    }
+    e->esco_state = r->esco_state;
+    e->esco_interval_slots = r->esco_interval_slots;
 }
 
 size_t backend_session_poll_entities(backend_session_t *session,
@@ -1025,103 +1527,72 @@ size_t backend_session_poll_entities(backend_session_t *session,
 {
     if (!session || !session->session || !out || max == 0u)
         return 0u;
-
-    session_t *s = session->session;
-    size_t cap = max;
     size_t n = 0u;
-
-    bredr_device_snapshot_t     *bd = (bredr_device_snapshot_t *)calloc(cap, sizeof(*bd));
-    bredr_connection_snapshot_t *bp = (bredr_connection_snapshot_t *)calloc(cap, sizeof(*bp));
-    ble_device_snapshot_t       *ld = (ble_device_snapshot_t *)calloc(cap, sizeof(*ld));
-    ble_connection_snapshot_t   *lp = (ble_connection_snapshot_t *)calloc(cap, sizeof(*lp));
-    if (!bd || !bp || !ld || !lp)
-    {
-        free(bd); free(bp); free(ld); free(lp);
-        return 0u;
-    }
-
-    size_t nb = session_get_bredr_devices(s, bd, cap);
-    size_t np = session_get_bredr_connections(s, bp, cap);
-    size_t nl = session_get_ble_devices(s, ld, cap);
-    size_t nq = session_get_ble_connections(s, lp, cap);
-
-    #define EMIT_BASE(e, snap, ns)                                            \
-        do {                                                                  \
-            (e)->id = entity_id(ns, (snap)->id);                             \
-            (e)->kind = (int)(snap)->kind;                                   \
-            (e)->rssi_db = (snap)->rssi_db;                                  \
-            (e)->rssi_valid = (snap)->rssi_valid;                            \
-            (e)->first_seen_ms = (snap)->first_seen_ms;                      \
-            (e)->last_seen_ms = (snap)->last_seen_ms;                        \
-            (e)->total_packets = (snap)->total_packets;                      \
-            (e)->packet_rate = (snap)->packet_rate;                          \
-            snprintf((e)->addr, sizeof((e)->addr), "%s", (snap)->addr_str);  \
-        } while (0)
-
-    for (size_t i = 0; i < nb && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bd[i], BACKEND_ID_NS_BREDR);
-        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
-        snprintf(e->device, sizeof(e->device), "%s", bd[i].label);
-        e->group_id = entity_id(BACKEND_ID_NS_BREDR, bd[i].connection_id);
-        e->lt_slot = (int)bd[i].lt_addr;
-    }
-    for (size_t i = 0; i < np && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &bp[i], BACKEND_ID_NS_BREDR);
-        snprintf(e->proto, sizeof(e->proto), "BR/EDR");
-        snprintf(e->device, sizeof(e->device), "%s", bp[i].label);
-        /* Piconet linkage: the connection owns its group. */
-        e->group_id = e->id;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-        e->inquiry = bredr_lap_is_inquiry(bp[i].lap);
-        bredr_format_clock(&bp[i], e->bredr_clock, sizeof(e->bredr_clock));
-        e->bredr_clock_valid = bp[i].clk27_valid;
-        e->bredr_uap_from_hop = bp[i].uap_from_hop;
-        bredr_format_afh_map(&bp[i], e->afh_map, sizeof(e->afh_map));
-        e->afh_used = bp[i].afh_used;
-        e->afh_unused = bp[i].afh_unused;
-    }
-    for (size_t i = 0; i < nl && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &ld[i], BACKEND_ID_NS_LE);
-        snprintf(e->proto, sizeof(e->proto), "LE");
-        snprintf(e->device, sizeof(e->device), "%s", ld[i].label);
-        snprintf(e->addr_type, sizeof(e->addr_type), "%s", ld[i].addr_type);
-        snprintf(e->name, sizeof(e->name), "%s", ld[i].name);
-        snprintf(e->manufacturer, sizeof(e->manufacturer), "%s",
-                 ld[i].manufacturer);
-        snprintf(e->services, sizeof(e->services), "%s", ld[i].services);
-        snprintf(e->appearance, sizeof(e->appearance), "%s", ld[i].appearance);
-        snprintf(e->flags, sizeof(e->flags), "%s", ld[i].flags);
-        snprintf(e->device_class, sizeof(e->device_class), "%s", ld[i].device_class);
-        e->tx_power = ld[i].tx_power;
-        e->tx_power_valid = ld[i].tx_power_valid;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-    }
-    for (size_t i = 0; i < nq && n < cap; i++)
-    {
-        backend_entity_t *e = &out[n++];
-        memset(e, 0, sizeof(*e));
-        EMIT_BASE(e, &lp[i], BACKEND_ID_NS_LE);
-        snprintf(e->proto, sizeof(e->proto), "LE");
-        snprintf(e->device, sizeof(e->device), "%s", lp[i].label);
-        e->crc_init = lp[i].crc_init;
-        e->crc_init_confirmed = lp[i].crc_init_confirmed;
-        e->crc_init_candidates = lp[i].candidate_count;
-        e->lt_slot = DEVICE_LIST_LT_NONE;
-    }
-
-    #undef EMIT_BASE
-
-    free(bd); free(bp); free(ld); free(lp);
+    device_record_t *recs = backend_session_records(session, &n);
+    if (n > max)
+        n = max;
+    for (size_t i = 0; i < n; i++)
+        entity_from_record(&out[i], &recs[i]);
+    free(recs);
     return n;
+}
+
+/* ---------------------------------------------------------------------------
+ * Device export
+ * ---------------------------------------------------------------------------*/
+
+struct backend_device_snapshot
+{
+    device_record_t *recs;
+    size_t           count;
+};
+
+backend_device_snapshot_t *backend_session_snapshot_devices(backend_session_t *session)
+{
+    if (!session || !session->session)
+        return NULL;
+    backend_device_snapshot_t *snap = calloc(1, sizeof(*snap));
+    if (!snap)
+        return NULL;
+    snap->recs = backend_session_records(session, &snap->count);
+    return snap;
+}
+
+size_t backend_device_snapshot_count(const backend_device_snapshot_t *snap)
+{
+    return snap ? snap->count : 0u;
+}
+
+void backend_device_snapshot_free(backend_device_snapshot_t *snap)
+{
+    if (!snap)
+        return;
+    free(snap->recs);
+    free(snap);
+}
+
+int backend_device_snapshot_export(const backend_device_snapshot_t *snap,
+                                   const char *path, int format, char *err,
+                                   size_t errcap)
+{
+    if (!snap)
+    {
+        if (err && errcap)
+            snprintf(err, errcap, "no devices to export");
+        return -1;
+    }
+    device_export_format_t fmt;
+    switch (format)
+    {
+    case BACKEND_EXPORT_JSON:           fmt = DEVICE_EXPORT_JSON; break;
+    case BACKEND_EXPORT_TXT_IDENTIFIER: fmt = DEVICE_EXPORT_TXT_IDENTIFIER; break;
+    case BACKEND_EXPORT_TXT_BDADDR:     fmt = DEVICE_EXPORT_TXT_BDADDR; break;
+    case BACKEND_EXPORT_TXT_LAP:        fmt = DEVICE_EXPORT_TXT_LAP; break;
+    case BACKEND_EXPORT_TXT_ADVA:       fmt = DEVICE_EXPORT_TXT_ADVA; break;
+    default:                            fmt = DEVICE_EXPORT_CSV; break;
+    }
+    return device_export_to_path(path, fmt, snap->recs, snap->count,
+                                 supertooth_get_version(), err, errcap);
 }
 
 const char *backend_version(void)
@@ -1139,6 +1610,7 @@ static device_list_node_t node_from_backend(const backend_device_node_t *n)
         .group_id = n->group_id,
         .lt_slot  = n->lt_slot,
         .inquiry  = n->inquiry != 0,
+        .esco     = n->esco != 0,
         .is_last_child = n->is_last_child != 0,
         .has_children  = n->has_children != 0,
     };

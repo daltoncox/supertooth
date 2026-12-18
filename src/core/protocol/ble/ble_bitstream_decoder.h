@@ -91,7 +91,8 @@ extern "C" {
 #define BLE_AA_END_BITS (BLE_PREAMBLE_BITS + BLE_AA_BITS)
 #define BLE_CANDIDATE_MAX_BITS \
     (BLE_PREAMBLE_BITS + BLE_AA_BITS + (BLE_PDU_MAX_BYTES + BLE_CRC_BYTES) * 8u)
-#define BLE_CANDIDATE_MAX_BYTES ((BLE_CANDIDATE_MAX_BITS + 7u) / 8u + 6u)
+/* +1 byte: the LE 2M preamble is 16 bits. */
+#define BLE_CANDIDATE_MAX_BYTES ((BLE_CANDIDATE_MAX_BITS + 7u) / 8u + 7u)
 
 /** Center frequency of LE RF channel @p rf (0..39) in Hz. */
 static inline uint32_t ble_rf_channel_freq_hz(unsigned int rf)
@@ -168,6 +169,16 @@ typedef struct
     /** Still-whitened PDU + CRC as received. */
     uint8_t raw_pdu[BLE_PDU_MAX_BYTES + BLE_CRC_BYTES];
     uint16_t raw_pdu_bytes;
+    /** Decoder bit index (count of bits pushed) just past the access
+     *  address; the channel processor maps it back to its symbols. */
+    uint64_t aa_end_bit;
+    /** Demodulator quality over the preamble + AA symbols, filled by the
+     *  channel processor (LE 1M/2M framer lanes); invalid while
+     *  quality_valid is 0. Noise has large, erratic phase steps; real
+     *  GFSK has steady ones (BLE ~0.9 rad/symbol here). */
+    uint8_t quality_valid;
+    float dev;         /**< mean |soft| in rad */
+    float dev_cv;      /**< std(|soft|) / mean(|soft|) */
 } ble_frame_t;
 
 /* ---------------------------------------------------------------------------
@@ -200,19 +211,25 @@ typedef enum
 typedef struct
 {
     uint8_t channel_index;
+    receiver_phy_t phy;        /* LE 1M or LE 2M (stamped on frames) */
+    uint8_t pre_bits;          /* preamble length: 8 (1M) or 16 (2M) */
 
     ble_dec_state_t state;
     uint8_t detected_preamble;
     uint32_t access_address;   /* classified candidate AA */
 
     /* Candidate bit buffer, LSB-first air order: preamble at bit 0, AA at
-     * bit 8, PDU at bit 40 (PDU bytes are byte-aligned at cand[5..]). */
+     * bit pre_bits, PDU after the AA (byte-aligned at cand[5..] on LE 1M,
+     * cand[6..] on LE 2M). */
     uint8_t cand[BLE_CANDIDATE_MAX_BYTES];
     unsigned int cand_bits;
 
     bool is_data_candidate;
     bool header_decoded;
     unsigned int pdu_target_bits;   /* PDU+CRC bits once the header is known */
+
+    uint64_t bits_in;          /* bits pushed since init */
+    uint64_t aa_end_bit;       /* bits_in just past the classified AA */
 
     /* Frames emitted by the decoder but not yet retrieved by the consumer.
      * A single push_bit may complete several candidates (a real packet
@@ -226,9 +243,18 @@ typedef struct
  * API
  * ---------------------------------------------------------------------------*/
 
-/** Reset @p dec for LE channel @p channel_index (whitening seed). */
+/** True when @p aa satisfies the Core Vol 6 Part B 2.1.2 data access
+ * address rules (decoder pre-filter; exposed for tests). */
+bool ble_data_aa_plausible(uint32_t aa);
+
+/** Reset @p dec for LE channel @p channel_index (whitening seed), LE 1M. */
 void ble_bitstream_decoder_init(ble_bitstream_decoder_t *dec,
                                 uint8_t channel_index);
+
+/** Reset @p dec for LE channel @p channel_index on @p phy (RECEIVER_PHY_LE_1M
+ * or RECEIVER_PHY_LE_2M: 16-bit preamble; anything else means LE 1M). */
+void ble_bitstream_decoder_init_phy(ble_bitstream_decoder_t *dec,
+                                    uint8_t channel_index, receiver_phy_t phy);
 
 /** Push one demodulated bit. Returns BLE_VALID_PACKET while frames are
  * queued for ble_bitstream_decoder_get_frame(). */

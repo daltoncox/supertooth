@@ -465,9 +465,63 @@ static void test_wideband_windows(void)
         CHECK_U64("ble wideband 40ch grid 2MHz",
                   s.chan_svc->grid_actual_hz, 2000000u);
         CHECK_U64("ble wideband 40ch count", ble_n, 40u);
+        /* Default PHYs include LE 2M: every frame (4 Msps), 2M lane on. */
         for (size_t i = 0u; i < ble_n; i++)
+        {
+            CHECK_U64("ble wideband 2M stride 1",
+                      s.ble_channels[i].rx.reader.view_stride, 1u);
+            CHECK_U64("ble wideband 2M rate",
+                      s.ble_channels[i].rx.rate_hz, 4000000u);
+            CHECK_U64("ble wideband 2M lane",
+                      s.ble_channels[i].lane_2m.enabled, 1u);
+            CHECK_U64("ble wideband 1M lane decim",
+                      s.ble_channels[i].lane_1m.decimation,
+                      2u * s.ble_channels[i].rx.decimation);
+        }
+        CHECK_U64("ble wideband phys", session_ble_phys(&s), LE_PHY_MASK_ALL);
+        session_destroy(&s);
+    }
+
+    /* LE 1M only: stride 2 (2 Msps), no 2M lane. */
+    {
+        session_t s;
+        memset(&s, 0, sizeof(s));
+        CHECK_U64("ble wideband 1M tune",
+                  make_file_session(&s, 0, 40, SESSION_REF_BLE, 1, 0), 0);
+        s.ble_phys = LE_PHY_MASK_1M;
+        size_t ble_n = 0, bredr_n = 0;
+        CHECK_U64("ble wideband 1M setup",
+                  session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
+        for (size_t i = 0u; i < ble_n; i++)
+        {
             CHECK_U64("ble wideband stride 2",
                       s.ble_channels[i].rx.reader.view_stride, 2u);
+            CHECK_U64("ble wideband 1M no 2M lane",
+                      s.ble_channels[i].lane_2m.enabled, 0u);
+        }
+        session_destroy(&s);
+    }
+
+    /* Hybrid: 1 MHz grid at 2 Msps; LE 2M runs on three bins rebuilt at
+     * 4 Msps (the 1M lane keeps the 2 Msps bin). */
+    {
+        session_t s;
+        memset(&s, 0, sizeof(s));
+        CHECK_U64("hybrid 2M tune",
+                  make_file_session(&s, 0, 40, SESSION_REF_BREDR, 1, 1), 0);
+        size_t ble_n = 0, bredr_n = 0;
+        CHECK_U64("hybrid 2M setup",
+                  session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);
+        CHECK_U64("hybrid has BLE", ble_n > 0u, 1u);
+        for (size_t i = 0u; i < ble_n; i++)
+        {
+            CHECK_U64("hybrid 2M lane", s.ble_channels[i].lane_2m.enabled, 1u);
+            CHECK_U64("hybrid 2M synthesized", s.ble_channels[i].synth_2m, 1u);
+            CHECK_U64("hybrid 1M lane decimation",
+                      s.ble_channels[i].lane_1m.decimation,
+                      s.ble_channels[i].rx.decimation);
+        }
+        CHECK_U64("hybrid phys", session_ble_phys(&s), LE_PHY_MASK_ALL);
         session_destroy(&s);
     }
 
@@ -476,6 +530,7 @@ static void test_wideband_windows(void)
         session_t s;
         memset(&s, 0, sizeof(s));
         make_session(&s, 0, 10, SESSION_REF_BLE, 1, 0);
+        s.ble_phys = LE_PHY_MASK_1M;
         size_t ble_n = 0, bredr_n = 0;
         CHECK_U64("ble narrow stride setup",
                   session_create_channels_for_test(&s, &ble_n, &bredr_n), 0);

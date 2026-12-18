@@ -15,6 +15,8 @@
 #include "sample_dispatcher.h"
 #include "radio_common.h"
 #include "collector.h"
+#include "bredr_active_info.h"
+#include "hci_backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +35,14 @@ typedef void (*session_ble_packet_fn)(const ble_event_t *event, void *user);
 typedef void (*session_bredr_packet_fn)(const bredr_event_t *event,
                                          const bredr_connection_snapshot_t *connection,
                                          void *user);
+/** Active info for (LAP, UAP)'s central changed (worker thread). */
+typedef void (*session_bredr_remote_info_fn)(uint32_t lap, uint8_t uap,
+                                             const bredr_remote_info_t *info,
+                                             void *user);
+/** A discoverable device found by inquiry for the first time. */
+typedef void (*session_bredr_discovered_fn)(const bredr_discovered_t *d, void *user);
+/** The radio is open, configured and streaming (session_run()'s thread). */
+typedef void (*session_started_fn)(void *user);
 
 typedef struct {
     radio_device_type_t device_type;
@@ -58,6 +68,10 @@ typedef struct {
 
 typedef struct {
     unsigned int enforce_crc;  /* 1 = drop frames whose BLE CRC fails (default on) */
+    /* LE PHYs to demodulate (LE_PHY_MASK_*); 0 = LE_PHY_MASK_ALL. LE 2M
+     * reads 4 Msps BLE bins (BLE-only 2 MHz grid) or, on the hybrid 1 MHz
+     * grid, three adjacent bins rebuilt into one 4 Msps stream. */
+    unsigned int phys;
 } session_ble_config_t;
 
 /** BR/EDR settings: access-code error tolerance and the optional LAP
@@ -81,7 +95,11 @@ typedef bredr_channel_config_t session_bredr_config_t;
  *      worker was busy and the queue behind them was full (add workers or
  *      cores). Counted per slice (one RF block yields one slice).
  *  worker_count is the number of PFB workers at snapshot time (0 when the
- *  service never ran). */
+ *  service never ran). radio_gaps counts discontinuities inside the radio
+ *  itself (BirriaSDR capture-ring overruns: samples lost before USB, of
+ *  the library gives no length; the sample clock is advanced by the
+ *  firmware's fixed overrun loss, or wall time for full restarts),
+ *  read once the radio has stopped; 0 for radios that cannot report them. */
 typedef struct {
     unsigned long rf_pool_exhausted;
     unsigned long rf_consumer_full;
@@ -89,6 +107,7 @@ typedef struct {
     unsigned long out_pool_exhausted;
     unsigned long out_consumer_full;
     unsigned int worker_count;
+    unsigned long radio_gaps;
 } session_drop_breakdown_t;
 
 typedef struct session {
@@ -96,6 +115,7 @@ typedef struct session {
     uint32_t sample_rate_hz;
 
     int ble_enabled;
+    unsigned int ble_phys;     /**< requested LE_PHY_MASK_* */
     int bredr_enabled;
 
     session_ble_packet_fn  ble_cb;
@@ -157,6 +177,10 @@ typedef struct session {
      * called both from within session_run() and by the owner afterwards). */
     int torn_down;
 
+    /* session_set_teardown_cb(): called once in teardown, registries intact. */
+    void (*teardown_cb)(const struct session *session, void *user);
+    void *teardown_user;
+
     /* Snapshot of the total dropped-block count, taken just before the
      * dispatchers are reset during session_destroy().  The live counters are
      * zeroed by the reset, so this is what callers must read after a run. */
@@ -191,6 +215,25 @@ typedef struct session {
      * registry is freed (same pattern as the counters above). */
     unsigned long bredr_hop_jobs;
     double bredr_hop_ms;
+    ble_registry_stats_t ble_discovery_stats;
+
+    /* Active Info Collection (session_enable_bredr_active_info()). */
+    hci_backend_t       *hci_backend;
+    bredr_active_info_t *active_info;
+    session_bredr_remote_info_fn remote_info_cb;
+    void                *remote_info_user;
+    session_bredr_discovered_fn discovered_cb;
+    void                *discovered_user;
+    session_started_fn   started_cb;
+    void                *started_user;
+    /* This machine's adapters (session_enable_bredr()): their piconets are
+     * labelled and UAP-seeded by the registry, and never probed. */
+    uint32_t             local_laps[BREDR_REGISTRY_MAX_LOCAL];
+    size_t               local_lap_count;
+    unsigned int         discover_interval_s; /**< 0 = default */
+    /** Discovery without SESSION_PROBE_DISCOVERABLE_PAGE: found devices
+     *  are never paged until their piconet is tracked. */
+    int                  protect_discoverable;
 } session_t;
 
 int  session_init(session_t *session, const session_config_t *cfg);
@@ -201,6 +244,87 @@ void session_enable_ble(session_t *session,
  *  and UAP tie-breaks from hop evidence). On by default after
  *  session_init(); call before session_run(). */
 void session_set_bredr_full_clock_solving(session_t *session, bool on);
+
+/* session_enable_bredr_active_info() probes (bitmask). */
+#define SESSION_PROBE_NAMES    0x1u /**< Remote Name Request (no privileges) */
+#define SESSION_PROBE_EXTENDED 0x2u /**< LMP version, manufacturer, features
+                                         (ACL link: needs CAP_NET_RAW) */
+#define SESSION_PROBE_DISCOVERABLE 0x4u /**< periodic HCI inquiry for
+                                             discoverable devices (no
+                                             privileges) */
+#define SESSION_PROBE_DISCOVERABLE_PAGE 0x8u /**< with DISCOVERABLE: found
+                                             devices get the enabled probes
+                                             too (name request, connection),
+                                             which page them. Off = never
+                                             paged: what they are comes from
+                                             inquiry responses (EIR) only,
+                                             until the SDR hears their
+                                             piconet */
+
+/** Inquiry intervals offered (seconds, end of one inquiry to the start of
+ *  the next; each inquiry lasts 10.24 s). */
+#define SESSION_DISCOVER_INTERVALS {10u, 30u, 60u, 120u, 300u}
+#define SESSION_DISCOVER_INTERVAL_DEFAULT_S 30u
+
+/** Whether @p seconds is one of SESSION_DISCOVER_INTERVALS. */
+bool session_discover_interval_valid(unsigned int seconds);
+
+/** Inquiry interval for SESSION_PROBE_DISCOVERABLE (one of
+ *  SESSION_DISCOVER_INTERVALS; others select the default). Call before
+ *  session_enable_bredr_active_info(). */
+void session_set_bredr_discover_interval(session_t *session, unsigned int seconds);
+
+/**
+ * Active Info Collection: once a piconet central's LAP+UAP is recovered,
+ * query it over local adapter hci@p hci_dev and attach the result to its
+ * connection snapshot (see bredr_active_info.h). @p probes picks what is
+ * collected (SESSION_PROBE_*). With SESSION_PROBE_DISCOVERABLE the adapter
+ * also runs inquiries while no query is due; found devices are listed
+ * (session_get_bredr_discovered()) with what their inquiry responses carry
+ * (name, Class of Device, RSSI from EIR); they are paged by the probes only
+ * with SESSION_PROBE_DISCOVERABLE_PAGE (a found device whose piconet the
+ * SDR hears is a central like any other).
+ * Opens the
+ * adapter now; only SESSION_PROBE_EXTENDED may show a polkit prompt (see
+ * hci_backend.h). When extended info cannot get privileges, names and
+ * discovery (if requested) go on.
+ * @p msg (optional) receives a one-line status: the access mode in use, or
+ * why a probe is unavailable. Returns 0 when everything requested is
+ * enabled, 1 when only part of it is (e.g. names without extended info), -1
+ * when nothing is (the session runs on without it). Call before
+ * session_run().
+ */
+int session_enable_bredr_active_info(session_t *session, int hci_dev,
+                                     unsigned int probes, char *msg,
+                                     size_t msg_len);
+
+/**
+ * Be called once during teardown (session_destroy(), which session_run()
+ * runs itself before returning), after capture has stopped and while the
+ * registries still hold everything: the last moment session_get_*() can
+ * read the device list. Runs on the tearing-down thread. Call after
+ * session_init().
+ */
+typedef void (*session_teardown_fn)(const session_t *session, void *user);
+void session_set_teardown_cb(session_t *session, session_teardown_fn cb, void *user);
+
+/** Be told when a central's active info changes (called on the probe
+ *  worker thread, after the registry has it). Call before session_run(). */
+void session_set_bredr_remote_info_cb(session_t *session,
+                                      session_bredr_remote_info_fn cb, void *user);
+
+/** Be told when SESSION_PROBE_DISCOVERABLE finds a device for the first
+ *  time (probe worker thread, after the registry has it). Call before
+ *  session_run(). */
+void session_set_bredr_discovered_cb(session_t *session,
+                                     session_bredr_discovered_fn cb, void *user);
+
+/** Be told once the radio is streaming: session_run() calls @p cb on its own
+ *  thread after the radio opened, configured and started (a takeover or a
+ *  slow device open can take seconds), not when the run fails before that.
+ *  Call after session_init(), before session_run(). */
+void session_set_started_cb(session_t *session, session_started_fn cb,
+                            void *user);
 
 void session_enable_bredr(session_t *session,
                            const session_bredr_config_t *cfg,
@@ -220,6 +344,7 @@ typedef enum {
     SESSION_LAYOUT_BAD_RANGE,     /* count 0, band overflow, bad ref */
     SESSION_LAYOUT_RATE_EXCEEDED, /* device cannot sustain the sample rate */
     SESSION_LAYOUT_NO_LANE_SPLIT, /* no even <=20 MHz lane split */
+    SESSION_LAYOUT_RATE_UNSUPPORTED, /* device has no such rate (BirriaSDR: 10/20/40/80 Msps) */
 } session_layout_status_t;
 
 session_layout_status_t session_validate_layout(
@@ -254,6 +379,15 @@ size_t session_supported_counts(radio_device_type_t device_type,
  * the default BR/EDR or BLE count for a device, and a device's max sample
  * rate (for user-facing diagnostics). */
 unsigned int session_snap_bredr_count(unsigned int count);
+
+/**
+ * Whether Bluetooth adapter hci@p hci_dev belongs to the receiver itself
+ * (a BirriaSDR dongle is also an MT7921 Bluetooth controller, and a session
+ * takes both functions away). Apps refuse to probe over such an adapter.
+ * Check before the session starts: the adapter disappears at takeover.
+ */
+bool session_device_owns_hci(radio_device_type_t device_type,
+                             const char *device_id, int hci_dev);
 /* The default window is the widest the device sustains. */
 unsigned int session_default_bredr_count(radio_device_type_t device_type);
 unsigned int session_default_ble_count(radio_device_type_t device_type);
@@ -273,6 +407,10 @@ const char *session_device_type_name(radio_device_type_t device_type);
  */
 int session_get_default_device(radio_device_type_t *out_type,
                                char *out_id, size_t out_id_len);
+/* Run until session_request_stop() or the end of a file replay. Returns 0
+ * then; a RADIO_* error when the radio fails to open/configure/start, or
+ * RADIO_ERROR when a live radio's stream ends by itself mid-run (the reason
+ * is in radio_last_error()). */
 int  session_run(session_t *session);
 void session_request_stop(session_t *session);
 int  session_destroy(session_t *session);
@@ -284,6 +422,9 @@ size_t session_get_bredr_devices(const session_t *session,
                                  bredr_device_snapshot_t *out, size_t max);
 size_t session_get_bredr_connections(const session_t *session,
                                      bredr_connection_snapshot_t *out, size_t max);
+/** Discoverable devices (HCI inquiry) in no tracked piconet. */
+size_t session_get_bredr_discovered(const session_t *session,
+                                    bredr_discovered_snapshot_t *out, size_t max);
 size_t session_get_ble_devices(const session_t *session,
                                ble_device_snapshot_t *out, size_t max);
 size_t session_get_ble_connections(const session_t *session,
@@ -298,6 +439,18 @@ void session_ble_frame_counts(const session_t *session,
                               unsigned long *confirmed);
 
 unsigned long session_bredr_frame_count(const session_t *session);
+
+/** BLE connection-discovery counters (first-sight table, promotions,
+ *  confirmations, confirm latency); after teardown, the snapshot from
+ *  session_destroy(). */
+/** LE PHYs the session demodulates: the requested mask, minus LE 2M when
+ *  the channels could not run it (a grid with fewer than 3 bins). Valid
+ *  once BLE is enabled; before the channels are built it reports the
+ *  request. */
+unsigned int session_ble_phys(const session_t *session);
+
+void session_ble_discovery_stats(const session_t *session,
+                                 ble_registry_stats_t *out);
 
 /** Hop-sequence windows solved (full clock / AFH map) and the solver time
  *  in ms; after teardown, the snapshot from session_destroy(). */

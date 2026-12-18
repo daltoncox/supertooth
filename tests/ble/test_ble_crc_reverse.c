@@ -80,5 +80,30 @@ int main(void)
         TEST_ASSERT(ble_crc_reverse_init_len2(header, rx_crc) == init);
     }
 
+    /* Generic reversal: any length, agrees with len2 for 2-byte PDUs. */
+    for (unsigned int i = 0; i < 3000u; i++)
+    {
+        uint8_t pdu[257];
+        unsigned int len = 2u + (prng() % 256u);
+        for (unsigned int b = 0; b < len; b++)
+            pdu[b] = (uint8_t)(prng() & 0xFFu);
+        uint32_t init = prng() & 0xFFFFFFu;
+        uint32_t crc = ble_crc_calc(pdu, len, init);
+        uint32_t got = ble_crc_reverse_init(pdu, len, crc);
+        if (got != init)
+        {
+            printf("FAIL generic len=%u init=%06X got %06X\n", len, init, got);
+            g_failures++;
+        }
+        if (len == 2u)
+            TEST_ASSERT(ble_crc_reverse_init_len2(pdu, crc) == got);
+    }
+    {
+        const uint8_t hdr[2] = {0x5Au, 0x00u};
+        uint32_t crc = ble_crc_calc(hdr, 2u, 0x123456u);
+        TEST_ASSERT(ble_crc_reverse_init(hdr, 2u, crc) == 0x123456u);
+        TEST_ASSERT(ble_crc_reverse_init_len2(hdr, crc) == 0x123456u);
+    }
+
     return test_finish("test_ble_crc_reverse");
 }

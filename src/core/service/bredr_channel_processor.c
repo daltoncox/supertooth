@@ -12,6 +12,14 @@
 #define BREDR_SYNC_WORD_SAMPLES      64u
 #define BREDR_SYNC_TO_HEADER_SAMPLES 68u
 
+/* Header-end sample, relative to the sample index of the bit that completed
+ * the header: the demodulator delays each decision by GFSK_DEMOD_DELAY_BITS
+ * symbols, and the decision for symbol s (centred on sample 2s) is made
+ * when the loop is at sample 2s, so its end is 2 samples later. Verified
+ * against synthetic packets by tests/service/test_bredr_edr_phy.c. */
+#define BREDR_HEADER_END_OFFSET \
+    (2 - (int)(GFSK_DEMOD_DELAY_BITS * CHANNEL_RX_SAMPLES_PER_SYMBOL))
+
 int bredr_channel_processor_init(bredr_channel_processor_t *proc,
                                  uint16_t rf_channel_index,
                                  const bredr_channel_config_t *cfg,
@@ -33,6 +41,11 @@ int bredr_channel_processor_init(bredr_channel_processor_t *proc,
     proc->pending_header_valid = false;
     proc->prev_block_end_radio = 0u;
     proc->has_prev_block       = false;
+    proc->edr_fill             = 0u;
+    proc->edr_capturing        = false;
+    proc->edr_ref_power        = 0.0f;
+    proc->pending_phy          = RECEIVER_PHY_BR;
+    proc->pending_presence     = EDR_PAYLOAD_UNKNOWN;
     return 0;
 }
 
@@ -57,7 +70,11 @@ static void bredr_channel_latch_access_code(bredr_channel_processor_t *proc,
     unsigned int ac_end = sample + CHANNEL_RX_SAMPLES_PER_SYMBOL;
     unsigned int start = 0u, end = 0u;
     rssi_access_code_window(ac_end, BREDR_AC_DETECT_SAMPLES, count, &start, &end);
-    proc->pending_rssi_dbr = rssi_window_dbr(samples, start, end);
+    proc->edr_ref_power = rssi_mean_linear_power(samples, start, end);
+    proc->pending_rssi_dbr = rssi_from_linear_power(proc->edr_ref_power);
+    proc->pending_phy = RECEIVER_PHY_BR;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
+    proc->edr_capturing = false;
 
     /* The sync word starts BREDR_SYNC_WORD_SAMPLES before ac_end; when that
      * lies in the previous block, locate it from that block's trailing edge
@@ -86,6 +103,64 @@ static void bredr_channel_latch_access_code(bredr_channel_processor_t *proc,
     }
 }
 
+/* Classify the captured post-header samples into pending_phy. */
+static void bredr_channel_classify_edr(bredr_channel_processor_t *proc)
+{
+    proc->edr_capturing = false;
+    edr_detect_result_t r = edr_detect_classify(proc->edr_buf, proc->edr_fill,
+                                                proc->edr_ref_power);
+    proc->pending_phy = r.phy;
+    proc->pending_presence = (uint8_t)r.presence;
+    if (proc->rx.debug)
+        fprintf(stderr, "[edr ch=%u] %s m1=%.2f wide=%.2f m4=%.2f m8=%.2f "
+                "cv=%.2f pwr=%.2f n=%u presence=%d\n", proc->rf_channel_index,
+                receiver_phy_name(r.phy), r.m1, r.wide, r.m4, r.m8, r.env_cv,
+                r.power_ratio, r.nsym, (int)r.presence);
+}
+
+/* Copy samples [from, count) of the current block into the EDR capture,
+ * whose first sample sits at block index @p origin (negative: it started
+ * in an earlier block); classify once full. */
+static void bredr_channel_capture(bredr_channel_processor_t *proc,
+                                  const float complex *samples,
+                                  unsigned int count, long origin,
+                                  unsigned int from)
+{
+    while (from < count && proc->edr_fill < EDR_DETECT_CAPTURE_SAMPLES)
+    {
+        long at = (long)from - origin;
+        if (at >= 0 && (unsigned long)at == proc->edr_fill)
+            proc->edr_buf[proc->edr_fill++] = samples[from];
+        from++;
+    }
+    if (proc->edr_fill >= EDR_DETECT_CAPTURE_SAMPLES)
+        bredr_channel_classify_edr(proc);
+}
+
+/* The header completed on decimated sample @p sample: start capturing at
+ * the header end. Samples before this block (at most a few, all inside the
+ * guard the classifier skips) are left zero. */
+static void bredr_channel_start_capture(bredr_channel_processor_t *proc,
+                                        const float complex *samples,
+                                        unsigned int count, unsigned int sample)
+{
+    long origin = (long)sample + BREDR_HEADER_END_OFFSET;
+    proc->edr_fill = 0u;
+    proc->edr_capturing = true;
+    proc->pending_phy = RECEIVER_PHY_UNKNOWN;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
+    if (origin < 0)
+    {
+        unsigned int lead = (unsigned int)(-origin);
+        if (lead > EDR_DETECT_CAPTURE_SAMPLES)
+            lead = EDR_DETECT_CAPTURE_SAMPLES;
+        memset(proc->edr_buf, 0, lead * sizeof(proc->edr_buf[0]));
+        proc->edr_fill = lead;
+    }
+    bredr_channel_capture(proc, samples, count, origin,
+                          origin > 0 ? (unsigned int)origin : 0u);
+}
+
 /* The decoder completed a frame on decimated sample @p sample of the
  * current block: stamp it with the latched access-code RSSI/timestamp and
  * submit it. */
@@ -96,6 +171,17 @@ static void bredr_channel_emit(bredr_channel_processor_t *proc,
     bredr_event_t event;
     if (bredr_bitstream_decoder_get_frame(&proc->decoder, &event.frame) != 0)
         return;
+    if (event.frame.has_header)
+    {
+        /* A capture cut short (stream ended / gap) is classified on what
+         * it has. */
+        if (proc->edr_capturing)
+            bredr_channel_classify_edr(proc);
+        event.frame.phy = proc->pending_phy;
+        event.frame.payload_presence = proc->pending_presence;
+    }
+    proc->pending_phy = RECEIVER_PHY_BR;
+    proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
 
     float rssi_dbr = proc->pending_rssi_dbr;
     proc->pending_rssi_dbr = RSSI_INVALID;
@@ -131,7 +217,7 @@ static void bredr_channel_emit(bredr_channel_processor_t *proc,
     if (proc->lap_filter_enabled &&
         (event.frame.lap & BREDR_LAP_MASK) != proc->lap_filter)
         return;
-    collector_submit(proc->rx.out, &event);
+    channel_rx_submit(&proc->rx, &event, event.meta.radio_start_sample_index);
 }
 
 void bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
@@ -140,6 +226,17 @@ void bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
                                             uint64_t base_radio)
 {
     channel_rx_debug_block(&proc->rx, "bredr_proc", proc->rf_channel_index, count);
+
+    /* Continue an EDR capture from the previous block, if this one follows
+     * it without a gap; otherwise classify what was captured. */
+    if (proc->edr_capturing)
+    {
+        if (proc->has_prev_block && proc->prev_block_end_radio == base_radio)
+            bredr_channel_capture(proc, samples, count,
+                                  -(long)proc->edr_fill, 0u);
+        else
+            bredr_channel_classify_edr(proc);
+    }
 
     const unsigned int num_bits = count / CHANNEL_RX_SAMPLES_PER_SYMBOL;
     /* Demodulate a chunk at a time (bit scratch on the stack), then walk
@@ -165,6 +262,13 @@ void bredr_channel_processor_process_stream(bredr_channel_processor_t *proc,
             {
                 proc->pending_rssi_dbr = RSSI_INVALID;
                 proc->pending_header_valid = false;
+                proc->edr_capturing = false;
+                proc->pending_phy = RECEIVER_PHY_BR;
+                proc->pending_presence = EDR_PAYLOAD_UNKNOWN;
+            }
+            else if (bredr_bitstream_decoder_header_complete(&proc->decoder))
+            {
+                bredr_channel_start_capture(proc, samples, count, sample);
             }
             proc->prev_state = status;
 

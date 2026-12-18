@@ -1,4 +1,6 @@
 add_library(cli_common STATIC
+    app_active_info.c
+    app_active_info.h
     app_common.c
     app_common.h
     app_device_view.c

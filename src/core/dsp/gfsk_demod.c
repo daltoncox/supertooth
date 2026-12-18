@@ -43,8 +43,9 @@ static inline float phase_step(float complex a, float complex b)
     return im < 0.0f ? -t : t;
 }
 
-void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
-                        unsigned int nsym, uint8_t *bits)
+static inline void gfsk_demod_run(gfsk_demod_t *q, const float complex *x,
+                                  unsigned int nsym, uint8_t *bits,
+                                  float *soft)
 {
     float d[2u * GFSK_DEMOD_SUB];
 
@@ -61,7 +62,10 @@ void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
         for (unsigned int i = 1u; i < ns; i++)
             d[i] = phase_step(x[i], x[i - 1u]);
 
-        /* bit[s] = sign(0.5*d[2s-1] + d[2s] + 0.5*d[2s+1]), delayed. */
+        /* bit[s] = sign(0.5*d[2s-1] + d[2s] + 0.5*d[2s+1]), delayed.
+         * mv[] holds the soft delay line followed by this sub-block's m
+         * values, so soft[s] = mv[s] with no per-symbol shifting. */
+        float    mv[GFSK_DEMOD_DELAY_BITS + GFSK_DEMOD_SUB];
         float    dprev = q->dprev;
         uint32_t delay = q->delay;
         for (unsigned int s = 0u; s < n; s++)
@@ -70,6 +74,13 @@ void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
             delay = (delay << 1) | (m > 0.0f ? 1u : 0u);
             bits[s] = (uint8_t)((delay >> GFSK_DEMOD_DELAY_BITS) & 1u);
             dprev = d[2u * s + 1u];
+            mv[GFSK_DEMOD_DELAY_BITS + s] = m;
+        }
+        if (soft)
+        {
+            memcpy(mv, q->sdelay, sizeof(q->sdelay));
+            memcpy(soft, mv, n * sizeof(*soft));
+            memcpy(q->sdelay, &mv[n], sizeof(q->sdelay));
         }
         q->dprev = dprev;
         q->delay = delay;
@@ -77,6 +88,20 @@ void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
 
         x    += ns;
         bits += n;
+        if (soft)
+            soft += n;
         nsym -= n;
     }
+}
+
+void gfsk_demod_execute(gfsk_demod_t *q, const float complex *x,
+                        unsigned int nsym, uint8_t *bits)
+{
+    gfsk_demod_run(q, x, nsym, bits, NULL);
+}
+
+void gfsk_demod_execute_soft(gfsk_demod_t *q, const float complex *x,
+                             unsigned int nsym, uint8_t *bits, float *soft)
+{
+    gfsk_demod_run(q, x, nsym, bits, soft);
 }

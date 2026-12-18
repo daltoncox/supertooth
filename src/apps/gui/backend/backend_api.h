@@ -26,6 +26,7 @@ extern "C" {
 #define BACKEND_INPUT_HACKRF 0
 #define BACKEND_INPUT_FILE   1
 #define BACKEND_INPUT_BLADERF 2
+#define BACKEND_INPUT_BIRRIA  3
 
 /* Maximum entries ever returned by backend_live_input_types(). */
 #define BACKEND_MAX_LIVE_INPUTS 4
@@ -42,16 +43,23 @@ extern "C" {
 #define BACKEND_TIME_TEXT_LEN   32
 #define BACKEND_PROTO_TEXT_LEN  8
 #define BACKEND_NAME_TEXT_LEN   72
-#define BACKEND_MANUF_TEXT_LEN  40
+#define BACKEND_MANUF_TEXT_LEN  96
+/* IEEE registry names run to ~110 chars, plus " (XX:XX:XX)". */
+#define BACKEND_OUI_TEXT_LEN    128
 #define BACKEND_SERVICES_TEXT_LEN 160
 #define BACKEND_APPEARANCE_TEXT_LEN 48
 #define BACKEND_FLAGS_TEXT_LEN  64
 #define BACKEND_COD_TEXT_LEN    96
 #define BACKEND_CLOCK_TEXT_LEN  16
 #define BACKEND_AFH_TEXT_LEN    80 /* 79 channels + NUL */
+#define BACKEND_PHY_TEXT_LEN    96
+#define BACKEND_LMP_TEXT_LEN    64
+#define BACKEND_BDADDR_TEXT_LEN 48
+#define BACKEND_ACTIVE_TEXT_LEN 96
 #define BACKEND_DETAIL_KEY_LEN  40
 #define BACKEND_DETAIL_VAL_LEN  192
-#define BACKEND_DETAIL_MAX      32
+#define BACKEND_DETAIL_MAX      64
+#define BACKEND_DETAIL_SECT_LEN 48
 #define BACKEND_RAW_MAX_BYTES   512
 
 /**
@@ -81,10 +89,16 @@ typedef struct
     uint8_t  raw[BACKEND_RAW_MAX_BYTES];
     unsigned int raw_len;
 
-    /* Key/value pairs for the Frame Info pane (selected-row detail). */
+    /* Key/value pairs for the Frame Info pane (selected-row detail), each
+     * tagged with its section ("Capture", "Header", "AD #1 · Flags", ...). */
     unsigned int detail_count;
     char detail_keys[BACKEND_DETAIL_MAX][BACKEND_DETAIL_KEY_LEN];
     char detail_vals[BACKEND_DETAIL_MAX][BACKEND_DETAIL_VAL_LEN];
+    char detail_sects[BACKEND_DETAIL_MAX][BACKEND_DETAIL_SECT_LEN];
+    /* Builder state: section applied to the next detail rows, and slots
+     * held back (so trailing sections survive a long AD list). */
+    char detail_cur_sect[BACKEND_DETAIL_SECT_LEN];
+    unsigned int detail_reserve;
 } backend_row_t;
 
 typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
@@ -99,25 +113,70 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
  * connections from 1 with one counter per protocol, so the protocol goes in
  * the high 32 bits (BACKEND_ID_NS_* << 32 | core id). Unique across
  * protocols, never 0, and exact as a double (QML numbers). */
+/** backend_entity_t.kind values the Qt side tests for (entity_kind_t). */
+#define BACKEND_KIND_BREDR_DEVICE     0
+#define BACKEND_KIND_BREDR_CONNECTION 1
+#define BACKEND_KIND_BLE_DEVICE       2
+#define BACKEND_KIND_BLE_CONNECTION   3
+#define BACKEND_KIND_BREDR_DISCOVERED 4
+/** backend_entity_t.lt_slot of a piconet's Central row. */
+#define BACKEND_LT_SLOT_CENTRAL 255
+
 #define BACKEND_ID_NS_BREDR 1u
 #define BACKEND_ID_NS_LE    2u
+
+/** One packet type seen in a piconet (backend_entity_t.pkt_types). */
+#define BACKEND_PKT_TYPE_MAX 32
+typedef struct
+{
+    char     name[16];       /**< "DM1", "2-DH5", "EV3", "Unidentified" */
+    uint32_t from_central;   /**< sent by the central */
+    uint32_t to_central;     /**< sent by a peripheral */
+    unsigned long undirected; /**< direction unknown ("Unidentified": the
+                                   header could not be dewhitened) */
+} backend_pkt_type_t;
+
+/** backend_pkt_type_t.name of packets whose TYPE is not known yet. */
+#define BACKEND_PKT_TYPE_UNIDENTIFIED "Unidentified"
+
+/** backend_entity_t.esco_state values (LT_ADDR rows). */
+#define BACKEND_ESCO_NONE        0
+#define BACKEND_ESCO_YES         1
+#define BACKEND_ESCO_SCO_OR_ESCO 2
 
 typedef struct
 {
     uint64_t id;                       /**< stable entity id (see BACKEND_ID_NS_*) */
     int      kind;                    /**< entity_kind_t: 0=BR/EDR dev,
                                           1=BR/EDR connection, 2=BLE dev,
-                                          3=BLE connection */
+                                          3=BLE connection, 4=BR/EDR
+                                          discoverable (HCI inquiry, in no
+                                          piconet) */
     char     proto[BACKEND_PROTO_TEXT_LEN];   /**< "BR/EDR" or "LE" */
-    char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str */
+    char     addr[BACKEND_ADDR_TEXT_LEN];     /**< core addr_str (BR/EDR:
+                                                   piconet "0xUULLLLLL") */
+    char     bdaddr[BACKEND_BDADDR_TEXT_LEN]; /**< BR/EDR Central: full
+                                                   "NN:NN:UU:LL:LL:LL", with
+                                                   " (NAP unknown)" when the
+                                                   NAP was never seen; "" else */
+    char     oui[BACKEND_OUI_TEXT_LEN];     /**< BR/EDR Central with a known
+                                                   NAP: IEEE vendor and prefix,
+                                                   e.g. "Apple, Inc. (A4:C1:38)";
+                                                   "" else */
     char     device[BACKEND_TYPE_TEXT_LEN];   /**< core label */
     char     addr_type[BACKEND_TYPE_TEXT_LEN];/**< BLE address subtype */
-    char     name[BACKEND_NAME_TEXT_LEN];     /**< BLE local name (if any) */
-    char     manufacturer[BACKEND_MANUF_TEXT_LEN]; /**< BLE manufacturer */
+    char     name[BACKEND_NAME_TEXT_LEN];     /**< BLE local name, or a BR/EDR
+                                                   central's remote name */
+    char     manufacturer[BACKEND_MANUF_TEXT_LEN]; /**< BLE manufacturer, or a
+                                                   BR/EDR central's LMP one */
     char     services[BACKEND_SERVICES_TEXT_LEN]; /**< merged advertised services */
     char     appearance[BACKEND_APPEARANCE_TEXT_LEN]; /**< GAP appearance */
     char     flags[BACKEND_FLAGS_TEXT_LEN]; /**< AD flags description */
     char     device_class[BACKEND_COD_TEXT_LEN]; /**< Class of Device */
+    /* Class of Device split for the detail pane ("" when none). */
+    char     cod_major[BACKEND_COD_TEXT_LEN];
+    char     cod_minor[BACKEND_COD_TEXT_LEN];
+    char     cod_services[BACKEND_SERVICES_TEXT_LEN];
     int8_t   tx_power;                  /**< AD Tx Power dBm */
     int      tx_power_valid;
     float    rssi_db;                  /**< 1 s average RSSI (NaN if invalid) */
@@ -144,7 +203,47 @@ typedef struct
                                          '.' unused, '?' unknown */
     int      afh_used;              /**< channels known used */
     int      afh_unused;            /**< channels known unused */
+    char     phy_mix[BACKEND_PHY_TEXT_LEN]; /**< header packets per PHY,
+                                         "BR 12, EDR 3M 840" ("--": none) */
+    /* Active Info Collection (BR/EDR Central rows: the central's identity
+     * queried over the local HCI adapter). */
+    int      active_state;          /**< 0 none, 1 pending, 2 querying,
+                                         3 complete, 4 gave up */
+    char     active_status[BACKEND_ACTIVE_TEXT_LEN]; /**< "" when off */
+    char     lmp_version[BACKEND_LMP_TEXT_LEN]; /**< "5.3 (0xc), subversion 0x283" */
+    uint8_t  lmp_features[3][8];    /**< LMP feature pages 0..2 */
+    int      lmp_pages_valid;       /**< bit p = lmp_features[p] read */
+    int      discoverable;          /**< BR/EDR Central that answered an HCI
+                                         inquiry (DISCOVERABLE rows are kind 4) */
+    /* BR/EDR packet types (header TYPE on a tracked clock): connection
+     * rows the whole piconet, Central rows what it sent, LT_ADDR rows the
+     * traffic with that LT_ADDR. Only types seen are listed. Connection rows
+     * add BACKEND_PKT_TYPE_UNIDENTIFIED for packets heard before (or
+     * outside) clock tracking, whose header could not be dewhitened. */
+    unsigned int       pkt_type_count;
+    backend_pkt_type_t pkt_types[BACKEND_PKT_TYPE_MAX];
+    /* BR/EDR LT_ADDR rows: eSCO logical transport (BACKEND_ESCO_*) and its
+     * estimated interval in slots (0 unknown). */
+    int          esco_state;
+    unsigned int esco_interval_slots;
 } backend_entity_t;
+
+/** "<3-slot packets> <5-slot packets> ..." for LMP feature page @p page;
+ *  returns the number of named bits. */
+size_t backend_lmp_features_text(int page, const uint8_t bytes[8], char *out,
+                                 size_t cap);
+
+/** A local Bluetooth adapter (for the Active Info adapter selector). */
+typedef struct
+{
+    int  dev_id;      /**< N of hciN */
+    char name[16];    /**< "hci0" */
+    char addr[18];    /**< "AA:BB:CC:DD:EE:FF" */
+    int  up;
+} backend_hci_adapter_t;
+
+/** List local adapters (works unprivileged; 0 when none / not Linux). */
+size_t backend_list_hci_adapters(backend_hci_adapter_t *out, size_t max);
 
 /**
  * Device-list row as the shared list rules see it (mirrors the core's
@@ -158,6 +257,7 @@ typedef struct
     uint64_t group_id;
     int      lt_slot;
     int      inquiry;
+    int      esco;           /**< LT_ADDR row carrying eSCO (esco_state YES) */
     int      is_last_child;  /**< last member of its piconet (└─) */
     int      has_children;   /**< connection with members beneath it */
 } backend_device_node_t;
@@ -194,6 +294,46 @@ void backend_set_debug(int on);
  *  the next run; on by default. */
 void backend_session_set_full_clock_solving(backend_session_t *session, int on);
 
+/** LE PHYs to receive in the next run: a mask of BACKEND_LE_PHY_* (0 =
+ *  all). */
+enum { BACKEND_LE_PHY_1M = 1, BACKEND_LE_PHY_2M = 2, BACKEND_LE_PHY_CODED = 4 };
+void backend_session_set_le_phys(backend_session_t *session, unsigned int mask);
+
+/** Inquiry intervals offered for @p discover_interval_s (seconds). */
+#define BACKEND_DISCOVER_INTERVALS {10, 30, 60, 120, 300}
+#define BACKEND_DISCOVER_INTERVAL_DEFAULT_S 30
+
+/** Active Info Collection for the next BR/EDR / hybrid run: once a
+ *  piconet central's UAP is known, ask it over adapter hci@p hci_dev for
+ *  its name (@p probe_names, no privileges) and/or its LMP version,
+ *  manufacturer and features (@p probe_extended; may show a polkit
+ *  prompt). @p probe_discoverable: while no query is due, run an HCI
+ *  inquiry every @p discover_interval_s seconds (one of
+ *  BACKEND_DISCOVER_INTERVALS) for discoverable devices, known from their
+ *  responses (EIR); the probes page them only with @p page_discoverable.
+ *  All off by default. */
+void backend_session_set_active_info(backend_session_t *session, int probe_names,
+                                     int probe_extended, int probe_discoverable,
+                                     int page_discoverable,
+                                     int discover_interval_s, int hci_dev,
+                                     const char *hci_addr);
+
+/** Status callback for the active-info adapter, invoked on the session
+ *  worker thread when a run opens it: @p ok 1 = all requested probes on,
+ *  2 = partly on (extended info lacked privileges), 0 = unavailable (the
+ *  run goes on without it); @p message one line (the access mode, or the
+ *  reason). */
+typedef void (*backend_status_fn)(int ok, const char *message, void *user);
+void backend_session_set_status_cb(backend_session_t *session,
+                                   backend_status_fn fn, void *user);
+
+/** Called once per run on the session worker thread when the radio is
+ *  streaming (after a possibly slow open/takeover); not called if the run
+ *  fails before that. */
+typedef void (*backend_started_fn)(void *user);
+void backend_session_set_started_cb(backend_session_t *session,
+                                    backend_started_fn fn, void *user);
+
 /** BR/EDR access-code bit errors accepted by the next run (0 = exact). */
 void backend_session_set_ac_errors(backend_session_t *session,
                                    unsigned int max_ac_errors);
@@ -208,7 +348,13 @@ typedef struct
     int hackrf_vga;      /* HackRF VGA: even 0-62 (default 18) */
     int hackrf_amp;      /* HackRF AMP: 0=off, 1=on (default 0) */
     int bladerf_gain_db; /* bladeRF overall RX gain 0-60 dB (default 30) */
+    int birria_lna;      /* BirriaSDR raw LNA code 0-5 */
+    int birria_lpf;      /* BirriaSDR raw filter-stage gain code 0-8 */
+    int birria_dig;      /* BirriaSDR raw digital gain code 0-12 */
 } backend_gain_t;
+
+/** Default BirriaSDR gain codes (the core's), for the QML dropdowns. */
+void backend_birria_default_gain(int *lna, int *lpf, int *dig);
 
 /**
  * Start a blocking BLE receive session on the given LE channel window:
@@ -321,6 +467,19 @@ int backend_live_input_types(int *out_types, int max);
 int backend_input_type_label(int input_type, char *out, size_t out_len);
 
 /**
+ * Whether adapter hci@p hci_dev is the selected receiver's own Bluetooth
+ * controller (a BirriaSDR dongle), which a session takes over. The GUI
+ * refuses to start Active Info Collection on it. Check before Start.
+ */
+int backend_input_owns_hci(int input_type, const char *device_id, int hci_dev);
+
+/**
+ * Why the last radio open/configure/start failed, when the backend said
+ * (e.g. a refused takeover), else "". Copied into @p out.
+ */
+void backend_last_radio_error(char *out, size_t out_len);
+
+/**
  * Enumerate device identifiers for a BACKEND_INPUT_* value. Thin wrapper
  * over radio_list_devices() so Qt code never mirrors radio_device_type_t.
  * On success the caller owns the array and must release it with
@@ -369,6 +528,32 @@ unsigned int backend_le_channel_for_rf(unsigned int rf);
 
 size_t backend_session_poll_entities(backend_session_t *session,
                                      backend_entity_t *out, size_t max);
+
+/* ---- Device export -------------------------------------------------------
+ * A snapshot holds every device-list row with all its fields; it outlives
+ * the session, so the list of a stopped session can still be exported. */
+
+#define BACKEND_EXPORT_CSV  0 /**< every scalar field, one row per device */
+#define BACKEND_EXPORT_JSON 1 /**< everything, nested data included */
+/** Plain text, one unique value per line (device_export.h DEVICE_EXPORT_TXT_*). */
+#define BACKEND_EXPORT_TXT_IDENTIFIER 2
+#define BACKEND_EXPORT_TXT_BDADDR     3 /**< NN:NN:UU:LL:LL:LL, NAP 00:00 unknown */
+#define BACKEND_EXPORT_TXT_LAP        4
+#define BACKEND_EXPORT_TXT_ADVA       5
+
+typedef struct backend_device_snapshot backend_device_snapshot_t;
+
+/** Snapshot the session's device list: live while it runs, else the list
+ *  as the last run ended (kept at teardown). NULL when there is no session. */
+backend_device_snapshot_t *backend_session_snapshot_devices(backend_session_t *session);
+size_t backend_device_snapshot_count(const backend_device_snapshot_t *snap);
+void backend_device_snapshot_free(backend_device_snapshot_t *snap);
+
+/** Write @p snap to @p path (UTF-8) as BACKEND_EXPORT_*. Returns 0, or -1
+ *  with a message in @p err. */
+int backend_device_snapshot_export(const backend_device_snapshot_t *snap,
+                                   const char *path, int format, char *err,
+                                   size_t errcap);
 
 /** Build version string (e.g. "v1.2.3" or a git describe). */
 const char *backend_version(void);

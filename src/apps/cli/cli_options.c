@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "ble_bitstream_decoder.h"
+#include "hci_raw.h"
 #include "channelizer_service.h"
 #include "version.h"
 
@@ -19,6 +20,14 @@ enum
     OPT_EXHAUSTIVE,
     OPT_PFB_THREADS,
     OPT_FULL_CLOCK,
+    OPT_PROBE_NAMES,
+    OPT_PROBE_EXTENDED,
+    OPT_PROBE_DISCOVERABLE,
+    OPT_PAGE_DISCOVERABLE,
+    OPT_DISCOVER_INTERVAL,
+    OPT_HCI,
+    OPT_LE_PHY,
+    OPT_EXPORT_DEVICES,
 };
 
 /* Every option any mode accepts; a mode sees the rows whose feature it
@@ -40,9 +49,17 @@ static const cli_option_row_t s_options[] = {
     {{"debug", no_argument, NULL, OPT_DEBUG}, NULL, 0u},
     {{"exhaustive", no_argument, NULL, OPT_EXHAUSTIVE}, NULL, CLI_F_DECODE},
     {{"pfb-threads", required_argument, NULL, OPT_PFB_THREADS}, NULL, CLI_F_DECODE},
+    {{"export-devices", required_argument, NULL, OPT_EXPORT_DEVICES}, NULL, CLI_F_DECODE},
     {{"ac-errors", required_argument, NULL, OPT_AC_ERRORS}, NULL, CLI_F_BREDR},
     {{"full-clock-solving", required_argument, NULL, OPT_FULL_CLOCK}, NULL, CLI_F_BREDR},
+    {{"probe-names", required_argument, NULL, OPT_PROBE_NAMES}, NULL, CLI_F_BREDR},
+    {{"probe-extended-info", required_argument, NULL, OPT_PROBE_EXTENDED}, NULL, CLI_F_BREDR},
+    {{"probe-discoverable", required_argument, NULL, OPT_PROBE_DISCOVERABLE}, NULL, CLI_F_BREDR},
+    {{"page-discoverable", required_argument, NULL, OPT_PAGE_DISCOVERABLE}, NULL, CLI_F_BREDR},
+    {{"discover-interval", required_argument, NULL, OPT_DISCOVER_INTERVAL}, NULL, CLI_F_BREDR},
+    {{"hci", optional_argument, NULL, OPT_HCI}, NULL, CLI_F_BREDR},
     {{"enforce-crc", required_argument, NULL, OPT_ENFORCE_CRC}, NULL, CLI_F_LE},
+    {{"le-phy", required_argument, NULL, OPT_LE_PHY}, NULL, CLI_F_LE},
     {{"version", no_argument, NULL, 'V'}, "V", 0u},
     {{"help", no_argument, NULL, 'h'}, "h", 0u},
 };
@@ -134,6 +151,15 @@ int cli_parse_ac_errors(const char *arg, unsigned int *out)
     return parse_uint_range(arg, 0u, CLI_MAX_AC_ERRORS, out);
 }
 
+int cli_parse_hci(const char *arg, int *out)
+{
+    int dev = hci_parse_dev(arg);
+    if (dev < 0 || !out)
+        return -1;
+    *out = dev;
+    return 0;
+}
+
 int cli_parse_on_off(const char *arg, bool *out)
 {
     const char *v = arg ? arg : "on";
@@ -145,6 +171,36 @@ int cli_parse_on_off(const char *arg, bool *out)
         *out = false;
     else
         return -1;
+    return 0;
+}
+
+int cli_parse_le_phys(const char *arg, unsigned int *out)
+{
+    if (!arg || !out || !arg[0])
+        return -1;
+    unsigned int mask = 0u;
+    const char *p = arg;
+    while (*p)
+    {
+        const char *end = strchr(p, ',');
+        size_t n = end ? (size_t)(end - p) : strlen(p);
+        if (n == 2u && strncasecmp(p, "1m", 2u) == 0)
+            mask |= LE_PHY_MASK_1M;
+        else if (n == 2u && strncasecmp(p, "2m", 2u) == 0)
+            mask |= LE_PHY_MASK_2M;
+        else if (n == 5u && strncasecmp(p, "coded", 5u) == 0)
+            mask |= LE_PHY_MASK_CODED;
+        else if (n == 3u && strncasecmp(p, "all", 3u) == 0)
+            mask |= LE_PHY_MASK_ALL;
+        else
+            return -1;
+        if (!end)
+            break;
+        p = end + 1;
+        if (!*p)
+            return -1;   /* trailing comma */
+    }
+    *out = mask;
     return 0;
 }
 
@@ -216,6 +272,8 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
                    "Replay as fast as consumers allow, never drop (default: realtime)");
         usage_line("--pfb-threads <n>",
                    "PFB channelizer worker threads (default: auto from sample rate)");
+        usage_line("--export-devices <file>",
+                   "Write the device list when the session ends (.json: JSON, else CSV)");
     }
     if (f & (CLI_F_LAP | CLI_F_BREDR))
     {
@@ -227,12 +285,33 @@ void cli_print_usage(const cli_mode_t *mode, const char *prog)
             usage_line("--ac-errors N", "Max access-code bit errors (default: 0, strict)");
             usage_line("--full-clock-solving on|off",
                        "Recover each piconet's full clock and AFH map from its hops (default: on)");
+            usage_line("--probe-names on|off",
+                       "Ask each central for its name over a local Bluetooth adapter "
+                       "once its UAP is known (no privileges needed; default: off)");
+            usage_line("--probe-extended-info on|off",
+                       "Also read each central's LMP version, manufacturer and features "
+                       "(needs root/CAP_NET_RAW; prompts via polkit; default: off)");
+            usage_line("--probe-discoverable on|off",
+                       "While no probe is due, scan (HCI inquiry) for discoverable "
+                       "devices: name, class and RSSI from their responses (no "
+                       "privileges needed; default: off)");
+            usage_line("--page-discoverable on|off",
+                       "Also run --probe-names / --probe-extended-info on found "
+                       "devices, which pages them (default: off: a device only the "
+                       "inquiry found is never paged, so it is not put in a "
+                       "piconet)");
+            usage_line("--discover-interval S",
+                       "Seconds between inquiries: 10, 30, 60, 120 or 300 (default: 30)");
+            usage_line("--hci [hciN]",
+                       "Adapter for the probes (default: hci0); bare --hci lists adapters");
         }
     }
     if (f & CLI_F_LE)
     {
         fprintf(stderr, "\nLE Options:\n");
         usage_line("--enforce-crc on|off", "Drop LE frames whose CRC fails (default: on)");
+        usage_line("--le-phy LIST",
+                   "LE PHYs to decode: comma list of 1m, 2m, coded, or all (default: all)");
     }
     fprintf(stderr, "\nOther Options:\n");
     usage_line("-V, --version", "Print version and exit");
@@ -248,7 +327,9 @@ void cli_opts_defaults(const cli_mode_t *mode, cli_opts_t *opts)
     memset(opts, 0, sizeof(*opts));
     opts->view = APP_OUTPUT_MODE_SUMMARY;
     opts->enforce_crc = true;
+    opts->le_phys = LE_PHY_MASK_ALL;
     opts->full_clock_solving = true;
+    opts->discover_interval_s = SESSION_DISCOVER_INTERVAL_DEFAULT_S;
     if (mode->features & CLI_F_LE_WINDOW)
     {
         opts->channels = session_default_ble_count(dtype);
@@ -349,6 +430,11 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
         case 'g':
             o->gain_raw = optarg;
             break;
+        case OPT_EXPORT_DEVICES:
+            if (!optarg || !optarg[0])
+                return bad_value(mode, prog, "--export-devices", optarg, "a file name");
+            o->export_devices = optarg;
+            break;
         case OPT_DEBUG:
             o->debug = true;
             break;
@@ -374,6 +460,55 @@ cli_parse_result_t cli_parse_args(const cli_mode_t *mode, int argc,
         case OPT_FULL_CLOCK:
             if (cli_parse_on_off(optarg, &o->full_clock_solving) != 0)
                 return bad_value(mode, prog, "--full-clock-solving", optarg, "on or off");
+            break;
+        case OPT_PROBE_NAMES:
+            if (cli_parse_on_off(optarg, &o->probe_names) != 0)
+                return bad_value(mode, prog, "--probe-names", optarg, "on or off");
+            break;
+        case OPT_PROBE_EXTENDED:
+            if (cli_parse_on_off(optarg, &o->probe_extended) != 0)
+                return bad_value(mode, prog, "--probe-extended-info", optarg, "on or off");
+            break;
+        case OPT_PROBE_DISCOVERABLE:
+            if (cli_parse_on_off(optarg, &o->probe_discoverable) != 0)
+                return bad_value(mode, prog, "--probe-discoverable", optarg, "on or off");
+            break;
+        case OPT_PAGE_DISCOVERABLE:
+            if (cli_parse_on_off(optarg, &o->page_discoverable) != 0)
+                return bad_value(mode, prog, "--page-discoverable", optarg,
+                                 "on or off");
+            break;
+        case OPT_DISCOVER_INTERVAL:
+        {
+            char *end = NULL;
+            unsigned long v = strtoul(optarg, &end, 10);
+            if (!end || end == optarg || *end != '\0' || v > 100000ul ||
+                !session_discover_interval_valid((unsigned int)v))
+                return bad_value(mode, prog, "--discover-interval", optarg,
+                                 "10, 30, 60, 120 or 300");
+            o->discover_interval_s = (unsigned int)v;
+            break;
+        }
+        case OPT_HCI:
+        {
+            /* Optional argument: take a spaced value as -d does; none at
+             * all lists the adapters. */
+            const char *arg = optarg;
+            if (!arg && optind < argc && argv[optind][0] != '-')
+                arg = argv[optind++];
+            if (!arg)
+            {
+                o->list_hci = true;
+                break;
+            }
+            if (cli_parse_hci(arg, &o->hci_dev) != 0)
+                return bad_value(mode, prog, "--hci", arg, "an adapter, e.g. hci0");
+            break;
+        }
+        case OPT_LE_PHY:
+            if (cli_parse_le_phys(optarg, &o->le_phys) != 0)
+                return bad_value(mode, prog, "--le-phy", optarg,
+                                 "a comma list of 1m, 2m, coded, all");
             break;
         case OPT_ENFORCE_CRC:
             if (cli_parse_on_off(optarg, &o->enforce_crc) != 0)

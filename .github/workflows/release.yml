@@ -47,6 +47,13 @@ jobs:
         run: |
           sudo bash packaging/build-bladerf-linux.sh --prefix /opt/bladerf
 
+      - name: Build libbirriasdr from source
+        # BirriaSDR (MT7921AU Wi-Fi dongle as an SDR) has no distro package;
+        # the pinned commit carries the 240 KiB USB aggregation that makes
+        # 80 Msps gap-free (see packaging/build-birriasdr-linux.sh).
+        run: |
+          sudo bash packaging/build-birriasdr-linux.sh --prefix /opt/birriasdr
+
       - name: Install Qt 6.8.0
         run: |
           python3 -m venv /tmp/qt-venv
@@ -63,11 +70,12 @@ jobs:
         # codegen (keeping AVX2 and below) so the release runs on AVX2-capable
         # x86-64 / NEON ARM hardware.
         run: |
-          export PKG_CONFIG_PATH="/opt/bladerf/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export PKG_CONFIG_PATH="/opt/bladerf/lib/pkgconfig:/opt/birriasdr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S . -B build \
-            -DCMAKE_PREFIX_PATH="/opt/bladerf;/opt/Qt/6.8.0/${{ matrix.qt_arch }}" \
+            -DCMAKE_PREFIX_PATH="/opt/bladerf;/opt/birriasdr;/opt/Qt/6.8.0/${{ matrix.qt_arch }}" \
             -DBUILD_GUI=ON \
             -DENABLE_BLADERF=ON \
+            -DENABLE_BIRRIASDR=ON \
             -DSUPERTOOTH_PORTABLE=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DSUPERTOOTH_VERSION=${{ github.ref_name }}
@@ -106,8 +114,21 @@ jobs:
           HOMEBREW_NO_INSTALL_UPGRADE: "1"
           HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
-          brew install --quiet cmake pkg-config hackrf libusb ncurses qt@6
-          echo "$(brew --prefix qt@6)/bin" >> "$GITHUB_PATH"
+          brew install --quiet cmake pkg-config hackrf libusb ncurses
+
+      - name: Install Qt 6.8.0
+        # Same Qt series and modules as the Linux job, from Qt's own
+        # prebuilt packages (aqtinstall) rather than Homebrew's qt@6: that
+        # is all of Qt, so macdeployqt spent ~13 minutes scanning and
+        # deploying QML plugins the app never loads.
+        run: |
+          python3 -m venv "$RUNNER_TEMP/aqt-venv"
+          "$RUNNER_TEMP/aqt-venv/bin/pip" install --quiet aqtinstall==3.3.0
+          "$RUNNER_TEMP/aqt-venv/bin/aqt" install-qt mac desktop 6.8.0 clang_64 \
+            -m qtgraphs qtquick3d qtquicktimeline qtshadertools \
+            -O "$RUNNER_TEMP/Qt"
+          echo "QT_PREFIX=$RUNNER_TEMP/Qt/6.8.0/macos" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/Qt/6.8.0/macos/bin" >> "$GITHUB_PATH"
 
       - name: Build libbladeRF from source
         # Same firmware-framing reason as the Linux job: Homebrew's libbladerf
@@ -118,21 +139,34 @@ jobs:
         run: |
           sudo bash packaging/build-bladerf-macos.sh --prefix /opt/bladerf
 
+      - name: Build libbirriasdr from source
+        # No Homebrew formula; bundle-macos.sh vendors the dylib from
+        # /opt/birriasdr (see packaging/build-birriasdr-macos.sh).
+        run: |
+          sudo bash packaging/build-birriasdr-macos.sh --prefix /opt/birriasdr
+
       - name: Configure
         # liquid-dsp is statically vendored via FetchContent (v1.8.3,
         # LOGGING_LEVEL=error); SUPERTOOTH_PORTABLE=ON suppresses AVX512/AMX
         # codegen (keeping AVX2 and below) for a portable release binary.
         run: |
-          export PKG_CONFIG_PATH="/opt/bladerf/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export PKG_CONFIG_PATH="/opt/bladerf/lib/pkgconfig:/opt/birriasdr/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
           cmake -S . -B build \
-            -DCMAKE_PREFIX_PATH="/opt/bladerf;$(brew --prefix qt@6)" \
+            -DCMAKE_PREFIX_PATH="/opt/bladerf;/opt/birriasdr;$QT_PREFIX" \
             -DBUILD_GUI=ON \
             -DENABLE_BLADERF=ON \
+            -DENABLE_BIRRIASDR=ON \
             -DSUPERTOOTH_PORTABLE=ON \
             -DCMAKE_BUILD_TYPE=Release \
             -DSUPERTOOTH_VERSION=${{ github.ref_name }} \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DWrapOpenGL_AGL="-framework OpenGL"
+          # WrapOpenGL_AGL: Qt 6.8's FindWrapOpenGL links the AGL framework,
+          # which Xcode 26 SDKs no longer ship ("ld: framework 'AGL' not
+          # found"; fixed in Qt 6.9.2, and in 6.8 only in commercial
+          # releases). Presetting its find_library() result to OpenGL skips
+          # the search; linking OpenGL twice is harmless.
 
       - name: Build
         run: |
@@ -142,7 +176,7 @@ jobs:
         run: |
           bash packaging/bundle-macos.sh build \
             --version "${{ github.ref_name }}" \
-            --qt-prefix "$(brew --prefix qt@6)" \
+            --qt-prefix "$QT_PREFIX" \
             --output "./supertooth_macos_arm64.dmg"
 
       - name: Upload .dmg
@@ -154,6 +188,9 @@ jobs:
 
   release:
     needs: [build-deb, build-macos-arm64]
+    # Manual (workflow_dispatch) runs are dry runs: build and upload the
+    # packages as workflow artifacts, but publish a release only for tags.
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -6,12 +6,17 @@ usage() {
 Usage: $0 <build-dir> --version <ver> --qt-prefix <path> --output <deb-path>
 
 Build a vendor .deb for supertooth.  Bundles both binaries plus Qt 6.8
-and radio library dependencies (hackrf, bladeRF) inside the
+and radio library dependencies (hackrf, bladeRF, BirriaSDR) inside the
 package under /opt/supertooth. liquid-dsp is statically linked and is
 not bundled.
 
 Layout:
   /opt/supertooth/bin/      supertooth (CLI) + supertooth-desktop (GUI), qt.conf
+  /opt/supertooth/libexec/  supertooth-hci-helper (Active Info, run via pkexec)
+                            supertooth-radio-helper (BirriaSDR takeover, pkexec)
+  /usr/share/polkit-1/actions/io.supertooth.{hci,radio}-helper.policy
+  /usr/share/polkit-1/rules.d/60-supertooth.rules   (supertooth group: no password)
+  /usr/lib/udev/rules.d/60-supertooth-birria.rules  (BirriaSDR USB access)
   /opt/supertooth/lib/      bundled shared libraries (Qt, ICU, radio)
   /opt/supertooth/plugins/  Qt platform/imageformat/... plugins
   /opt/supertooth/qml/      QML modules
@@ -47,6 +52,8 @@ OUTPUT_DEB=""
 # default). The release builds libbladeRF >= 2.6.0 from source here because
 # distro packages predate the FX3 firmware v2.6.0 framing change.
 BLADERF_PREFIX="${BLADERF_PREFIX:-/opt/bladerf}"
+# libbirriasdr install prefix (packaging/build-birriasdr-linux.sh default).
+BIRRIA_PREFIX="${BIRRIA_PREFIX:-/opt/birriasdr}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -56,6 +63,7 @@ while [[ $# -gt 0 ]]; do
             echo "Warning: --liquid-prefix is deprecated and ignored (liquid-dsp is now statically linked)."
             shift 2 ;;
         --bladerf-prefix) BLADERF_PREFIX="$2"; shift 2 ;;
+        --birria-prefix) BIRRIA_PREFIX="$2"; shift 2 ;;
         --output) OUTPUT_DEB="$2"; shift 2 ;;
         --arch) ARCH="$2"; shift 2 ;;
         -*)
@@ -148,6 +156,9 @@ DESTDIR="$STAGING" cmake --install "$BUILD_DIR" --prefix /usr
 # only supertooth's own files (dpkg-deb packages the whole staging tree).
 echo "=== Purging vendored liquid-dsp install artifacts (statically linked) ==="
 find "$STAGING" -depth -iname '*liquid*' -exec rm -rf {} +
+# ...and the directories that held them (usr/include, usr/lib/cmake,
+# usr/lib/pkgconfig), which would otherwise ship empty.
+find "$STAGING" -mindepth 1 -depth -type d -empty -delete
 if find "$STAGING" -iname '*liquid*' | grep -q .; then
     echo "  ERROR: liquid artifacts remain in staging"
     exit 1
@@ -177,6 +188,43 @@ fi
 # points at /opt/supertooth/bin.
 mv "$STAGING/usr/bin/supertooth-desktop" "$BIN_DIR/supertooth-desktop"
 mv "$STAGING/usr/bin/supertooth" "$BIN_DIR/supertooth"
+
+# Privileged helpers: found by the apps at ../libexec relative to their
+# own directory, and run through pkexec. cmake --install staged their
+# polkit actions (exec.path = /usr/libexec/supertooth/...), the
+# 60-supertooth.rules polkit rule (supertooth group: no password) and the
+# BirriaSDR udev rule; point each action at the helper's new home.
+#   supertooth-hci-helper    Active Info Collection
+#   supertooth-radio-helper  BirriaSDR dongle takeover (-DENABLE_BIRRIASDR=ON)
+POLKIT_DIR="$STAGING/usr/share/polkit-1/actions"
+for helper in supertooth-hci-helper supertooth-radio-helper; do
+    HELPER_SRC="$STAGING/usr/libexec/supertooth/$helper"
+    policy="$POLKIT_DIR/io.supertooth.${helper#supertooth-}.policy"
+    if [[ -f "$HELPER_SRC" ]]; then
+        if [[ ! -f "$policy" ]]; then
+            echo "Error: $(basename "$policy") not staged by cmake --install"
+            exit 1
+        fi
+        mkdir -p "$OPT_ROOT/libexec"
+        mv "$HELPER_SRC" "$OPT_ROOT/libexec/$helper"
+        sed -i "s#/usr/libexec/supertooth/$helper#/opt/supertooth/libexec/$helper#" "$policy"
+        if ! grep -q "/opt/supertooth/libexec/$helper<" "$policy"; then
+            echo "Error: could not repoint exec.path in $(basename "$policy")"
+            exit 1
+        fi
+    else
+        rm -f "$policy"
+        if [[ "$helper" == supertooth-hci-helper ]]; then
+            echo "Warning: supertooth-hci-helper not staged; Active Info will be names-only"
+        fi
+    fi
+done
+rmdir "$STAGING/usr/libexec/supertooth" "$STAGING/usr/libexec" 2>/dev/null || true
+# The udev rule (plugdev may open the dongle over libusb) only matters
+# with the BirriaSDR backend.
+if [[ ! -f "$OPT_ROOT/libexec/supertooth-radio-helper" ]]; then
+    rm -f "$STAGING/usr/lib/udev/rules.d/60-supertooth-birria.rules"
+fi
 
 # CLI + GUI: plain symlinks into /usr/bin.
 ln -s /opt/supertooth/bin/supertooth "$STAGING/usr/bin/supertooth"
@@ -221,6 +269,9 @@ if [[ -d "$BLADERF_PREFIX/lib" ]]; then
 fi
 if [[ -d "$BLADERF_PREFIX/lib64" ]]; then
     SYSTEM_LIB_DIRS+=("$BLADERF_PREFIX/lib64")
+fi
+if [[ -d "$BIRRIA_PREFIX/lib" ]]; then
+    SYSTEM_LIB_DIRS+=("$BIRRIA_PREFIX/lib")
 fi
 
 resolve_lib() {
@@ -330,7 +381,8 @@ for binary in "${BINARIES[@]}"; do
         # Bundle remaining system libraries (+ custom bladeRF prefix)
         if [[ "$libpath" == /lib/* || "$libpath" == /usr/lib/* ||
               "$libpath" == "$QT_PREFIX"/* ||
-              "$libpath" == "$BLADERF_PREFIX"/* ]]; then
+              "$libpath" == "$BLADERF_PREFIX"/* ||
+              "$libpath" == "$BIRRIA_PREFIX"/* ]]; then
             copy_lib_with_symlinks "$libpath"
         fi
     done < <(ldd "$binary" 2>/dev/null || true)
@@ -404,7 +456,7 @@ fi
 echo "=== Copying QML modules ==="
 if [[ -d "$QT_PREFIX/qml" ]]; then
     mkdir -p "$QML_DIR"
-    for qml_mod in QtQuick QtQuick.2 QtQml QtQml.Models QtGraphs QtQuick3D; do
+    for qml_mod in QtCore QtQuick QtQuick.2 QtQml QtQml.Models QtGraphs QtQuick3D; do
         src="$QT_PREFIX/qml/$qml_mod"
         if [[ -d "$src" ]]; then
             cp -a "$src" "$QML_DIR/"
@@ -425,7 +477,7 @@ fi
 # NOTE: bladeRF soname uses capital RF (libbladeRF.so.2).
 # ------------------------------------------------------------------
 echo "=== Bundling radio library dependencies ==="
-for libpattern in libhackrf.so* 'libbladeRF.so*' libbladeRf.so* libbladerf.so*; do
+for libpattern in libhackrf.so* 'libbladeRF.so*' libbladeRf.so* libbladerf.so* 'libbirriasdr.so*'; do
     for dir in "${SYSTEM_LIB_DIRS[@]}"; do
         for libpath in "$dir/$libpattern"; do
             [[ -f "$libpath" ]] && copy_lib_with_symlinks "$libpath"
@@ -460,6 +512,7 @@ while IFS= read -r -d '' sofile; do
         if [[ "$libpath" == /lib/* || "$libpath" == /usr/lib/* ||
               "$libpath" == "$QT_PREFIX"/* ||
               "$libpath" == "$BLADERF_PREFIX"/* ||
+              "$libpath" == "$BIRRIA_PREFIX"/* ||
               "$libpath" == "$OPT_ROOT"/* ]]; then
             copy_lib_with_symlinks "$libpath"
         fi
@@ -548,12 +601,14 @@ Depends: libc6 (>= 2.35), libstdc++6 (>= 12), libgl1, libglx0
 Section: comm
 Priority: optional
 Homepage: https://github.com/daltoncox/supertooth
- Description: Supertooth is a C-based software-defined Bluetooth receiver that
-  captures and decodes BR/EDR and BLE packets using a HackRF SDR.
-  .
-  This package includes both applications:
-   - supertooth: multiplexed CLI (hybrid, ble, bredr, record)
-   - supertooth-desktop: Qt GUI application
+Description: Software-defined Bluetooth BR/EDR and LE receiver
+ Supertooth is a C-based software-defined Bluetooth receiver that
+ captures and decodes BR/EDR and BLE packets using a HackRF, bladeRF or
+ BirriaSDR (MT7921AU Wi-Fi dongle) receiver.
+ .
+ This package includes both applications:
+  - supertooth: multiplexed CLI (hybrid, ble, bredr, record)
+  - supertooth-desktop: Qt GUI application
 CONTROL
 
 cat > "$DEBIAN_DIR/postinst" << 'POSTINST'
@@ -564,6 +619,29 @@ set -e
 # libraries are private to supertooth and found via RPATH only.
 rm -f /etc/ld.so.conf.d/supertooth.conf
 ldconfig
+# Passwordless BirriaSDR takeover and extended device info: polkit lets
+# members of the supertooth group run the two helpers without a password
+# (60-supertooth.rules). Add the user who ran sudo to it.
+if ! getent group supertooth >/dev/null; then
+    addgroup --system supertooth >/dev/null 2>&1 || groupadd --system supertooth || true
+fi
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] && getent passwd "$SUDO_USER" >/dev/null; then
+    if ! id -nG "$SUDO_USER" | tr ' ' '\n' | grep -qx supertooth; then
+        usermod -aG supertooth "$SUDO_USER" || true
+        echo "supertooth: added $SUDO_USER to the supertooth group; log out and back in"
+        echo "            for passwordless BirriaSDR capture and extended device info."
+    fi
+else
+    echo "supertooth: for passwordless BirriaSDR capture and extended device info run"
+    echo "            sudo usermod -aG supertooth \$USER   (then log out and back in)"
+fi
+# BirriaSDR udev rule: apply to dongles already plugged in.
+if [ -f /usr/lib/udev/rules.d/60-supertooth-birria.rules ] && command -v udevadm >/dev/null; then
+    udevadm control --reload-rules || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=0e8d || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=3574 || true
+    udevadm trigger --subsystem-match=usb --attr-match=idVendor=0846 --attr-match=idProduct=9060 || true
+fi
 POSTINST
 chmod 755 "$DEBIAN_DIR/postinst"
 

@@ -1,0 +1,15 @@
+// Supertooth: members of the "supertooth" group run its two privileged
+// helpers without a password. Each action is pinned by its exec.path to one
+// installed helper binary, which only does its one job:
+//   io.supertooth.radio-helper  unbind/rebind the drivers of one MT7921AU
+//                               dongle (BirriaSDR capture)
+//   io.supertooth.hci-helper    remote name/version/feature queries on one
+//                               local Bluetooth adapter (extended info)
+// Join the group with: sudo usermod -aG supertooth $USER (then log in again).
+polkit.addRule(function (action, subject) {
+    if ((action.id == "io.supertooth.radio-helper" ||
+         action.id == "io.supertooth.hci-helper") &&
+        subject.isInGroup("supertooth")) {
+        return polkit.Result.YES;
+    }
+});

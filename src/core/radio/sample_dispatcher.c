@@ -135,6 +135,18 @@ static int sample_dispatcher_add_reader(sample_dispatcher_t *dispatcher,
     return 0;
 }
 
+const float complex *sample_reader_view_row(const sample_reader_t *reader,
+                                            int offset)
+{
+    if (!reader || !reader->view_held || reader->view_stride != 1u ||
+        reader->view_M == 0u)
+        return NULL;
+    const unsigned int M = reader->view_M;
+    const unsigned int frames = reader->view_held->num_samples / M;
+    const int r = (int)(reader->view_bin % M) + offset % (int)M + (int)M;
+    return &reader->view_held->samples[(size_t)((unsigned int)r % M) * frames];
+}
+
 static void sample_dispatcher_reset(sample_dispatcher_t *dispatcher);
 
 int sample_dispatcher_init(sample_dispatcher_t *dispatcher)

@@ -3,14 +3,29 @@ import QtQuick.Controls
 
 // Table header shared by the frame and device lists: one bold label per
 // entry of `columnModel` (a ListModel with title, width, hAlign and optional
-// role), drag-to-resize column boundaries, and an optional sort indicator.
-// The last column fills whatever is left of tableWidth. A clean click (not
+// role), drag-to-resize column boundaries (the boundaries right of a dragged
+// one shift with it), and an optional sort indicator. The last column fills
+// whatever is left of tableWidth; with `overflow` the table can be wider
+// (contentWidth) and the caller scrolls it. A clean click (not
 // on a boundary, no drag) emits columnClicked(index).
 Rectangle {
     id: header
 
     property ListModel columnModel
     property real tableWidth: 0
+    // Overflow: the table may be wider than tableWidth (the caller scrolls
+    // it). The last column then keeps at least its own width and columns
+    // can grow past the pane; without it everything fits in tableWidth.
+    property bool overflow: false
+    // Full table width: tableWidth, or more when overflowing.
+    readonly property real contentWidth: {
+        if (!columnModel || columnModel.count === 0) return tableWidth
+        if (!overflow) return tableWidth
+        var s = 0
+        for (var k = 0; k < columnModel.count; k++)
+            s += columnModel.get(k).width
+        return Math.max(tableWidth, s)
+    }
     property int minColWidth: 20
     property int handleHit: 6
     // Column role currently sorted on ("" = none) and its direction.
@@ -28,7 +43,7 @@ Rectangle {
             var s = 0
             for (var k = 0; k < columnModel.count - 1; k++)
                 s += columnModel.get(k).width
-            return Math.max(minColWidth, tableWidth - s)
+            return Math.max(minColWidth, contentWidth - s)
         }
         return columnModel.get(i).width
     }
@@ -73,30 +88,28 @@ Rectangle {
         if (best >= 0) {
             resizeIndex = best
             startX = mx
-            var w0 = columnModel.get(best).width
-            var w1 = best < columnModel.count - 2 ? columnModel.get(best + 1).width : 0
-            startWidths = [w0, w1]
+            startWidths = [columnModel.get(best).width]
         }
     }
 
-    // Drag the boundary: the neighbour column gives up the width (the last
-    // column absorbs it implicitly), never shrinking below minColWidth.
+    // Drag a boundary: only the column left of it changes width, and every
+    // boundary to its right moves with it. The last column fills what is
+    // left of tableWidth, so a column can grow until the last one is down
+    // to minColWidth (when the table is already over-full it can still
+    // shrink, just not grow). With overflow the table just gets wider.
     function applyResize(mx) {
         if (resizeIndex < 0) return
-        var dx = mx - startX
         var w0 = startWidths[0]
-        var newW = w0 + dx
-        if (newW < minColWidth) { newW = minColWidth; dx = minColWidth - w0 }
-        if (resizeIndex < columnModel.count - 2) {
-            var w1 = startWidths[1]
-            var newW1 = w1 - dx
-            if (newW1 < minColWidth) { newW1 = minColWidth; dx = w1 - minColWidth; newW = w0 + dx }
-            columnModel.setProperty(resizeIndex, "width", newW)
-            columnModel.setProperty(resizeIndex + 1, "width", newW1)
-        } else {
-            if (newW > tableWidth - minColWidth) newW = tableWidth - minColWidth
-            columnModel.setProperty(resizeIndex, "width", newW)
+        var newW = Math.max(minColWidth, w0 + (mx - startX))
+        var others = 0
+        for (var k = 0; k < columnModel.count - 1; k++)
+            if (k !== resizeIndex)
+                others += columnModel.get(k).width
+        if (!overflow) {
+            var maxW = tableWidth - others - minColWidth
+            newW = Math.min(newW, Math.max(maxW, w0))
         }
+        columnModel.setProperty(resizeIndex, "width", newW)
     }
 
     Repeater {

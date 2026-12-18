@@ -32,7 +32,12 @@
  *   - RssiRole      double; -999.0 sentinel means "no signal yet"
  *   - FirstSeenRole QDateTime; invalid means "never seen"
  *   - LastSeenRole  QDateTime; invalid means "never seen"
+ *   - PacketsSeenRole qulonglong: frames seen (LE: CRC failures included)
  *   - PacketRateRole int (packets/second, derived from the poll delta)
+ *   - AddressRole .. LmpVersionRole: QString, "" when unknown (optional
+ *     columns; sortable as text with empty values last)
+ *   - DiscoverableRole bool: a BR/EDR Central that answered an HCI inquiry
+ *                   (devices in no piconet are Type DISCOVERABLE instead)
  */
 class DeviceListModel : public QAbstractListModel
 {
@@ -43,6 +48,27 @@ class DeviceListModel : public QAbstractListModel
                    NOTIFY sortRoleNameChanged)
     Q_PROPERTY(Qt::SortOrder sortOrder READ sortOrder WRITE setSortOrder
                    NOTIFY sortOrderChanged)
+    // Filtering: the model keeps every polled row; `count` is the rows
+    // shown, `totalCount` all of them. Piconet members follow their
+    // connection row (a search hit on a member keeps its whole piconet).
+    Q_PROPERTY(int totalCount READ totalCount NOTIFY totalCountChanged)
+    Q_PROPERTY(QString filterText READ filterText WRITE setFilterText
+                   NOTIFY filterChanged)
+    Q_PROPERTY(bool showLeAdvertisers READ showLeAdvertisers
+                   WRITE setShowLeAdvertisers NOTIFY filterChanged)
+    Q_PROPERTY(bool showLeConnections READ showLeConnections
+                   WRITE setShowLeConnections NOTIFY filterChanged)
+    Q_PROPERTY(bool showBredrConnections READ showBredrConnections
+                   WRITE setShowBredrConnections NOTIFY filterChanged)
+    Q_PROPERTY(bool showBredrDiscoverable READ showBredrDiscoverable
+                   WRITE setShowBredrDiscoverable NOTIFY filterChanged)
+    // Hide rows not seen in the last N seconds (0 = off), measured from the
+    // newest row's last-seen time so replays and stopped sessions work.
+    Q_PROPERTY(int staleSeconds READ staleSeconds WRITE setStaleSeconds
+                   NOTIFY filterChanged)
+    // Paused: polls still update the full list (RSSI history, totalCount),
+    // but the shown rows stay frozen until resumed.
+    Q_PROPERTY(bool paused READ paused WRITE setPaused NOTIFY pausedChanged)
 
 public:
     enum Roles {
@@ -57,6 +83,20 @@ public:
         PacketsSeenRole,
         PacketRateRole,
         DeviceIdRole,
+        DiscoverableRole,
+        // Optional columns (hidden by default, see the column manager).
+        AddressRole,        // full BD_ADDR when known, else the core address
+        VendorRole,         // IEEE OUI vendor
+        DisplayNameRole,    // BLE local name / remote name
+        ManufacturerRole,
+        ServicesRole,
+        AddrTypeRole,       // BLE address type / adv subtype
+        TxPowerRole,        // "N dBm" or ""
+        DeviceClassRole,    // Class of Device
+        CrcInitRole,        // LE connection CRCInit ("0x..", "" otherwise)
+        ClockRole,          // BR/EDR piconet clock
+        PhyMixRole,
+        LmpVersionRole,
     };
     Q_ENUM(Roles)
 
@@ -68,6 +108,22 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     int count() const { return m_rows.size(); }
+    int totalCount() const { return m_all.size(); }
+
+    QString filterText() const { return m_filterText; }
+    void setFilterText(const QString &t);
+    bool showLeAdvertisers() const { return m_showLeAdv; }
+    void setShowLeAdvertisers(bool on);
+    bool showLeConnections() const { return m_showLeConn; }
+    void setShowLeConnections(bool on);
+    bool showBredrConnections() const { return m_showBredrConn; }
+    void setShowBredrConnections(bool on);
+    bool showBredrDiscoverable() const { return m_showBredrDisc; }
+    void setShowBredrDiscoverable(bool on);
+    int staleSeconds() const { return m_staleSeconds; }
+    void setStaleSeconds(int s);
+    bool paused() const { return m_paused; }
+    void setPaused(bool on);
 
     QString sortRoleName() const { return m_sortRoleName; }
     void setSortRoleName(const QString &name);
@@ -86,7 +142,7 @@ public:
     /// Replace the model contents with the polled entity list (4 Hz).
     Q_INVOKABLE void setRows(const QVariantList &rows);
 
-    /// Clear all rows (called when a new capture starts).
+    /// Clear all rows and resume (called when a new capture starts).
     Q_INVOKABLE void clear();
 
     Q_INVOKABLE QVariantList detailFor(int index) const;
@@ -95,18 +151,32 @@ public:
     /// Raw per-frame RSSI series (no longer collected; returns empty).
     Q_INVOKABLE QVariantList rssiRawSeriesFor(int index) const;
     Q_INVOKABLE qint64 firstFrameMsFor(int index) const;
+    /// BR/EDR packet types of row @p index as [{name, count}], every type
+    /// seen (piconet rows include "Unidentified": packets whose header was
+    /// not dewhitened yet), largest first. @p direction: 0 both,
+    /// 1 sent by the central, 2 sent by peripherals.
+    Q_INVOKABLE QVariantList packetTypesFor(int index, int direction) const;
+    /// Row @p index is a BR/EDR LT_ADDR row (a To/From split applies).
+    Q_INVOKABLE bool isLtAddrRow(int index) const;
+    /// Row @p index is a BR/EDR Central row (only what it sent is counted).
+    Q_INVOKABLE bool isCentralRow(int index) const;
 
 signals:
     void countChanged();
     void sortRoleNameChanged();
     void sortOrderChanged();
+    void totalCountChanged();
+    void filterChanged();
+    void pausedChanged();
 
 private:
     struct Row
     {
         qint64 id = 0;                  // stable per-session identity (backend entity id)
         QString proto;                  // "BR/EDR" / "LE"
-        QString addr;                   // core addr_str
+        QString addr;                   // core addr_str (BR/EDR: piconet 0xUULLLLLL)
+        QString bdaddr;                 // BR/EDR Central: full MAC-style address
+        QString oui;                    // its IEEE vendor, when the NAP is known
         QString device;                 // core label ("Central"/"LT_ADDR N"/...)
         QString addrType;               // BLE adv subtype / ""
         QString displayName;            // BLE local name (if any)
@@ -115,6 +185,7 @@ private:
         QString appearance;             // GAP appearance (if any)
         QString flags;                  // AD flags description (if any)
         QString deviceClass;            // Class of Device (if advertised)
+        QString codMajor, codMinor, codServices; // the same, split for detail
         int txPower = 0;                // AD Tx Power dBm
         int txPowerValid = 0;
 
@@ -136,6 +207,15 @@ private:
         QString afhMap;                 // 79 chars: '#' used, '.' unused, '?' unknown
         int afhUsed = 0;
         int afhUnused = 0;
+        QString phyMix;                 // header packets per PHY ("--": none)
+        QVariantList pktTypes;          // [{name, fromCentral, toCentral}]
+        int escoState = 0;              // BACKEND_ESCO_* (LT_ADDR rows)
+        int escoInterval = 0;           // eSCO interval in slots (0 unknown)
+
+        int discoverable = 0;           // answered an HCI inquiry
+        QString activeStatus;           // active info state ("" when off)
+        QString lmpVersion;             // "5.3 (0xc), subversion 0x283"
+        QVariantList lmpFeatures;       // [{page, hex, names}]
 
         // Kind, id, piconet linkage and tree flags for the shared
         // device-list rules (backend_device_*).
@@ -148,6 +228,8 @@ private:
     // its Central / LT_ADDR members beneath it) follow the core rules shared
     // with the CLI device table (backend_device_*).
     static QString typeLabelFor(const Row &r);
+    // Text of an optional column (role name as in roleNames()), "" if none.
+    static QString optionalText(const Row &r, const QString &roleName);
     static QString identifierLabelFor(const Row &r);
     static bool isPiconetConnection(const Row &r);
     static bool isPiconetMember(const Row &r);
@@ -164,14 +246,32 @@ private:
     void emitAllRowsChanged();
     void maybeResort();
     void rebuildLookup();
+    // Filtered copy of @p src (display order kept), tree flags assigned.
+    QVector<Row> visibleRows(const QVector<Row> &src) const;
+    bool categoryShown(const Row &r) const;
+    bool textMatches(const Row &r) const;
+    // Re-filter the current source (live list, or the paused snapshot)
+    // into m_rows through the incremental update path.
+    void publish();
+    void setFilterFlag(bool &flag, bool on);
 
     static constexpr int kMaxSeriesPoints = 600;   // ~600 s at 1 Hz
 
-    QVector<Row> m_rows;
+    QVector<Row> m_rows;                   // shown rows (filtered)
+    QVector<Row> m_all;                    // every polled row, sorted
+    QVector<Row> m_pausedAll;              // m_all when paused (filter source)
     QHash<qint64, int> m_rowById;          // stable device id -> display row
 
     QString m_sortRoleName = QStringLiteral("identifier");
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
+
+    QString m_filterText;
+    bool m_showLeAdv = true;
+    bool m_showLeConn = true;
+    bool m_showBredrConn = true;
+    bool m_showBredrDisc = true;
+    int m_staleSeconds = 0;
+    bool m_paused = false;
 };
 
 #endif // DEVICE_LIST_MODEL_H
