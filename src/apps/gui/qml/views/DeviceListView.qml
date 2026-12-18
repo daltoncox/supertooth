@@ -1,3 +1,4 @@
+import QtCore
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
@@ -15,7 +16,10 @@ Item {
     // chartRangeIndex (3 => "1 min") are already consistent; loadChart(-1) simply
     // applies them now via the same code path that runs on device selection, so there
     // is exactly one place responsible for axis layout across empty + active states.
-    Component.onCompleted: root.loadChart(-1)
+    Component.onCompleted: {
+        root.loadLayout()
+        root.loadChart(-1)
+    }
 
     property var deviceModel: null
 
@@ -135,7 +139,7 @@ Item {
     }
 
     // Render-layer formatting: deviceModel now exposes comparable values
-    // (double rssi, QDateTime lastSeen, int packetRate) so the proxy can
+    // (double rssi, QDateTime lastSeen, qulonglong packetsSeen, int packetRate) so the proxy can
     // sort them numerically; the visible string is built here.
     function formatCell(role, value) {
         if (value === undefined || value === null) return ""
@@ -156,6 +160,7 @@ Item {
             return formatCell("lastSeen", value)
         }
         if (role === "packetRate") return Number(value) + "/s"
+        if (role === "packetsSeen") return Number(value).toString()
         return String(value)
     }
 
@@ -368,16 +373,125 @@ Item {
         }
     }
 
-ListModel {
-        id: columns
-        // defaultOrder: 0 = Qt.AscendingOrder, 1 = Qt.DescendingOrder.
-        ListElement { title: "RSSI";         role: "rssi";        width: 70;  hAlign: 1; color: "#b5cea8"; sortable: false; defaultOrder: 1 }
-        ListElement { title: "Protocol";     role: "proto";       width: 80;  hAlign: 1; color: "#dcdcaa"; sortable: true;  defaultOrder: 0 }
-        ListElement { title: "Type";         role: "type";        width: 130;  hAlign: 1; color: "#c586c0"; sortable: true; defaultOrder: 0 }
-        ListElement { title: "Identifier";    role: "identifier";  width: 170; hAlign: 1; color: "#569cd6"; sortable: true; defaultOrder: 0 }
-         ListElement { title: "First Seen";    role: "firstSeen";   width: 120; hAlign: 1; color: "#cccccc"; sortable: true; defaultOrder: 0 }
-         ListElement { title: "Last Seen";     role: "lastSeen";    width: 120; hAlign: 1; color: "#cccccc"; sortable: true; defaultOrder: 0 }
-        ListElement { title: "Packet Rate";  role: "packetRate";  width: 100; hAlign: 1; color: "#9cdcfe"; sortable: false; defaultOrder: 1 }
+// Every column the table can show, in default order. `shown` is the
+    // default visibility; the user's order, visibility and widths live in
+    // layoutModel (saved in Settings) and `columns` holds the shown ones.
+    // defaultOrder: 0 = Qt.AscendingOrder, 1 = Qt.DescendingOrder.
+    readonly property var columnCatalog: [
+        { title: "RSSI",            role: "rssi",         width: 70,  hAlign: 1, color: "#b5cea8", sortable: false, defaultOrder: 1, shown: true },
+        { title: "Protocol",        role: "proto",        width: 80,  hAlign: 1, color: "#dcdcaa", sortable: true,  defaultOrder: 0, shown: true },
+        { title: "Type",            role: "type",         width: 130, hAlign: 1, color: "#c586c0", sortable: true,  defaultOrder: 0, shown: true },
+        { title: "Identifier",      role: "identifier",   width: 170, hAlign: 1, color: "#569cd6", sortable: true,  defaultOrder: 0, shown: true },
+        { title: "First Seen",      role: "firstSeen",    width: 120, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: true },
+        { title: "Last Seen",       role: "lastSeen",     width: 120, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: true },
+        { title: "Packets",         role: "packetsSeen",  width: 90,  hAlign: 1, color: "#9cdcfe", sortable: true,  defaultOrder: 1, shown: true },
+        { title: "Packet Rate",     role: "packetRate",   width: 100, hAlign: 1, color: "#9cdcfe", sortable: false, defaultOrder: 1, shown: true },
+        { title: "Address",         role: "address",      width: 150, hAlign: 1, color: "#569cd6", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Vendor",          role: "vendor",       width: 150, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Name",            role: "displayName",  width: 150, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Manufacturer",    role: "manufacturer", width: 150, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Services",        role: "services",     width: 200, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Address Type",    role: "addrType",     width: 110, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "TX Power",        role: "txPower",      width: 80,  hAlign: 1, color: "#b5cea8", sortable: true,  defaultOrder: 1, shown: false },
+        { title: "Class of Device", role: "deviceClass",  width: 160, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "CRC Init",        role: "crcInit",      width: 90,  hAlign: 1, color: "#ce9178", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "Clock",           role: "clock",        width: 110, hAlign: 1, color: "#ce9178", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "PHYs",            role: "phyMix",       width: 140, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false },
+        { title: "LMP Version",     role: "lmpVersion",   width: 180, hAlign: 1, color: "#cccccc", sortable: true,  defaultOrder: 0, shown: false }
+    ]
+
+    function catalogEntry(role) {
+        for (var i = 0; i < columnCatalog.length; i++)
+            if (columnCatalog[i].role === role) return columnCatalog[i]
+        return null
+    }
+
+    // User layout: every catalog column, in display order.
+    ListModel { id: layoutModel }
+    // Shown columns, as the header and rows render them.
+    ListModel { id: columns }
+
+    Settings {
+        id: columnSettings
+        category: "DeviceList"
+        property string columnLayout: ""
+    }
+
+    function setDefaultLayout() {
+        layoutModel.clear()
+        for (var i = 0; i < columnCatalog.length; i++) {
+            var c = columnCatalog[i]
+            layoutModel.append({ role: c.role, title: c.title, shown: c.shown, width: c.width })
+        }
+    }
+
+    // Saved layout merged with the catalog: unknown roles are dropped and
+    // columns added since the save are appended with their defaults.
+    function loadLayout() {
+        var saved = []
+        try { saved = JSON.parse(columnSettings.columnLayout || "[]") } catch (e) { saved = [] }
+        layoutModel.clear()
+        var seen = {}
+        for (var i = 0; i < saved.length; i++) {
+            var c = catalogEntry(saved[i].role)
+            if (!c || seen[c.role]) continue
+            seen[c.role] = true
+            var w = Number(saved[i].width)
+            layoutModel.append({ role: c.role, title: c.title, shown: saved[i].shown === true,
+                                 width: w >= minColWidth ? w : c.width })
+        }
+        for (var k = 0; k < columnCatalog.length; k++)
+            if (!seen[columnCatalog[k].role]) {
+                var d = columnCatalog[k]
+                layoutModel.append({ role: d.role, title: d.title, shown: d.shown, width: d.width })
+            }
+        var any = false
+        for (var j = 0; j < layoutModel.count; j++) any = any || layoutModel.get(j).shown
+        if (!any) setDefaultLayout()
+        applyLayout()
+    }
+
+    // Widths dragged in the header go back into the layout.
+    function syncWidths() {
+        for (var i = 0; i < columns.count; i++) {
+            var role = columns.get(i).role
+            for (var j = 0; j < layoutModel.count; j++)
+                if (layoutModel.get(j).role === role) {
+                    layoutModel.setProperty(j, "width", columns.get(i).width)
+                    break
+                }
+        }
+    }
+
+    function applyLayout() {
+        columns.clear()
+        for (var i = 0; i < layoutModel.count; i++) {
+            var l = layoutModel.get(i)
+            if (!l.shown) continue
+            var c = catalogEntry(l.role)
+            columns.append({ title: c.title, role: c.role, width: l.width, hAlign: c.hAlign,
+                             color: c.color, sortable: c.sortable, defaultOrder: c.defaultOrder })
+        }
+    }
+
+    function saveLayout() {
+        var out = []
+        for (var i = 0; i < layoutModel.count; i++) {
+            var l = layoutModel.get(i)
+            out.push({ role: l.role, shown: l.shown, width: l.width })
+        }
+        columnSettings.columnLayout = JSON.stringify(out)
+    }
+
+    // Save widths shortly after a header drag changes them.
+    Connections {
+        target: columns
+        function onDataChanged() { widthSaveTimer.restart() }
+    }
+    Timer {
+        id: widthSaveTimer
+        interval: 500
+        onTriggered: { root.syncWidths(); root.saveLayout() }
     }
 
     // Available chart time windows. Order must match the on-disk rangeModel below,
@@ -402,6 +516,37 @@ ListModel {
         exportNoun: qsTr("devices")
         onExportRequested: function (format) { root.exportRequested(format) }
 
+        actions: [
+            ToolButton {
+                id: columnsButton
+                Layout.fillHeight: true
+                font.pixelSize: 12
+                leftPadding: 10
+                rightPadding: 10
+                topPadding: 0
+                bottomPadding: 0
+                text: qsTr("Columns \u25BE")
+                contentItem: Label {
+                    text: columnsButton.text
+                    font: columnsButton.font
+                    color: "#cccccc"
+                    verticalAlignment: Text.AlignVCenter
+                    horizontalAlignment: Text.AlignHCenter
+                }
+                background: Rectangle {
+                    radius: 3
+                    color: columnManager.visible || columnsButton.pressed ? "#3a3a3d"
+                         : columnsButton.hovered ? "#2f2f32" : "transparent"
+                }
+                onClicked: {
+                    root.syncWidths()
+                    columnManager.x = columnsButton.mapToItem(root, 0, 0).x
+                    columnManager.y = toolbar.height
+                    columnManager.open()
+                }
+            }
+        ]
+
         Label {
             Layout.alignment: Qt.AlignVCenter
             readonly property int n: root.deviceModel ? root.deviceModel.count : 0
@@ -409,6 +554,14 @@ ListModel {
             font.pixelSize: 12
             color: "#9a9a9a"
         }
+    }
+
+    ColumnManager {
+        id: columnManager
+        parent: root
+        layoutModel: layoutModel
+        onLayoutEdited: { root.applyLayout(); root.saveLayout() }
+        onResetRequested: { root.setDefaultLayout(); root.applyLayout(); root.saveLayout() }
     }
 
     SplitView {
@@ -512,13 +665,12 @@ ListModel {
                         color: deviceListView.currentIndex === index ? "#094771" : (index % 2 === 0 ? "#1e1e1e" : "#252525")
                         clip: true
 
-                        // Column cells read live role values. The delegate's
-                        // role properties (rssi, proto, ...) are exposed in the
-                        // delegate scope, and this array binding re-evaluates
-                        // whenever any of them changes — so a dataChanged (e.g.
-                        // a BLE local name landing in Identifier) repaints the
-                        // row instead of showing a stale snapshot.
-                        property var cells: [rssi, proto, type, identifier, firstSeen, lastSeen, packetRate]
+                        // Cells read live role values by column role
+                        // (rowModel[role]); each binding tracks its role, so
+                        // a dataChanged (e.g. a BLE local name landing in
+                        // Identifier) repaints the row instead of showing a
+                        // stale snapshot, whatever order the columns are in.
+                        property var rowModel: model
 
                         // BR/EDR piconet tree state is encoded in the
                         // identifier prefix (├─/└─ child). The
@@ -526,7 +678,7 @@ ListModel {
                         // only reflects it with emphasis.
                         // All connections (BR/EDR with or without members,
                         // LE) render bold; members/standalone rows do not.
-                        property bool isConnection: String(cells[2]) === "CONN"
+                        property bool isConnection: String(rowModel.type) === "CONN"
                         // A piconet Central that answered an HCI inquiry.
                         property bool discoverableBadge: discoverable === true
 
@@ -547,7 +699,7 @@ ListModel {
                                 Label {
                                     anchors.fill: parent
                                     text: formatCell(columns.get(index).role,
-                                                     rowDelegate.cells[index])
+                                                     rowDelegate.rowModel[columns.get(index).role])
                                     color: columns.get(index).color
                                     horizontalAlignment: columns.get(index).hAlign
                                     verticalAlignment: Text.AlignVCenter

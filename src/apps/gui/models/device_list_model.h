@@ -32,7 +32,10 @@
  *   - RssiRole      double; -999.0 sentinel means "no signal yet"
  *   - FirstSeenRole QDateTime; invalid means "never seen"
  *   - LastSeenRole  QDateTime; invalid means "never seen"
+ *   - PacketsSeenRole qulonglong: frames seen (LE: CRC failures included)
  *   - PacketRateRole int (packets/second, derived from the poll delta)
+ *   - AddressRole .. LmpVersionRole: QString, "" when unknown (optional
+ *     columns; sortable as text with empty values last)
  *   - DiscoverableRole bool: a BR/EDR Central that answered an HCI inquiry
  *                   (devices in no piconet are Type DISCOVERABLE instead)
  */
@@ -60,6 +63,19 @@ public:
         PacketRateRole,
         DeviceIdRole,
         DiscoverableRole,
+        // Optional columns (hidden by default, see the column manager).
+        AddressRole,        // full BD_ADDR when known, else the core address
+        VendorRole,         // IEEE OUI vendor
+        DisplayNameRole,    // BLE local name / remote name
+        ManufacturerRole,
+        ServicesRole,
+        AddrTypeRole,       // BLE address type / adv subtype
+        TxPowerRole,        // "N dBm" or ""
+        DeviceClassRole,    // Class of Device
+        CrcInitRole,        // LE connection CRCInit ("0x..", "" otherwise)
+        ClockRole,          // BR/EDR piconet clock
+        PhyMixRole,
+        LmpVersionRole,
     };
     Q_ENUM(Roles)
 
@@ -172,6 +188,8 @@ private:
     // its Central / LT_ADDR members beneath it) follow the core rules shared
     // with the CLI device table (backend_device_*).
     static QString typeLabelFor(const Row &r);
+    // Text of an optional column (role name as in roleNames()), "" if none.
+    static QString optionalText(const Row &r, const QString &roleName);
     static QString identifierLabelFor(const Row &r);
     static bool isPiconetConnection(const Row &r);
     static bool isPiconetMember(const Row &r);

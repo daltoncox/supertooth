@@ -3,8 +3,9 @@ import QtQuick.Controls
 
 // Table header shared by the frame and device lists: one bold label per
 // entry of `columnModel` (a ListModel with title, width, hAlign and optional
-// role), drag-to-resize column boundaries, and an optional sort indicator.
-// The last column fills whatever is left of tableWidth. A clean click (not
+// role), drag-to-resize column boundaries (the boundaries right of a dragged
+// one shift with it), and an optional sort indicator. The last column fills
+// whatever is left of tableWidth. A clean click (not
 // on a boundary, no drag) emits columnClicked(index).
 Rectangle {
     id: header
@@ -73,30 +74,26 @@ Rectangle {
         if (best >= 0) {
             resizeIndex = best
             startX = mx
-            var w0 = columnModel.get(best).width
-            var w1 = best < columnModel.count - 2 ? columnModel.get(best + 1).width : 0
-            startWidths = [w0, w1]
+            startWidths = [columnModel.get(best).width]
         }
     }
 
-    // Drag the boundary: the neighbour column gives up the width (the last
-    // column absorbs it implicitly), never shrinking below minColWidth.
+    // Drag a boundary: only the column left of it changes width, and every
+    // boundary to its right moves with it. The last column fills what is
+    // left of tableWidth, so a column can grow until the last one is down
+    // to minColWidth (when the table is already over-full it can still
+    // shrink, just not grow).
     function applyResize(mx) {
         if (resizeIndex < 0) return
-        var dx = mx - startX
         var w0 = startWidths[0]
-        var newW = w0 + dx
-        if (newW < minColWidth) { newW = minColWidth; dx = minColWidth - w0 }
-        if (resizeIndex < columnModel.count - 2) {
-            var w1 = startWidths[1]
-            var newW1 = w1 - dx
-            if (newW1 < minColWidth) { newW1 = minColWidth; dx = w1 - minColWidth; newW = w0 + dx }
-            columnModel.setProperty(resizeIndex, "width", newW)
-            columnModel.setProperty(resizeIndex + 1, "width", newW1)
-        } else {
-            if (newW > tableWidth - minColWidth) newW = tableWidth - minColWidth
-            columnModel.setProperty(resizeIndex, "width", newW)
-        }
+        var newW = Math.max(minColWidth, w0 + (mx - startX))
+        var others = 0
+        for (var k = 0; k < columnModel.count - 1; k++)
+            if (k !== resizeIndex)
+                others += columnModel.get(k).width
+        var maxW = tableWidth - others - minColWidth
+        newW = Math.min(newW, Math.max(maxW, w0))
+        columnModel.setProperty(resizeIndex, "width", newW)
     }
 
     Repeater {

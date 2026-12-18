@@ -34,6 +34,18 @@ QHash<int, QByteArray> DeviceListModel::roleNames() const
         {PacketRateRole,  "packetRate"},
         {DeviceIdRole,    "deviceId"},
         {DiscoverableRole, "discoverable"},
+        {AddressRole,     "address"},
+        {VendorRole,      "vendor"},
+        {DisplayNameRole, "displayName"},
+        {ManufacturerRole, "manufacturer"},
+        {ServicesRole,    "services"},
+        {AddrTypeRole,    "addrType"},
+        {TxPowerRole,     "txPower"},
+        {DeviceClassRole, "deviceClass"},
+        {CrcInitRole,     "crcInit"},
+        {ClockRole,       "clock"},
+        {PhyMixRole,      "phyMix"},
+        {LmpVersionRole,  "lmpVersion"},
     };
 }
 
@@ -69,7 +81,39 @@ QVariant DeviceListModel::data(const QModelIndex &index, int role) const
     case DiscoverableRole:
         return r.discoverable != 0 && r.node.kind == BACKEND_KIND_BREDR_DEVICE &&
                r.node.lt_slot == BACKEND_LT_SLOT_CENTRAL;
+    default:
+        break;
     }
+    if (role >= AddressRole && role <= LmpVersionRole)
+        return optionalText(r, QString::fromUtf8(roleNames().value(role)));
+    return {};
+}
+
+QString DeviceListModel::optionalText(const Row &r, const QString &n)
+{
+    const auto known = [](const QString &v) {
+        return (v == QStringLiteral("--")) ? QString() : v;
+    };
+    if (n == QStringLiteral("address"))
+        return !r.bdaddr.isEmpty() ? r.bdaddr : r.addr;
+    if (n == QStringLiteral("vendor"))       return r.oui;
+    if (n == QStringLiteral("displayName"))  return r.displayName;
+    if (n == QStringLiteral("manufacturer")) return r.manufacturer;
+    if (n == QStringLiteral("services"))     return r.services;
+    if (n == QStringLiteral("addrType"))     return r.addrType;
+    if (n == QStringLiteral("txPower"))
+        return r.txPowerValid ? QString::number(r.txPower) + QStringLiteral(" dBm")
+                              : QString();
+    if (n == QStringLiteral("deviceClass"))  return r.deviceClass;
+    if (n == QStringLiteral("crcInit"))
+        return (r.proto == QStringLiteral("LE") &&
+                r.device == QStringLiteral("connection") && r.crcInitConfirmed)
+                   ? QStringLiteral("0x") +
+                         QStringLiteral("%1").arg(r.crcInit, 6, 16, QChar('0')).toUpper()
+                   : QString();
+    if (n == QStringLiteral("clock"))        return known(r.bredrClock);
+    if (n == QStringLiteral("phyMix"))       return known(r.phyMix);
+    if (n == QStringLiteral("lmpVersion"))   return r.lmpVersion;
     return {};
 }
 
@@ -175,7 +219,10 @@ void DeviceListModel::emitAllRowsChanged()
                      {RssiRole, ProtoRole, TypeRole, AddrRole, DeviceRole,
                       IdentifierRole, FirstSeenRole, LastSeenRole,
                       PacketsSeenRole, PacketRateRole, DeviceIdRole,
-                      DiscoverableRole});
+                      DiscoverableRole, AddressRole, VendorRole,
+                      DisplayNameRole, ManufacturerRole, ServicesRole,
+                      AddrTypeRole, TxPowerRole, DeviceClassRole, CrcInitRole,
+                      ClockRole, PhyMixRole, LmpVersionRole});
 }
 
 bool DeviceListModel::hasSameIds(const QVector<Row> &next) const
@@ -821,10 +868,24 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
         return cmpInt(a.lastSeenMs, b.lastSeenMs);
     if (m_sortRoleName == QStringLiteral("firstSeen"))
         return cmpInt(a.firstSeenMs, b.firstSeenMs);
+    if (m_sortRoleName == QStringLiteral("packetsSeen"))
+        return cmpInt(qint64(a.packetsSeen), qint64(b.packetsSeen));
     if (m_sortRoleName == QStringLiteral("packetRate"))
         return cmpInt(a.lastRate, b.lastRate);
+    if (m_sortRoleName == QStringLiteral("txPower"))
+    {
+        if (a.txPowerValid != b.txPowerValid)
+            return a.txPowerValid != 0;   // unknown last either way
+        return cmpInt(a.txPower, b.txPower);
+    }
 
-    return false;
+    // Optional text columns: case-insensitive, empty values last.
+    const QString ta = optionalText(a, m_sortRoleName);
+    const QString tb = optionalText(b, m_sortRoleName);
+    if (ta.isEmpty() != tb.isEmpty())
+        return !ta.isEmpty();
+    const int c = QString::compare(ta, tb, Qt::CaseInsensitive);
+    return asc ? c < 0 : c > 0;
 }
 
 void DeviceListModel::maybeResort()

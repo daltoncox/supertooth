@@ -63,6 +63,9 @@ int main(int argc, char *argv[])
 
     QGuiApplication app(argc, argv);
 
+    // Settings (column layouts) live under this name: QSettings needs one.
+    app.setOrganizationName(QStringLiteral("Supertooth"));
+    app.setOrganizationDomain(QStringLiteral("supertooth.io"));
     app.setApplicationVersion(QString::fromUtf8(backend_version()));
     app.setWindowIcon(QIcon(":/assets/icons/Supertooth_Squircle_1024x1024.png"));
     QPalette darkPalette;

@@ -2,15 +2,18 @@ import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
 
-// Thin strip above a page's table. Page items (a row count now, filters and
-// sorting later) go in the left slot as children; the right side holds an
-// "Export" button whose menu offers CSV and JSON for what the page shows.
+// Thin strip above a page's table. It starts with an "Export" button whose
+// menu offers CSV and JSON for what the page shows, then the page's
+// buttons (`actions`, e.g. Columns); page items given as children (a row
+// count now, filters later) sit right-aligned.
 // The Ctrl+E / Ctrl+Shift+E shortcuts belong to the menu's actions and are
 // live only while the page is shown, so each page can own the same keys.
 Rectangle {
     id: bar
 
     default property alias content: slot.data
+    // Page buttons, right after Export (e.g. Columns).
+    property alias actions: actionSlot.data
     property bool canExport: false
     property string exportNoun: qsTr("data")
     signal exportRequested(string format)
@@ -28,20 +31,10 @@ Rectangle {
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 10
-        anchors.rightMargin: 6
+        anchors.leftMargin: 6
+        anchors.rightMargin: 10
         anchors.bottomMargin: 1
         spacing: 8
-
-        RowLayout {
-            id: slot
-            Layout.fillHeight: true
-            spacing: 8
-        }
-
-        // A nested layout is only as wide as its items allow, so this
-        // takes the free space and keeps Export on the right.
-        Item { Layout.fillWidth: true }
 
         ToolButton {
             id: exportButton
@@ -74,6 +67,22 @@ Rectangle {
             ToolTip.visible: !bar.canExport && exportHover.hovered
             ToolTip.delay: 400
             ToolTip.text: qsTr("Start a capture to export %1").arg(bar.exportNoun)
+        }
+
+        RowLayout {
+            id: actionSlot
+            Layout.fillHeight: true
+            spacing: 2
+        }
+
+        // A nested layout is only as wide as its items allow, so this
+        // takes the free space and keeps the page items on the right.
+        Item { Layout.fillWidth: true }
+
+        RowLayout {
+            id: slot
+            Layout.fillHeight: true
+            spacing: 8
         }
     }
 
