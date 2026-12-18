@@ -14,6 +14,7 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
@@ -722,6 +723,114 @@ int device_export_json(FILE *f, const device_record_t *recs, size_t n,
  * Files
  * ---------------------------------------------------------------------------*/
 
+/* ---- TXT lists ------------------------------------------------------- */
+
+/* A BR/EDR row that names a piconet (or a discovered device) rather than a
+ * member of one: its LAP/UAP are the device's own. */
+static bool txt_bredr_owner(const device_record_t *r)
+{
+    if (!r->has_lap || r->inquiry)
+        return false;
+    if (r->kind == ENTITY_BREDR_CONNECTION || r->kind == ENTITY_BREDR_DISCOVERED)
+        return true;
+    return r->kind == ENTITY_BREDR_DEVICE && r->lt_slot == DEVICE_RECORD_LT_CENTRAL;
+}
+
+static bool txt_is_piconet_member(const device_record_t *r)
+{
+    return r->kind == ENTITY_BREDR_DEVICE && r->group_id != 0u &&
+           r->lt_slot != DEVICE_RECORD_LT_NONE;
+}
+
+/* Values already written (linear scan: lists are device-list sized). */
+typedef struct
+{
+    char (*vals)[DEVICE_RECORD_IDENT_LEN];
+    size_t n;
+} txt_seen_t;
+
+static bool txt_seen_add(txt_seen_t *seen, const char *v)
+{
+    for (size_t i = 0u; i < seen->n; i++)
+        if (strcmp(seen->vals[i], v) == 0)
+            return false;
+    snprintf(seen->vals[seen->n++], DEVICE_RECORD_IDENT_LEN, "%s", v);
+    return true;
+}
+
+int device_export_txt(FILE *f, const device_record_t *recs, size_t n,
+                      device_export_format_t fmt)
+{
+    if (fmt < DEVICE_EXPORT_TXT_IDENTIFIER || fmt > DEVICE_EXPORT_TXT_ADVA)
+        return -1;
+    txt_seen_t seen = { NULL, 0u };
+    if (n > 0u)
+    {
+        seen.vals = calloc(n, sizeof(*seen.vals));
+        if (!seen.vals)
+            return -1;
+    }
+
+    int rc = 0;
+    for (size_t i = 0u; i < n && rc == 0; i++)
+    {
+        const device_record_t *r = &recs[i];
+        char v[DEVICE_RECORD_IDENT_LEN];
+        v[0] = '\0';
+
+        switch (fmt)
+        {
+        case DEVICE_EXPORT_TXT_IDENTIFIER:
+            if (!txt_is_piconet_member(r) && !r->inquiry)
+                snprintf(v, sizeof(v), "%s", r->identifier);
+            break;
+        case DEVICE_EXPORT_TXT_BDADDR:
+            if (txt_bredr_owner(r) && r->uap_valid)
+            {
+                /* The NAP may be known on only one of a piconet's rows
+                 * (its Central): take it from any row with this LAP+UAP. */
+                bool nap_known = false;
+                uint16_t nap = 0u;
+                for (size_t j = 0u; j < n && !nap_known; j++)
+                {
+                    const device_record_t *o = &recs[j];
+                    if (o->has_lap && o->uap_valid && o->nap_known &&
+                        o->lap == r->lap && o->uap == r->uap)
+                    {
+                        nap_known = true;
+                        nap = o->nap;
+                    }
+                }
+                snprintf(v, sizeof(v), "%02X:%02X:%02X:%02X:%02X:%02X",
+                         nap_known ? (unsigned)(nap >> 8) : 0u,
+                         nap_known ? (unsigned)(nap & 0xFFu) : 0u, r->uap,
+                         (unsigned)((r->lap >> 16) & 0xFFu),
+                         (unsigned)((r->lap >> 8) & 0xFFu),
+                         (unsigned)(r->lap & 0xFFu));
+            }
+            break;
+        case DEVICE_EXPORT_TXT_LAP:
+            if (txt_bredr_owner(r))
+                snprintf(v, sizeof(v), "%02X:%02X:%02X",
+                         (unsigned)((r->lap >> 16) & 0xFFu),
+                         (unsigned)((r->lap >> 8) & 0xFFu),
+                         (unsigned)(r->lap & 0xFFu));
+            break;
+        case DEVICE_EXPORT_TXT_ADVA:
+            if (r->kind == ENTITY_BLE_DEVICE)
+                snprintf(v, sizeof(v), "%s", r->addr);
+            break;
+        default:
+            break;
+        }
+
+        if (v[0] && txt_seen_add(&seen, v) && fprintf(f, "%s\n", v) < 0)
+            rc = -1;
+    }
+    free(seen.vals);
+    return rc;
+}
+
 device_export_format_t device_export_format_for_path(const char *path)
 {
     size_t len = path ? strlen(path) : 0u;
@@ -770,7 +879,8 @@ int device_export_to_path(const char *path, device_export_format_t fmt,
 
     int rc = fmt == DEVICE_EXPORT_JSON
                  ? device_export_json(f, recs, n, version, now_epoch_ms())
-                 : device_export_csv(f, recs, n);
+             : fmt == DEVICE_EXPORT_CSV ? device_export_csv(f, recs, n)
+                                        : device_export_txt(f, recs, n, fmt);
     int saved = errno;
     if (fflush(f) != 0 || ferror(f))
     {

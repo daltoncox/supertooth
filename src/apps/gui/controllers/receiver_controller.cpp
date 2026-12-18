@@ -78,7 +78,19 @@ QString ReceiverController::exportDevices(const QUrl &file, const QString &forma
     const QString path = file.isLocalFile() ? file.toLocalFile() : file.toString();
     if (path.isEmpty())
         return tr("No file selected.");
-    const bool json = format.compare(QStringLiteral("json"), Qt::CaseInsensitive) == 0;
+    /* "csv", "json", or "txt-<field>" (one value per line). */
+    const QString f = format.toLower();
+    int backendFormat = BACKEND_EXPORT_CSV;
+    if (f == QStringLiteral("json"))
+        backendFormat = BACKEND_EXPORT_JSON;
+    else if (f == QStringLiteral("txt-identifier"))
+        backendFormat = BACKEND_EXPORT_TXT_IDENTIFIER;
+    else if (f == QStringLiteral("txt-bdaddr"))
+        backendFormat = BACKEND_EXPORT_TXT_BDADDR;
+    else if (f == QStringLiteral("txt-lap"))
+        backendFormat = BACKEND_EXPORT_TXT_LAP;
+    else if (f == QStringLiteral("txt-adva"))
+        backendFormat = BACKEND_EXPORT_TXT_ADVA;
 
     /* Running: this moment's list. Stopped: the list the session left. */
     backend_device_snapshot_t *fresh = nullptr;
@@ -94,8 +106,7 @@ QString ReceiverController::exportDevices(const QUrl &file, const QString &forma
     char err[512] = {0};
     const QByteArray native = QFile::encodeName(path);
     const int rc = backend_device_snapshot_export(
-        snap, native.constData(), json ? BACKEND_EXPORT_JSON : BACKEND_EXPORT_CSV,
-        err, sizeof(err));
+        snap, native.constData(), backendFormat, err, sizeof(err));
     const size_t count = backend_device_snapshot_count(snap);
     backend_device_snapshot_free(fresh);
     if (rc != 0)

@@ -48,6 +48,27 @@ class DeviceListModel : public QAbstractListModel
                    NOTIFY sortRoleNameChanged)
     Q_PROPERTY(Qt::SortOrder sortOrder READ sortOrder WRITE setSortOrder
                    NOTIFY sortOrderChanged)
+    // Filtering: the model keeps every polled row; `count` is the rows
+    // shown, `totalCount` all of them. Piconet members follow their
+    // connection row (a search hit on a member keeps its whole piconet).
+    Q_PROPERTY(int totalCount READ totalCount NOTIFY totalCountChanged)
+    Q_PROPERTY(QString filterText READ filterText WRITE setFilterText
+                   NOTIFY filterChanged)
+    Q_PROPERTY(bool showLeAdvertisers READ showLeAdvertisers
+                   WRITE setShowLeAdvertisers NOTIFY filterChanged)
+    Q_PROPERTY(bool showLeConnections READ showLeConnections
+                   WRITE setShowLeConnections NOTIFY filterChanged)
+    Q_PROPERTY(bool showBredrConnections READ showBredrConnections
+                   WRITE setShowBredrConnections NOTIFY filterChanged)
+    Q_PROPERTY(bool showBredrDiscoverable READ showBredrDiscoverable
+                   WRITE setShowBredrDiscoverable NOTIFY filterChanged)
+    // Hide rows not seen in the last N seconds (0 = off), measured from the
+    // newest row's last-seen time so replays and stopped sessions work.
+    Q_PROPERTY(int staleSeconds READ staleSeconds WRITE setStaleSeconds
+                   NOTIFY filterChanged)
+    // Paused: polls still update the full list (RSSI history, totalCount),
+    // but the shown rows stay frozen until resumed.
+    Q_PROPERTY(bool paused READ paused WRITE setPaused NOTIFY pausedChanged)
 
 public:
     enum Roles {
@@ -87,6 +108,22 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     int count() const { return m_rows.size(); }
+    int totalCount() const { return m_all.size(); }
+
+    QString filterText() const { return m_filterText; }
+    void setFilterText(const QString &t);
+    bool showLeAdvertisers() const { return m_showLeAdv; }
+    void setShowLeAdvertisers(bool on);
+    bool showLeConnections() const { return m_showLeConn; }
+    void setShowLeConnections(bool on);
+    bool showBredrConnections() const { return m_showBredrConn; }
+    void setShowBredrConnections(bool on);
+    bool showBredrDiscoverable() const { return m_showBredrDisc; }
+    void setShowBredrDiscoverable(bool on);
+    int staleSeconds() const { return m_staleSeconds; }
+    void setStaleSeconds(int s);
+    bool paused() const { return m_paused; }
+    void setPaused(bool on);
 
     QString sortRoleName() const { return m_sortRoleName; }
     void setSortRoleName(const QString &name);
@@ -105,7 +142,7 @@ public:
     /// Replace the model contents with the polled entity list (4 Hz).
     Q_INVOKABLE void setRows(const QVariantList &rows);
 
-    /// Clear all rows (called when a new capture starts).
+    /// Clear all rows and resume (called when a new capture starts).
     Q_INVOKABLE void clear();
 
     Q_INVOKABLE QVariantList detailFor(int index) const;
@@ -128,6 +165,9 @@ signals:
     void countChanged();
     void sortRoleNameChanged();
     void sortOrderChanged();
+    void totalCountChanged();
+    void filterChanged();
+    void pausedChanged();
 
 private:
     struct Row
@@ -206,14 +246,32 @@ private:
     void emitAllRowsChanged();
     void maybeResort();
     void rebuildLookup();
+    // Filtered copy of @p src (display order kept), tree flags assigned.
+    QVector<Row> visibleRows(const QVector<Row> &src) const;
+    bool categoryShown(const Row &r) const;
+    bool textMatches(const Row &r) const;
+    // Re-filter the current source (live list, or the paused snapshot)
+    // into m_rows through the incremental update path.
+    void publish();
+    void setFilterFlag(bool &flag, bool on);
 
     static constexpr int kMaxSeriesPoints = 600;   // ~600 s at 1 Hz
 
-    QVector<Row> m_rows;
+    QVector<Row> m_rows;                   // shown rows (filtered)
+    QVector<Row> m_all;                    // every polled row, sorted
+    QVector<Row> m_pausedAll;              // m_all when paused (filter source)
     QHash<qint64, int> m_rowById;          // stable device id -> display row
 
     QString m_sortRoleName = QStringLiteral("identifier");
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
+
+    QString m_filterText;
+    bool m_showLeAdv = true;
+    bool m_showLeConn = true;
+    bool m_showBredrConn = true;
+    bool m_showBredrDisc = true;
+    int m_staleSeconds = 0;
+    bool m_paused = false;
 };
 
 #endif // DEVICE_LIST_MODEL_H

@@ -3,7 +3,8 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Thin strip above a page's table. It starts with an "Export" button whose
-// menu offers CSV and JSON for what the page shows, then the page's
+// menu offers CSV and JSON for what the page shows (plus a TXT submenu of
+// single-field lists when the page sets `txtExports`), then the page's
 // buttons (`actions`, e.g. Columns); page items given as children (a row
 // count now, filters later) sit right-aligned.
 // The Ctrl+E / Ctrl+Shift+E shortcuts belong to the menu's actions and are
@@ -16,6 +17,9 @@ Rectangle {
     property alias actions: actionSlot.data
     property bool canExport: false
     property string exportNoun: qsTr("data")
+    // Optional "TXT" submenu: [{ text, format }], one entry per field the
+    // page can export as a plain list (exportRequested(format) on click).
+    property var txtExports: []
     signal exportRequested(string format)
 
     implicitHeight: 30
@@ -32,7 +36,7 @@ Rectangle {
     RowLayout {
         anchors.fill: parent
         anchors.leftMargin: 6
-        anchors.rightMargin: 10
+        anchors.rightMargin: 6
         anchors.bottomMargin: 1
         spacing: 8
 
@@ -102,4 +106,29 @@ Rectangle {
             onTriggered: bar.exportRequested("json")
         }
     }
+
+    // The TXT submenu exists only on pages that offer lists (added, not
+    // removed: removing a built submenu leaves a dangling delegate).
+    Component {
+        id: txtMenuComponent
+        CompactMenu {
+            id: txtMenu
+            title: qsTr("TXT")
+            enabled: bar.canExport && bar.visible
+
+            Instantiator {
+                model: bar.txtExports
+                delegate: Action {
+                    required property var modelData
+                    text: modelData.text
+                    enabled: bar.canExport && bar.visible
+                    onTriggered: bar.exportRequested(modelData.format)
+                }
+                onObjectAdded: function (index, object) { txtMenu.insertAction(index, object) }
+                onObjectRemoved: function (index, object) { txtMenu.removeAction(object) }
+            }
+        }
+    }
+    Component.onCompleted: if (bar.txtExports.length > 0)
+                               exportMenu.addMenu(txtMenuComponent.createObject(exportMenu))
 }

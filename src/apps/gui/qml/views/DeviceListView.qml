@@ -18,6 +18,7 @@ Item {
     // is exactly one place responsible for axis layout across empty + active states.
     Component.onCompleted: {
         root.loadLayout()
+        root.loadFilters()
         root.loadChart(-1)
     }
 
@@ -415,6 +416,73 @@ Item {
         id: columnSettings
         category: "DeviceList"
         property string columnLayout: ""
+        property bool showLeAdvertisers: true
+        property bool showLeConnections: true
+        property bool showBredrConnections: true
+        property bool showBredrDiscoverable: true
+        property int staleSeconds: 0
+    }
+
+    // Filter state lives in the model; the kind toggles and the stale
+    // window are saved (search text and Pause are not).
+    readonly property bool filtersActive: deviceModel
+        && (!deviceModel.showLeAdvertisers || !deviceModel.showLeConnections
+            || !deviceModel.showBredrConnections || !deviceModel.showBredrDiscoverable
+            || deviceModel.staleSeconds > 0)
+    readonly property int activeFilterCount: !deviceModel ? 0
+        : (deviceModel.showLeAdvertisers ? 0 : 1) + (deviceModel.showLeConnections ? 0 : 1)
+          + (deviceModel.showBredrConnections ? 0 : 1) + (deviceModel.showBredrDiscoverable ? 0 : 1)
+          + (deviceModel.staleSeconds > 0 ? 1 : 0)
+    readonly property bool anyFilter: filtersActive || searchField.text.length > 0
+
+    function loadFilters() {
+        if (!deviceModel) return
+        // Read every saved value first: each assignment below saves the
+        // model's whole filter state back (onFilterChanged).
+        var c = columnSettings
+        var saved = [c.showLeAdvertisers, c.showLeConnections, c.showBredrConnections,
+                     c.showBredrDiscoverable, c.staleSeconds]
+        deviceModel.showLeAdvertisers = saved[0]
+        deviceModel.showLeConnections = saved[1]
+        deviceModel.showBredrConnections = saved[2]
+        deviceModel.showBredrDiscoverable = saved[3]
+        deviceModel.staleSeconds = saved[4]
+    }
+
+    function clearFilters() {
+        searchField.text = ""
+        if (!deviceModel) return
+        deviceModel.filterText = ""
+        deviceModel.showLeAdvertisers = true
+        deviceModel.showLeConnections = true
+        deviceModel.showBredrConnections = true
+        deviceModel.showBredrDiscoverable = true
+        deviceModel.staleSeconds = 0
+    }
+
+    Connections {
+        target: root.deviceModel
+        function onFilterChanged() {
+            var m = root.deviceModel
+            columnSettings.showLeAdvertisers = m.showLeAdvertisers
+            columnSettings.showLeConnections = m.showLeConnections
+            columnSettings.showBredrConnections = m.showBredrConnections
+            columnSettings.showBredrDiscoverable = m.showBredrDiscoverable
+            columnSettings.staleSeconds = m.staleSeconds
+        }
+    }
+
+    // Search applies shortly after typing stops.
+    Timer {
+        id: searchTimer
+        interval: 150
+        onTriggered: if (root.deviceModel) root.deviceModel.filterText = searchField.text
+    }
+
+    Shortcut {
+        sequence: "Ctrl+F"
+        enabled: root.visible
+        onActivated: { searchField.forceActiveFocus(); searchField.selectAll() }
     }
 
     function setDefaultLayout() {
@@ -514,6 +582,12 @@ Item {
         anchors.top: parent.top
         canExport: root.canExport
         exportNoun: qsTr("devices")
+        txtExports: [
+            { text: qsTr("Identifiers…"), format: "txt-identifier" },
+            { text: qsTr("BD_ADDRs…"),    format: "txt-bdaddr" },
+            { text: qsTr("LAPs…"),        format: "txt-lap" },
+            { text: qsTr("AdvAs…"),       format: "txt-adva" }
+        ]
         onExportRequested: function (format) { root.exportRequested(format) }
 
         actions: [
@@ -539,26 +613,200 @@ Item {
                          : columnsButton.hovered ? "#2f2f32" : "transparent"
                 }
                 onClicked: {
+                    if (columnManager.visible) {
+                        columnManager.close()
+                        return
+                    }
                     root.syncWidths()
-                    columnManager.x = columnsButton.mapToItem(root, 0, 0).x
-                    columnManager.y = toolbar.height
                     columnManager.open()
+                }
+            },
+            ToolButton {
+                id: filtersButton
+                Layout.fillHeight: true
+                font.pixelSize: 12
+                leftPadding: 10
+                rightPadding: 10
+                topPadding: 0
+                bottomPadding: 0
+                text: root.activeFilterCount > 0
+                      ? qsTr("Filters (%1) \u25BE").arg(root.activeFilterCount)
+                      : qsTr("Filters \u25BE")
+                contentItem: Label {
+                    text: filtersButton.text
+                    font: filtersButton.font
+                    color: root.activeFilterCount > 0 ? "#3794ff" : "#cccccc"
+                    verticalAlignment: Text.AlignVCenter
+                    horizontalAlignment: Text.AlignHCenter
+                }
+                background: Rectangle {
+                    radius: 3
+                    color: filterPopup.visible || filtersButton.pressed ? "#3a3a3d"
+                         : filtersButton.hovered ? "#2f2f32" : "transparent"
+                }
+                onClicked: filterPopup.visible ? filterPopup.close() : filterPopup.open()
+            },
+            TextField {
+                id: searchField
+                Layout.preferredWidth: 200
+                Layout.preferredHeight: 22
+                Layout.alignment: Qt.AlignVCenter
+                Layout.leftMargin: 6
+                font.pixelSize: 12
+                leftPadding: 8
+                rightPadding: clearSearch.visible ? 22 : 8
+                topPadding: 0
+                bottomPadding: 0
+                verticalAlignment: TextInput.AlignVCenter
+                color: "#cccccc"
+                // Own placeholder: Material floats placeholderText above
+                // the field once text is typed.
+                Label {
+                    visible: searchField.text.length === 0
+                    anchors.left: parent.left
+                    anchors.leftMargin: searchField.leftPadding
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: qsTr("Search devices (Ctrl+F)")
+                    color: "#6a6a6a"
+                    font.pixelSize: 12
+                }
+                selectByMouse: true
+                background: Rectangle {
+                    radius: 3
+                    color: "#1e1e1e"
+                    border.color: searchField.activeFocus ? "#3794ff" : "#454545"
+                }
+                onTextChanged: searchTimer.restart()
+                Keys.onEscapePressed: {
+                    text = ""
+                    focus = false
+                }
+                Label {
+                    id: clearSearch
+                    visible: searchField.text.length > 0
+                    anchors.right: parent.right
+                    anchors.rightMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: "\u2715"
+                    color: clearSearchArea.containsMouse ? "#ffffff" : "#8a8a8a"
+                    font.pixelSize: 11
+                    MouseArea {
+                        id: clearSearchArea
+                        anchors.fill: parent
+                        anchors.margins: -4
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: searchField.text = ""
+                    }
                 }
             }
         ]
 
         Label {
+            id: clearFiltersLink
+            visible: root.anyFilter
+            Layout.alignment: Qt.AlignVCenter
+            text: qsTr("Clear filters")
+            font.pixelSize: 12
+            color: clearFiltersArea.containsMouse ? "#ffffff" : "#3794ff"
+            MouseArea {
+                id: clearFiltersArea
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.clearFilters()
+            }
+        }
+        Label {
             Layout.alignment: Qt.AlignVCenter
             readonly property int n: root.deviceModel ? root.deviceModel.count : 0
-            text: n === 1 ? qsTr("1 device") : qsTr("%1 devices").arg(n)
+            readonly property int total: root.deviceModel ? root.deviceModel.totalCount : 0
+            readonly property string noun: (n === total ? n : total) === 1 ? qsTr("device") : qsTr("devices")
+            text: (n === total ? qsTr("%1 %2").arg(n).arg(noun)
+                               : qsTr("%1 of %2 %3").arg(n).arg(total).arg(noun))
+                  + (root.deviceModel && root.deviceModel.paused ? qsTr(" \u00B7 paused") : "")
             font.pixelSize: 12
-            color: "#9a9a9a"
+            color: root.deviceModel && root.deviceModel.paused ? "#d7ba7d" : "#9a9a9a"
         }
+        // Freeze / resume the list. Icons are drawn (the pause glyph comes
+        // from a fallback font that sits higher than the label).
+        ToolButton {
+            id: pauseButton
+            readonly property bool paused: root.deviceModel ? root.deviceModel.paused : false
+            Layout.fillHeight: true
+            font.pixelSize: 12
+            leftPadding: 10
+            rightPadding: 10
+            topPadding: 0
+            bottomPadding: 0
+            text: paused ? qsTr("Resume") : qsTr("Pause")
+            contentItem: Item {
+                implicitWidth: pauseIcon.width + 6 + pauseLabel.implicitWidth
+                implicitHeight: pauseLabel.implicitHeight
+                Item {
+                    id: pauseIcon
+                    width: 9
+                    height: 10
+                    anchors.left: parent.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    readonly property color ink: pauseLabel.color
+                    // Pause: two bars.
+                    Rectangle { visible: !pauseButton.paused; x: 0; width: 3; height: parent.height; color: pauseIcon.ink }
+                    Rectangle { visible: !pauseButton.paused; x: 6; width: 3; height: parent.height; color: pauseIcon.ink }
+                    // Resume: a play triangle.
+                    Canvas {
+                        visible: pauseButton.paused
+                        anchors.fill: parent
+                        onPaint: {
+                            var ctx = getContext("2d")
+                            ctx.reset()
+                            ctx.fillStyle = pauseIcon.ink
+                            ctx.beginPath()
+                            ctx.moveTo(0, 0)
+                            ctx.lineTo(width, height / 2)
+                            ctx.lineTo(0, height)
+                            ctx.closePath()
+                            ctx.fill()
+                        }
+                        onVisibleChanged: requestPaint()
+                    }
+                }
+                Label {
+                    id: pauseLabel
+                    anchors.left: pauseIcon.right
+                    anchors.leftMargin: 6
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: pauseButton.text
+                    font: pauseButton.font
+                    color: pauseButton.paused ? "#ffffff" : "#cccccc"
+                }
+            }
+            background: Rectangle {
+                radius: 3
+                color: pauseButton.paused ? "#7a5a14"
+                     : pauseButton.pressed ? "#3a3a3d"
+                     : pauseButton.hovered ? "#2f2f32" : "transparent"
+            }
+            onClicked: if (root.deviceModel) root.deviceModel.paused = !paused
+        }
+    }
+
+    // Each popup is parented to its button and ignores presses on it
+    // (CloseOnPressOutsideParent), so clicking the button again closes it
+    // instead of closing on press and reopening on release.
+    DeviceFilterPopup {
+        id: filterPopup
+        parent: filtersButton
+        y: filtersButton.height
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+        model: root.deviceModel
     }
 
     ColumnManager {
         id: columnManager
-        parent: root
+        parent: columnsButton
+        y: columnsButton.height
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
         layoutModel: layoutModel
         onLayoutEdited: { root.applyLayout(); root.saveLayout() }
         onResetRequested: { root.setDefaultLayout(); root.applyLayout(); root.saveLayout() }

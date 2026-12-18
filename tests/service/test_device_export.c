@@ -1,6 +1,7 @@
 /* Device-list export (models/device_export.c) and record ordering
  * (service/device_records.c): CSV columns and quoting, the formula guard,
- * JSON typing / escaping / nested data, and the tmp + rename file path. */
+ * JSON typing / escaping / nested data, the one-field TXT lists, and the
+ * tmp + rename file path. */
 #define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
@@ -393,8 +394,106 @@ static void test_sort(void)
               (unsigned long long)r[i].id, (unsigned long long)want[i]);
 }
 
+static char *render_txt(device_export_format_t fmt, const device_record_t *r, size_t n)
+{
+    char *buf = NULL;
+    size_t len = 0u;
+    FILE *f = open_memstream(&buf, &len);
+    CHECK(device_export_txt(f, r, n, fmt) == 0, "txt writer %d failed", (int)fmt);
+    fclose(f);
+    return buf;
+}
+
+static void expect_txt(device_export_format_t fmt, const device_record_t *r, size_t n,
+                       const char *want)
+{
+    char *got = render_txt(fmt, r, n);
+    CHECK(got && strcmp(got, want) == 0, "txt %d:\n--- got\n%s--- want\n%s", (int)fmt,
+          got ? got : "(null)", want);
+    free(got);
+}
+
+/* One value per line, unique, in list order; BD_ADDRs per known LAP+UAP
+ * with the NAP from whichever row of that piconet knows it, else 00:00. */
+static void test_txt(void)
+{
+    device_record_t r[32];
+    size_t n = make_records(r);
+    snprintf(r[2].identifier, sizeof(r[2].identifier), "0x5A123456");
+    snprintf(r[3].identifier, sizeof(r[3].identifier), "Central");
+    snprintf(r[4].identifier, sizeof(r[4].identifier), "LT_ADDR 2");
+    snprintf(r[5].identifier, sizeof(r[5].identifier), "0x8E89BED6");
+
+    /* Piconet whose NAP is known on its Central only. */
+    uint64_t pic2 = ((uint64_t)DEVICE_RECORD_NS_BREDR << 32) | 20u;
+    r[n] = base(ENTITY_BREDR_CONNECTION, pic2, "BR/EDR");
+    r[n].group_id = pic2;
+    r[n].has_lap = true;
+    r[n].lap = 0xDCB71Fu;
+    r[n].uap = 0xF8u;
+    r[n].uap_valid = true;
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "0xF8DCB71F");
+    n++;
+    r[n] = base(ENTITY_BREDR_DEVICE, ((uint64_t)DEVICE_RECORD_NS_BREDR << 32) | 21u, "BR/EDR");
+    r[n].group_id = pic2;
+    r[n].lt_slot = DEVICE_RECORD_LT_CENTRAL;
+    r[n].has_lap = true;
+    r[n].lap = 0xDCB71Fu;
+    r[n].uap = 0xF8u;
+    r[n].uap_valid = true;
+    r[n].nap = 0x0452u;
+    r[n].nap_known = true;
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "Bose QC");
+    n++;
+    /* Piconet with no UAP yet: a LAP, but no BD_ADDR. */
+    r[n] = base(ENTITY_BREDR_CONNECTION, ((uint64_t)DEVICE_RECORD_NS_BREDR << 32) | 30u, "BR/EDR");
+    r[n].has_lap = true;
+    r[n].lap = 0x00ABCDu;
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "0x??00ABCD");
+    n++;
+    /* GIAC inquiry traffic: not a device. */
+    r[n] = base(ENTITY_BREDR_CONNECTION, ((uint64_t)DEVICE_RECORD_NS_BREDR << 32) | 31u, "BR/EDR");
+    r[n].has_lap = true;
+    r[n].lap = 0x9E8B33u;
+    r[n].inquiry = true;
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "0x009E8B33");
+    n++;
+    /* Discovered by inquiry: full address. */
+    r[n] = base(ENTITY_BREDR_DISCOVERED, ((uint64_t)DEVICE_RECORD_NS_BREDR << 32) | 32u, "BR/EDR");
+    r[n].has_lap = true;
+    r[n].lap = 0x445566u;
+    r[n].uap = 0x33u;
+    r[n].uap_valid = true;
+    r[n].nap = 0x1122u;
+    r[n].nap_known = true;
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "Speaker");
+    n++;
+    /* The same advertiser address twice (e.g. two subtypes). */
+    r[n] = base(ENTITY_BLE_DEVICE, ((uint64_t)DEVICE_RECORD_NS_LE << 32) | 40u, "LE");
+    snprintf(r[n].addr, sizeof(r[n].addr), "AA:BB:CC:DD:EE:01");
+    snprintf(r[n].identifier, sizeof(r[n].identifier), "=SUM(A1)");
+    n++;
+
+    expect_txt(DEVICE_EXPORT_TXT_IDENTIFIER, r, n,
+               "=SUM(A1)\n0x5A123456\n0x8E89BED6\n0xF8DCB71F\n0x??00ABCD\nSpeaker\n");
+    expect_txt(DEVICE_EXPORT_TXT_BDADDR, r, n,
+               "00:00:5A:12:34:56\n04:52:F8:DC:B7:1F\n11:22:33:44:55:66\n");
+    expect_txt(DEVICE_EXPORT_TXT_LAP, r, n,
+               "12:34:56\nDC:B7:1F\n00:AB:CD\n44:55:66\n");
+    expect_txt(DEVICE_EXPORT_TXT_ADVA, r, n,
+               "AA:BB:CC:DD:EE:01\nAA:BB:CC:DD:EE:02\n");
+
+    /* Empty list: empty file. */
+    expect_txt(DEVICE_EXPORT_TXT_LAP, r, 0u, "");
+    /* CSV / JSON are not TXT lists. */
+    FILE *f = fopen("/dev/null", "w");
+    CHECK(device_export_txt(f, r, n, DEVICE_EXPORT_CSV) == -1, "csv accepted as txt");
+    fclose(f);
+}
+
 int main(void)
 {
+    test_txt();
     test_csv();
     test_json();
     test_files();

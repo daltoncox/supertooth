@@ -7,9 +7,10 @@ import QtQuick.Layouts
 import Supertooth
 
 ApplicationWindow {
+    // Opens maximized; un-maximizing restores this size.
     width: 1200
     height: 800
-    visible: true
+    visibility: Window.Maximized
     title: qsTr("Supertooth")
     color: "grey"
 
@@ -26,20 +27,32 @@ ApplicationWindow {
     // then in the folder of the last export.
     FileDialog {
         id: exportDialog
+        // "csv", "json", or "txt-<field>" (a one-value-per-line list).
         property string format: "csv"
+        readonly property bool isTxt: format.indexOf("txt-") === 0
+        readonly property string suffix: isTxt ? "txt" : format
+        readonly property var txtNames: ({
+            "txt-identifier": "identifiers", "txt-bdaddr": "bdaddrs",
+            "txt-lap": "laps", "txt-adva": "advas" })
+        readonly property var txtTitles: ({
+            "txt-identifier": qsTr("Identifiers"), "txt-bdaddr": qsTr("BD_ADDRs"),
+            "txt-lap": qsTr("LAPs"), "txt-adva": qsTr("AdvAs") })
         fileMode: FileDialog.SaveFile
-        title: format === "json" ? qsTr("Export Devices as JSON")
+        title: isTxt ? qsTr("Export %1 as TXT").arg(txtTitles[format])
+             : format === "json" ? qsTr("Export Devices as JSON")
                                  : qsTr("Export Devices as CSV")
-        nameFilters: format === "json"
+        nameFilters: isTxt ? [qsTr("Text files (*.txt)"), qsTr("All files (*)")]
+                     : format === "json"
                      ? [qsTr("JSON files (*.json)"), qsTr("All files (*)")]
                      : [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
-        defaultSuffix: format
+        defaultSuffix: suffix
         currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
 
         function openFor(fmt) {
             format = fmt
             var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
-            selectedFile = currentFolder + "/supertooth-devices-" + stamp + "." + fmt
+            var what = isTxt ? txtNames[fmt] : "devices"
+            selectedFile = currentFolder + "/supertooth-" + what + "-" + stamp + "." + suffix
             open()
         }
 

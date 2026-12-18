@@ -179,7 +179,7 @@ QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &row
     /* Rows are rebuilt from scratch each poll: carry each entity's RSSI
      * history forward by stable id. */
     QHash<qint64, QVector<QPointF>> oldSeries;
-    for (const Row &r : m_rows)
+    for (const Row &r : m_all)
         oldSeries.insert(r.id, r.avgSeries);
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
 
@@ -207,7 +207,6 @@ QVector<DeviceListModel::Row> DeviceListModel::buildRows(const QVariantList &row
     if (!m_sortRoleName.isEmpty() && next.size() >= 2)
         std::stable_sort(next.begin(), next.end(),
                          [this](const Row &a, const Row &b) { return lessThan(a, b); });
-    assignTreeFlags(next);
     return next;
 }
 
@@ -346,7 +345,17 @@ void DeviceListModel::applyMembershipChange(const QVector<Row> &next)
 
 void DeviceListModel::setRows(const QVariantList &rows)
 {
-    const QVector<Row> next = buildRows(rows);
+    const int oldTotal = m_all.size();
+    m_all = buildRows(rows);
+    if (m_all.size() != oldTotal)
+        emit totalCountChanged();
+    if (!m_paused)
+        publish();
+}
+
+void DeviceListModel::publish()
+{
+    const QVector<Row> next = visibleRows(m_paused ? m_pausedAll : m_all);
 
     /* Emit the lightest signal that is correct:
      *   - same ids, same order  -> dataChanged    (delegates untouched)
@@ -363,6 +372,18 @@ void DeviceListModel::setRows(const QVariantList &rows)
 
 void DeviceListModel::clear()
 {
+    // A new capture starts live.
+    if (m_paused)
+    {
+        m_paused = false;
+        emit pausedChanged();
+    }
+    m_pausedAll.clear();
+    if (!m_all.isEmpty())
+    {
+        m_all.clear();
+        emit totalCountChanged();
+    }
     if (m_rows.isEmpty())
         return;
     beginResetModel();
@@ -370,6 +391,138 @@ void DeviceListModel::clear()
     m_rowById.clear();
     endResetModel();
     emit countChanged();
+}
+
+bool DeviceListModel::categoryShown(const Row &r) const
+{
+    switch (r.node.kind)
+    {
+    case BACKEND_KIND_BLE_DEVICE:
+        return m_showLeAdv;
+    case BACKEND_KIND_BLE_CONNECTION:
+        return m_showLeConn;
+    case BACKEND_KIND_BREDR_DISCOVERED:
+        return m_showBredrDisc;
+    case BACKEND_KIND_BREDR_DEVICE:
+    case BACKEND_KIND_BREDR_CONNECTION:
+    default:
+        return m_showBredrConn;
+    }
+}
+
+bool DeviceListModel::textMatches(const Row &r) const
+{
+    if (m_filterText.isEmpty())
+        return true;
+    const auto has = [this](const QString &s) {
+        return !s.isEmpty() && s.contains(m_filterText, Qt::CaseInsensitive);
+    };
+    return has(r.addr) || has(r.bdaddr) || has(r.displayName) || has(r.oui) ||
+           has(r.manufacturer) || has(r.device) || has(identifierLabelFor(r));
+}
+
+QVector<DeviceListModel::Row> DeviceListModel::visibleRows(const QVector<Row> &src) const
+{
+    qint64 newest = 0;
+    if (m_staleSeconds > 0)
+        for (const Row &r : src)
+            newest = qMax(newest, r.lastSeenMs);
+    const qint64 cutoff = newest - qint64(m_staleSeconds) * 1000;
+    const auto fresh = [&](const Row &r) {
+        return m_staleSeconds <= 0 || r.lastSeenMs >= cutoff;
+    };
+
+    /* Piconets stay whole: a connection is keyed by both its group id and
+     * its own id (members may carry either, see assign_tree_flags). A
+     * search hit on any member keeps the connection; a shown connection
+     * shows its (fresh) members whatever the search. */
+    QSet<quint64> connKeys, memberHits, shownConn;
+    for (const Row &r : src)
+    {
+        if (isPiconetConnection(r))
+        {
+            connKeys.insert(r.node.group_id);
+            connKeys.insert(r.node.id);
+        }
+        else if (isPiconetMember(r) && textMatches(r))
+            memberHits.insert(r.node.group_id);
+    }
+    for (const Row &r : src)
+    {
+        if (!isPiconetConnection(r) || !categoryShown(r) || !fresh(r))
+            continue;
+        if (textMatches(r) || memberHits.contains(r.node.group_id) ||
+            memberHits.contains(r.node.id))
+        {
+            shownConn.insert(r.node.group_id);
+            shownConn.insert(r.node.id);
+        }
+    }
+
+    QVector<Row> out;
+    out.reserve(src.size());
+    for (const Row &r : src)
+    {
+        bool show;
+        if (isPiconetConnection(r))
+            show = shownConn.contains(r.node.group_id);
+        else if (isPiconetMember(r) && connKeys.contains(r.node.group_id))
+            show = shownConn.contains(r.node.group_id) && fresh(r);
+        else
+            show = categoryShown(r) && fresh(r) && textMatches(r);
+        if (show)
+            out.append(r);
+    }
+    assignTreeFlags(out);
+    return out;
+}
+
+void DeviceListModel::setFilterFlag(bool &flag, bool on)
+{
+    if (flag == on)
+        return;
+    flag = on;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setFilterText(const QString &t)
+{
+    const QString v = t.trimmed();
+    if (v == m_filterText)
+        return;
+    m_filterText = v;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setShowLeAdvertisers(bool on) { setFilterFlag(m_showLeAdv, on); }
+void DeviceListModel::setShowLeConnections(bool on) { setFilterFlag(m_showLeConn, on); }
+void DeviceListModel::setShowBredrConnections(bool on) { setFilterFlag(m_showBredrConn, on); }
+void DeviceListModel::setShowBredrDiscoverable(bool on) { setFilterFlag(m_showBredrDisc, on); }
+
+void DeviceListModel::setStaleSeconds(int sec)
+{
+    sec = qMax(0, sec);
+    if (sec == m_staleSeconds)
+        return;
+    m_staleSeconds = sec;
+    emit filterChanged();
+    publish();
+}
+
+void DeviceListModel::setPaused(bool on)
+{
+    if (on == m_paused)
+        return;
+    m_paused = on;
+    if (on)
+        m_pausedAll = m_all;
+    else
+        m_pausedAll.clear();
+    emit pausedChanged();
+    if (!on)
+        publish();
 }
 
 namespace
@@ -890,6 +1043,9 @@ bool DeviceListModel::lessThan(const Row &a, const Row &b) const
 
 void DeviceListModel::maybeResort()
 {
+    const auto byColumn = [this](const Row &a, const Row &b) { return lessThan(a, b); };
+    std::stable_sort(m_all.begin(), m_all.end(), byColumn);
+    std::stable_sort(m_pausedAll.begin(), m_pausedAll.end(), byColumn);
     if (m_rows.size() < 2)
         return;
 

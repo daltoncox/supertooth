@@ -115,6 +115,9 @@ typedef void (*backend_row_fn)(const backend_row_t *row, void *user);
  * protocols, never 0, and exact as a double (QML numbers). */
 /** backend_entity_t.kind values the Qt side tests for (entity_kind_t). */
 #define BACKEND_KIND_BREDR_DEVICE     0
+#define BACKEND_KIND_BREDR_CONNECTION 1
+#define BACKEND_KIND_BLE_DEVICE       2
+#define BACKEND_KIND_BLE_CONNECTION   3
 #define BACKEND_KIND_BREDR_DISCOVERED 4
 /** backend_entity_t.lt_slot of a piconet's Central row. */
 #define BACKEND_LT_SLOT_CENTRAL 255
@@ -532,6 +535,11 @@ size_t backend_session_poll_entities(backend_session_t *session,
 
 #define BACKEND_EXPORT_CSV  0 /**< every scalar field, one row per device */
 #define BACKEND_EXPORT_JSON 1 /**< everything, nested data included */
+/** Plain text, one unique value per line (device_export.h DEVICE_EXPORT_TXT_*). */
+#define BACKEND_EXPORT_TXT_IDENTIFIER 2
+#define BACKEND_EXPORT_TXT_BDADDR     3 /**< NN:NN:UU:LL:LL:LL, NAP 00:00 unknown */
+#define BACKEND_EXPORT_TXT_LAP        4
+#define BACKEND_EXPORT_TXT_ADVA       5
 
 typedef struct backend_device_snapshot backend_device_snapshot_t;
 

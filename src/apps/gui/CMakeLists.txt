@@ -65,6 +65,7 @@ qt_add_qml_module(appSupertooth
         qml/components/CompactMenu.qml
         qml/components/PageToolbar.qml
         qml/components/ColumnManager.qml
+        qml/components/DeviceFilterPopup.qml
         qml/views/FrameListView.qml
         qml/views/DeviceListView.qml
         qml/views/ConfigView.qml

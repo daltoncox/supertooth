@@ -1581,11 +1581,18 @@ int backend_device_snapshot_export(const backend_device_snapshot_t *snap,
             snprintf(err, errcap, "no devices to export");
         return -1;
     }
-    return device_export_to_path(path,
-                                 format == BACKEND_EXPORT_JSON ? DEVICE_EXPORT_JSON
-                                                               : DEVICE_EXPORT_CSV,
-                                 snap->recs, snap->count, supertooth_get_version(),
-                                 err, errcap);
+    device_export_format_t fmt;
+    switch (format)
+    {
+    case BACKEND_EXPORT_JSON:           fmt = DEVICE_EXPORT_JSON; break;
+    case BACKEND_EXPORT_TXT_IDENTIFIER: fmt = DEVICE_EXPORT_TXT_IDENTIFIER; break;
+    case BACKEND_EXPORT_TXT_BDADDR:     fmt = DEVICE_EXPORT_TXT_BDADDR; break;
+    case BACKEND_EXPORT_TXT_LAP:        fmt = DEVICE_EXPORT_TXT_LAP; break;
+    case BACKEND_EXPORT_TXT_ADVA:       fmt = DEVICE_EXPORT_TXT_ADVA; break;
+    default:                            fmt = DEVICE_EXPORT_CSV; break;
+    }
+    return device_export_to_path(path, fmt, snap->recs, snap->count,
+                                 supertooth_get_version(), err, errcap);
 }
 
 const char *backend_version(void)

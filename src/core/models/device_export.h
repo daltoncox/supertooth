@@ -1,6 +1,7 @@
 /**
  * @file models/device_export.h
- * @brief Write device-list records (models/device_record.h) as CSV or JSON.
+ * @brief Write device-list records (models/device_record.h) as CSV, JSON or
+ *        a plain-text list of one field (TXT).
  *
  * CSV: one header row, then one row per record with every scalar field
  * (RFC 4180 quoting, UTF-8, empty cell = unknown / not applicable). Text
@@ -29,6 +30,15 @@ typedef enum
 {
     DEVICE_EXPORT_CSV = 0,
     DEVICE_EXPORT_JSON = 1,
+    /* Plain text, one value per line, unique, in device-list order. */
+    DEVICE_EXPORT_TXT_IDENTIFIER = 2, /**< identifier of every row except
+                                           piconet members and GIAC/LIAC
+                                           inquiry rows */
+    DEVICE_EXPORT_TXT_BDADDR = 3,     /**< "NN:NN:UU:LL:LL:LL" per known
+                                           LAP+UAP; NAP 00:00 if unknown */
+    DEVICE_EXPORT_TXT_LAP = 4,        /**< "LL:LL:LL" per BR/EDR LAP
+                                           (GIAC/LIAC rows left out) */
+    DEVICE_EXPORT_TXT_ADVA = 5,       /**< LE advertiser addresses */
 } device_export_format_t;
 
 #define DEVICE_EXPORT_FORMAT_NAME    "supertooth-devices"
@@ -45,6 +55,11 @@ int device_export_csv(FILE *f, const device_record_t *recs, size_t n);
  *  and @p exported_ms the export time in Unix epoch ms. */
 int device_export_json(FILE *f, const device_record_t *recs, size_t n,
                        const char *version, uint64_t exported_ms);
+
+/** Write @p n records to @p f as one of the DEVICE_EXPORT_TXT_* lists
+ *  (@p fmt). Returns 0, or -1 on a write error or a non-TXT format. */
+int device_export_txt(FILE *f, const device_record_t *recs, size_t n,
+                      device_export_format_t fmt);
 
 /**
  * Write @p n records to @p path in @p fmt: to "<path>.tmp" first, renamed
