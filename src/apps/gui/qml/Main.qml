@@ -7,6 +7,7 @@ import QtQuick.Layouts
 import Supertooth
 
 ApplicationWindow {
+    id: mainWindow
     // Opens maximized; un-maximizing restores this size.
     width: 1200
     height: 800
@@ -24,47 +25,59 @@ ApplicationWindow {
     }
 
     // Save dialog for a page toolbar's Export menu. Starts in Documents,
-    // then in the folder of the last export.
-    FileDialog {
-        id: exportDialog
-        // "csv", "json", or "txt-<field>" (a one-value-per-line list).
-        property string format: "csv"
-        readonly property bool isTxt: format.indexOf("txt-") === 0
-        readonly property string suffix: isTxt ? "txt" : format
-        readonly property var txtNames: ({
-            "txt-identifier": "identifiers", "txt-bdaddr": "bdaddrs",
-            "txt-lap": "laps", "txt-adva": "advas" })
-        readonly property var txtTitles: ({
-            "txt-identifier": qsTr("Identifiers"), "txt-bdaddr": qsTr("BD_ADDRs"),
-            "txt-lap": qsTr("LAPs"), "txt-adva": qsTr("AdvAs") })
-        fileMode: FileDialog.SaveFile
-        title: isTxt ? qsTr("Export %1 as TXT").arg(txtTitles[format])
-             : format === "json" ? qsTr("Export Devices as JSON")
-                                 : qsTr("Export Devices as CSV")
-        nameFilters: isTxt ? [qsTr("Text files (*.txt)"), qsTr("All files (*)")]
-                     : format === "json"
-                     ? [qsTr("JSON files (*.json)"), qsTr("All files (*)")]
-                     : [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
-        defaultSuffix: suffix
-        currentFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
+    // then in the folder of the last export. A fresh dialog is created for
+    // every export: a reused one (native/portal ones especially) keeps showing
+    // the previous suggested file name instead of the new timestamped one.
+    property url exportFolder: StandardPaths.writableLocation(StandardPaths.DocumentsLocation)
 
-        function openFor(fmt) {
-            format = fmt
-            var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
-            var what = isTxt ? txtNames[fmt] : "devices"
-            selectedFile = currentFolder + "/supertooth-" + what + "-" + stamp + "." + suffix
-            open()
-        }
+    Component {
+        id: exportDialogComponent
 
-        onAccepted: {
-            var file = selectedFile.toString()
-            currentFolder = file.substring(0, file.lastIndexOf("/"))
-            var err = receiverController.exportDevices(selectedFile, format)
-            if (err !== "") {
-                exportErrorDialog.text = err
-                exportErrorDialog.open()
+        FileDialog {
+            id: dlg
+            // "csv", "json", or "txt-<field>" (a one-value-per-line list).
+            property string format: "csv"
+            readonly property bool isTxt: format.indexOf("txt-") === 0
+            readonly property string suffix: isTxt ? "txt" : format
+            readonly property var txtTitles: ({
+                "txt-identifier": qsTr("Identifiers"), "txt-bdaddr": qsTr("BD_ADDRs"),
+                "txt-lap": qsTr("LAPs"), "txt-adva": qsTr("AdvAs") })
+            fileMode: FileDialog.SaveFile
+            title: isTxt ? qsTr("Export %1 as TXT").arg(txtTitles[format])
+                 : format === "json" ? qsTr("Export Devices as JSON")
+                                     : qsTr("Export Devices as CSV")
+            nameFilters: isTxt ? [qsTr("Text files (*.txt)"), qsTr("All files (*)")]
+                         : format === "json"
+                         ? [qsTr("JSON files (*.json)"), qsTr("All files (*)")]
+                         : [qsTr("CSV files (*.csv)"), qsTr("All files (*)")]
+            defaultSuffix: suffix
+
+            onAccepted: {
+                var file = selectedFile.toString()
+                exportFolder = file.substring(0, file.lastIndexOf("/"))
+                var err = receiverController.exportDevices(selectedFile, format)
+                if (err !== "") {
+                    exportErrorDialog.text = err
+                    exportErrorDialog.open()
+                }
+                destroy()
             }
+            onRejected: destroy()
         }
+    }
+
+    function openExportDialog(fmt) {
+        var names = { "txt-identifier": "identifiers", "txt-bdaddr": "bdaddrs",
+                      "txt-lap": "laps", "txt-adva": "advas" }
+        var isTxt = fmt.indexOf("txt-") === 0
+        var stamp = Qt.formatDateTime(new Date(), "yyyyMMdd-HHmmss")
+        var name = "supertooth-" + (isTxt ? names[fmt] : "devices") + "-" + stamp
+                   + "." + (isTxt ? "txt" : fmt)
+        var dlg = exportDialogComponent.createObject(mainWindow, {
+            "format": fmt,
+            "currentFolder": exportFolder,
+            "selectedFile": exportFolder + "/" + name })
+        dlg.open()
     }
 
     MessageDialog {
@@ -180,7 +193,7 @@ ApplicationWindow {
                 Layout.fillHeight: true
                 deviceModel: deviceListModel
                 canExport: receiverController.canExportDevices
-                onExportRequested: function (format) { exportDialog.openFor(format) }
+                onExportRequested: function (format) { openExportDialog(format) }
             }
             ConfigView {
                 id: configView
