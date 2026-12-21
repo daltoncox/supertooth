@@ -9,6 +9,8 @@
 #include <QPalette>
 #include <QLoggingCategory>
 #include <QIcon>
+#include <QFileInfo>
+#include <QStringList>
 #include "backend_api.h"
 
 static void print_usage(const char *argv0)
@@ -23,6 +25,36 @@ static void print_usage(const char *argv0)
             "-V, --version",
             "--debug");
 }
+
+#ifdef Q_OS_LINUX
+/* The package bundles its own Qt, so the desktop's Qt platform theme plugin
+ * (LXQt, KDE, GTK) cannot load and Qt Quick would show its generic in-app file
+ * dialog. The xdg-desktop-portal theme (bundled) reaches the desktop's own file
+ * chooser over D-Bus instead. Qt does not pick it by itself outside sandboxes,
+ * so request it, but only when a portal service and a backend are installed:
+ * otherwise the generic dialog is better than a dialog that never opens. */
+static void prefer_portal_theme()
+{
+    if (!qEnvironmentVariableIsEmpty("QT_QPA_PLATFORMTHEME"))
+        return;
+    /* Only the packaged build (bundled Qt, qt.conf beside the binary); a build
+     * against the system Qt already has the desktop's own theme. */
+    if (!QFileInfo::exists(QFileInfo(QStringLiteral("/proc/self/exe")).canonicalPath()
+                           + QStringLiteral("/qt.conf")))
+        return;
+    const QStringList roots = {QStringLiteral("/usr/share"),
+                               QStringLiteral("/usr/local/share")};
+    bool service = false, backend = false;
+    for (const QString &r : roots) {
+        service = service || QFileInfo::exists(
+            r + QStringLiteral("/dbus-1/services/org.freedesktop.portal.Desktop.service"));
+        backend = backend || !QDir(r + QStringLiteral("/xdg-desktop-portal/portals"))
+                                  .entryList({QStringLiteral("*.portal")}).isEmpty();
+    }
+    if (service && backend)
+        qputenv("QT_QPA_PLATFORMTHEME", "xdgdesktopportal");
+}
+#endif
 
 int main(int argc, char *argv[])
 {
@@ -61,6 +93,9 @@ int main(int argc, char *argv[])
                        "supertooth.session.info=true\n"
                        "supertooth.session.warning=true"));
 
+#ifdef Q_OS_LINUX
+    prefer_portal_theme();
+#endif
     QGuiApplication app(argc, argv);
 
     // Settings (column layouts) live under this name: QSettings needs one.

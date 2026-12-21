@@ -448,6 +448,16 @@ if [[ -d "$QT_PREFIX/plugins" ]]; then
             cp -a "$src" "$PLUGIN_DIR/"
         fi
     done
+    # Platform theme: the xdg-desktop-portal one makes QtQuick.Dialogs open the
+    # desktop's own file chooser (without it QML falls back to its generic
+    # in-app dialog). Only this plugin: libqgtk3 would drag all of GTK3 into
+    # the bundle, and the portal one needs nothing beyond QtDBus.
+    if [[ -f "$QT_PREFIX/plugins/platformthemes/libqxdgdesktopportal.so" ]]; then
+        mkdir -p "$PLUGIN_DIR/platformthemes"
+        cp -a "$QT_PREFIX/plugins/platformthemes/libqxdgdesktopportal.so" "$PLUGIN_DIR/platformthemes/"
+    else
+        echo "  Warning: libqxdgdesktopportal.so not found; export will use Qt's generic file dialog"
+    fi
 fi
 
 # ------------------------------------------------------------------
@@ -599,7 +609,8 @@ Package: supertooth
 Version: ${VERSION}
 Architecture: ${ARCH}
 Maintainer: daltoncox <dalton@skinnyrd.com>
-Depends: libc6 (>= 2.35), libstdc++6 (>= 12), libgl1, libglx0
+Depends: libc6 (>= 2.35), libstdc++6 (>= 12), libgl1, libglx0, xdg-desktop-portal
+Recommends: xdg-desktop-portal-lxqt | xdg-desktop-portal-gtk | xdg-desktop-portal-kde | xdg-desktop-portal-gnome
 Section: comm
 Priority: optional
 Homepage: https://github.com/daltoncox/supertooth
